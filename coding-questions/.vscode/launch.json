@@ -23,6 +23,8 @@
     { "type": "java", "name": "Monster battle tests", "request": "launch", "mainClass": "monsterbattle.MonsterBattleTest" },
     { "type": "java", "name": "IP iterator tests", "request": "launch", "mainClass": "ipiterator.IpIteratorTest" },
     { "type": "java", "name": "Data labeling tests", "request": "launch", "mainClass": "labeling.LabelingTest" },
-    { "type": "java", "name": "KV store tests", "request": "launch", "mainClass": "kvstore.KVStoreTest" }
+    { "type": "java", "name": "KV store tests", "request": "launch", "mainClass": "kvstore.KVStoreTest" },
+    { "type": "java", "name": "Card game III tests", "request": "launch", "mainClass": "cardgame3.CardGame3Test" },
+    { "type": "java", "name": "Card game II tests", "request": "launch", "mainClass": "cardgame2.CardGame2Test" }
   ]
 }

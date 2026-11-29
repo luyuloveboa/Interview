@@ -1,0 +1,52 @@
+package cardgame3.base;
+
+import java.util.*;
+
+public class CardGame {
+    static final String RANKS = "23456789TJQKA";                     // index = strength ("10" is stored as "T")
+
+    private final List<List<String>> hands = List.of(new ArrayList<>(), new ArrayList<>());
+    private int dealt = 0;
+
+    public CardGame() {}
+
+    /** Alternates Player 1, Player 2, Player 1, ... */
+    public String dealCard(String card) {
+        int p = dealt++ % 2;
+        hands.get(p).add(card);
+        return "Player " + (p + 1) + " dealt " + card;
+    }
+
+    public List<String> checkResult() {
+        List<String> res = new ArrayList<>();
+        for (int p = 0; p < 2; p++) res.add("Player " + (p + 1) + " hand: " + hands.get(p).toString());
+        int c = compare(strength(hands.get(0)), strength(hands.get(1)));
+        res.add(c > 0 ? "Winner: Player 1" : c < 0 ? "Winner: Player 2" : "Draw");
+        return res;
+    }
+
+    /**
+     * Hand strength as a list compared element by element: [category, ranks that break ties...].
+     * Three of a kind = [2, rank]; pair = [1, pair rank, kicker]; high card = [0, ranks high to low].
+     */
+    static List<Integer> strength(List<String> hand) {
+        List<Integer> r = new ArrayList<>();
+        for (String c : hand) r.add(rank(c));
+        r.sort(Comparator.reverseOrder());
+        if (r.get(0).equals(r.get(2))) return List.of(2, r.get(0));                      // sorted: all equal
+        if (r.get(0).equals(r.get(1))) return List.of(1, r.get(0), r.get(2));
+        if (r.get(1).equals(r.get(2))) return List.of(1, r.get(1), r.get(0));
+        return List.of(0, r.get(0), r.get(1), r.get(2));
+    }
+
+    static int compare(List<Integer> a, List<Integer> b) {
+        for (int i = 0; i < Math.min(a.size(), b.size()); i++) if (!a.get(i).equals(b.get(i))) return Integer.compare(a.get(i), b.get(i));
+        return 0;
+    }
+
+    /** "10H" -> rank of "10"; "QS" -> rank of "Q". The suit is the last character. */
+    static int rank(String card) {
+        String r = card.substring(0, card.length() - 1);
+        return RANKS.indexOf(r.equals("10") ? "T" : r);
+    }
+}
