@@ -1,6 +1,6 @@
 # coding-questions
 
-十一道带 follow-up 的面试题，Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
+十四道带 follow-up 的面试题，Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
 新增 / 改动的代码用注释标出来：`// [FU2 NEW]`、`// [FU2 CHANGED]`。
 对比相邻两个版本，就能看到这一步到底改了什么。
 
@@ -17,6 +17,9 @@
 | Generate Function Profiling Events（采样 profiler 事件，base + FU1–FU2） | `src/profilerevents/{base,fu1,fu2}/Solution.java` | [problems/profiler-events.md](problems/profiler-events.md) |
 | Design Durable Function Call Cache（可恢复的函数调用缓存，base + FU1） | `src/memocache/base/FunctionCallCache.java`、`src/memocache/fu1/DurableFunctionCallCache.java` | [problems/memo-cache.md](problems/memo-cache.md) |
 | Design Recipe Management System（菜谱管理，base + FU1–FU3） | `src/recipemanager/{base,fu1,fu2,fu3}/RecipeManager.java` | [problems/recipe-manager.md](problems/recipe-manager.md) |
+| Design Note-Taking System（笔记系统 SecondBrain，base + FU1–FU3） | `src/secondbrain/{base,fu1,fu2,fu3}/SecondBrainSystem.java` | [problems/second-brain.md](problems/second-brain.md) |
+| Design a Task Assignment System（任务分配，base + FU1–FU3） | `src/taskmanager/{base,fu1,fu2,fu3}/TaskManager.java` | [problems/task-manager.md](problems/task-manager.md) |
+| Design Worker Management System（员工考勤与薪资，base + FU1–FU3） | `src/workermanager/{base,fu1,fu2,fu3}/OfficeManager.java` | [problems/worker-manager.md](problems/worker-manager.md) |
 
 ## Multithreading practice
 
@@ -40,7 +43,10 @@ coding-questions/
 │   ├── inmemorydb/base … fu3/
 │   ├── profilerevents/base … fu2/
 │   ├── memocache/base, fu1/        (+ Json.java、InMemoryFileSystem.java、CachedFunction.java)
-│   └── recipemanager/base … fu3/
+│   ├── recipemanager/base … fu3/
+│   ├── secondbrain/base … fu3/
+│   ├── taskmanager/base … fu3/
+│   └── workermanager/base … fu3/
 ├── test/                    # 测试（只依赖 JDK，不需要 JUnit / Maven）
 │   ├── AllTests.java        # 跑全部测试的入口
 │   ├── plantdisease/PlantDiseaseTest.java
@@ -54,6 +60,9 @@ coding-questions/
 │   ├── profilerevents/ProfilerEventsTest.java
 │   ├── memocache/MemoCacheTest.java
 │   ├── recipemanager/RecipeManagerTest.java
+│   ├── secondbrain/SecondBrainTest.java
+│   ├── taskmanager/TaskManagerTest.java
+│   ├── workermanager/OfficeManagerTest.java
 │   └── testutil/Check.java
 ├── problems/                # 题面、思路、题目里没说清楚的地方
 ├── run-tests.sh             # macOS / Linux
@@ -99,7 +108,7 @@ coding-questions/
 全部通过时最后一行是：
 
 ```
-ALL PASSED (654 checks)
+ALL PASSED (1015 checks)
 ```
 
 有失败的话会打印 `FAIL <名字>: got ..., expected ...`，退出码为 1。

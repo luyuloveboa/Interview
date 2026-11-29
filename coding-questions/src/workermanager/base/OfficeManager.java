@@ -1,0 +1,43 @@
+package workermanager.base;
+
+import java.util.*;
+
+public class OfficeManager {
+    static class Worker {
+        String position;
+        int compensation;
+        Integer enteredAt;                                           // null = outside the office
+        long totalTime;                                              // finished sessions only
+    }
+
+    private final Map<String, Worker> workers = new HashMap<>();
+
+    public OfficeManager() {}
+
+    public boolean addWorker(String workerId, String position, int compensation) {
+        if (workers.containsKey(workerId)) return false;
+        Worker w = new Worker();
+        w.position = position;
+        w.compensation = compensation;
+        workers.put(workerId, w);
+        return true;
+    }
+
+    /** Toggles: outside -> enter, inside -> leave (and the session counts). */
+    public String registerWorker(String workerId, int timestamp) {
+        Worker w = workers.get(workerId);
+        if (w == null) return "invalid_request";
+        if (w.enteredAt == null) {
+            w.enteredAt = timestamp;
+        } else {
+            w.totalTime += timestamp - w.enteredAt;
+            w.enteredAt = null;
+        }
+        return "registered";
+    }
+
+    public int get(String workerId) {
+        Worker w = workers.get(workerId);
+        return w == null ? -1 : (int) w.totalTime;
+    }
+}

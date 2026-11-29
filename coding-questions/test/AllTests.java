@@ -23,6 +23,9 @@ public class AllTests {
         SUITES.put("Profiler events", profilerevents.ProfilerEventsTest::run);
         SUITES.put("Memo cache", memocache.MemoCacheTest::run);
         SUITES.put("Recipe manager", recipemanager.RecipeManagerTest::run);
+        SUITES.put("Second brain", secondbrain.SecondBrainTest::run);
+        SUITES.put("Task manager", taskmanager.TaskManagerTest::run);
+        SUITES.put("Worker manager", workermanager.OfficeManagerTest::run);
     }
 
     public static void main(String[] args) throws Exception {
