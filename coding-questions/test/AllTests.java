@@ -30,6 +30,7 @@ public class AllTests {
         SUITES.put("Social graph", socialgraph.SocialGraphTest::run);
         SUITES.put("Chat events", chatevents.ChatEventsTest::run);
         SUITES.put("Guess number", guessnumber.GuessNumberTest::run);
+        SUITES.put("Monster battle", monsterbattle.MonsterBattleTest::run);
     }
 
     public static void main(String[] args) throws Exception {
