@@ -38,6 +38,9 @@ public class AllTests {
         SUITES.put("Card game II", cardgame2.CardGame2Test::run);
         SUITES.put("Grid jump", gridjump.GridJumpTest::run);
         SUITES.put("Version check", versioncheck.VersionCheckTest::run);
+        SUITES.put("Chat bots", chatbot.ChatBotTest::run);
+        SUITES.put("Toy language", toylang.ToyLangTest::run);
+        SUITES.put("Rectangle count", rectcount.RectCountTest::run);
     }
 
     public static void main(String[] args) throws Exception {
