@@ -32,6 +32,8 @@ public class AllTests {
         SUITES.put("Guess number", guessnumber.GuessNumberTest::run);
         SUITES.put("Monster battle", monsterbattle.MonsterBattleTest::run);
         SUITES.put("IP iterator", ipiterator.IpIteratorTest::run);
+        SUITES.put("Data labeling", labeling.LabelingTest::run);
+        SUITES.put("KV store", kvstore.KVStoreTest::run);
     }
 
     public static void main(String[] args) throws Exception {

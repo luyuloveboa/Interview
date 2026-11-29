@@ -21,6 +21,8 @@
     { "type": "java", "name": "Chat events tests", "request": "launch", "mainClass": "chatevents.ChatEventsTest" },
     { "type": "java", "name": "Guess number tests", "request": "launch", "mainClass": "guessnumber.GuessNumberTest" },
     { "type": "java", "name": "Monster battle tests", "request": "launch", "mainClass": "monsterbattle.MonsterBattleTest" },
-    { "type": "java", "name": "IP iterator tests", "request": "launch", "mainClass": "ipiterator.IpIteratorTest" }
+    { "type": "java", "name": "IP iterator tests", "request": "launch", "mainClass": "ipiterator.IpIteratorTest" },
+    { "type": "java", "name": "Data labeling tests", "request": "launch", "mainClass": "labeling.LabelingTest" },
+    { "type": "java", "name": "KV store tests", "request": "launch", "mainClass": "kvstore.KVStoreTest" }
   ]
 }
