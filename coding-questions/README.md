@@ -130,7 +130,7 @@ coding-questions/
 
 ## 在 VS Code 里运行
 
-1. **装 JDK 17 或更高版本**（推荐 [Temurin JDK 21](https://adoptium.net/)）。
+1. **装 Temurin JDK 25 LTS**（项目版本见 `.mise.toml`，可从 [Adoptium](https://adoptium.net/) 下载）。
    在终端里跑 `java -version` 和 `javac -version`，两个都要有输出。
 2. **装 VS Code 插件** "Extension Pack for Java"（Microsoft 出的）。
 3. **用 VS Code 打开 `coding-questions` 这个文件夹**：File → Open Folder，选 `coding-questions`，
