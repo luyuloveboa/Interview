@@ -102,17 +102,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** no click may be lost and counts must be exactly right, because advertisers are billed on them
 
-**Added:** raw clicks archived to S3; an hourly Spark reconciliation job
+**Added:** raw clicks archived to S3; an hourly Spark reconciliation job; a fallback log per Click service, replayed by a Drainer
 
 - Kafka holds recent clicks durably: replication factor 3, min.insync.replicas = 2, acks=all, unclean leader election off, 7 days of retention. The 302 goes out only after that ack
-- Ack timeout (\~50 ms) → the click goes to a local log on a durable attached volume (fsynced) and is shipped later; the redirect never waits more than that. The volume is drained before an instance is removed
+- Ack timeout (\~50 ms) → the click goes to a fallback log on a network volume (EBS, fsynced, its own \~50 ms deadline) and is shipped later, so the redirect waits ≤ \~100 ms except on the S3 path below. Volumes are tagged and outlive instances (DeleteOnTermination off): on removal, or after a crash, a Drainer in each AZ attaches the orphaned volume and replays it into Kafka (dedup makes replays harmless; replays older than its 24 h window rely on Spark's recount). An AZ outage strands its volumes until the AZ returns: delayed, not lost
+- The volume holds \~6 h of an instance's peak traffic (\~10 GB), with an alarm at 50%. If it fills, or a write errors or misses its deadline, clicks go to S3 in batches flushed every \~100 ms, under the raw-clicks event-hour prefix that Spark recounts, and the Drainer republishes them to Kafka; the 302 waits for that flush. If S3 also fails, the click is redirected and counted on a loss metric that pages: the only case where a click can be lost
 - Flink checkpoints its window state together with its Kafka offsets; after a crash it replays from the checkpoint
 - Kafka Connect copies every click to S3, partitioned by event hour. Spark recounts hour H after a \~2 h grace, re-runs any hour that later receives late files, and does a final daily recount before billing
 - Spark writes with a higher version than Flink, so a corrected minute is never overwritten by a stream replay; differences are logged and alerted on
 
 **Why stream and batch:** the stream gives freshness; the batch gives a complete, auditable answer
 
-**When things fail:** Kafka unavailable → Click services keep redirecting and keep clicks in their local logs until it's back
+**When things fail:** Kafka unavailable → Click services keep redirecting and keep clicks in their fallback logs (then S3) until it's back
 
 ### Step 3 · DD3 No double counting: signed impressions, dedup
 
@@ -149,7 +150,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Kafka is keyed by impression_id (DD1), so a hot ad is already spread across all partitions; dedup gets an impression's repeats together by re-keying on impression_id after the bot stage
 - This replaces DD1's single count keyed by ad_id (after DD3's dedup). Stage 1, keyed by (ad_id, minute, hash(impression_id) mod P) with a fixed P, emits cumulative counts; stage 2, keyed by ad_id, keeps the latest per sub-key and sums them, so rescaling Flink changes nothing and replays are harmless. Stage 2 sees at most P small records per window, not every click, so a viral ad never overloads one task
 - There's still one row per ad and minute in the OLAP store
-- Click service is stateless behind a load balancer and autoscales; the redirect target comes from a cached ad_id → URL map, loaded from the ad server's catalog (out of scope, not drawn); Query service checks ad ownership against the same catalog
+- Click service is stateless apart from its fallback log volume (DD2), behind a load balancer, and autoscales; the redirect target comes from a cached ad_id → URL map, loaded from the ad server's catalog (out of scope, not drawn); Query service checks ad ownership against the same catalog
 - Query service caches recent answers for a few seconds; the OLAP store has replicas
 
 **Why two stages:** the merge cost is one partial count per task per minute, regardless of how hot the ad is; no hot-ad list has to be detected and shared
