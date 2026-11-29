@@ -31,6 +31,7 @@ public class AllTests {
         SUITES.put("Chat events", chatevents.ChatEventsTest::run);
         SUITES.put("Guess number", guessnumber.GuessNumberTest::run);
         SUITES.put("Monster battle", monsterbattle.MonsterBattleTest::run);
+        SUITES.put("IP iterator", ipiterator.IpIteratorTest::run);
     }
 
     public static void main(String[] args) throws Exception {
