@@ -1,6 +1,6 @@
 # coding-questions
 
-二十四道带 follow-up 的面试题，Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
+二十六道带 follow-up 的面试题，Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
 新增 / 改动的代码用注释标出来：`// [FU2 NEW]`、`// [FU2 CHANGED]`。
 对比相邻两个版本，就能看到这一步到底改了什么。
 
@@ -30,6 +30,8 @@
 | Design Persistent Key-Value Store（自定义二进制格式持久化，base + FU1） | `src/kvstore/{base,fu1}/` | [problems/kv-store.md](problems/kv-store.md) |
 | Design Card Game III（两人三张牌比大小，base + FU1–FU2） | `src/cardgame3/{base,fu1,fu2}/CardGame.java` | [problems/card-game-3.md](problems/card-game-3.md) |
 | Design Card Game II（四人发牌、出牌、计分，base + FU1–FU2） | `src/cardgame2/{base,fu1,fu2}/` | [problems/card-game-2.md](problems/card-game-2.md) |
+| Maximum Grid Jumping Path（带跳跃次数限制的网格 DP，base + FU1–FU3） | `src/gridjump/{base,fu1,fu2,fu3}/Solution.java` | [problems/grid-jump.md](problems/grid-jump.md) |
+| Dependency Version Check（找最早支持的版本，base + FU1） | `src/versioncheck/{base,fu1}/Solution.java` | [problems/version-check.md](problems/version-check.md) |
 
 ## Multithreading practice
 
@@ -66,7 +68,9 @@ coding-questions/
 │   ├── labeling/base, fu1/
 │   ├── kvstore/base, fu1/          (+ Medium.java)
 │   ├── cardgame3/base … fu2/
-│   └── cardgame2/base … fu2/       (Suit, Rank, Card, Deck, Player, Game)
+│   ├── cardgame2/base … fu2/       (Suit, Rank, Card, Deck, Player, Game)
+│   ├── gridjump/base … fu3/
+│   └── versioncheck/base, fu1/     (+ VersionChecker.java)
 ├── test/                    # 测试（只依赖 JDK，不需要 JUnit / Maven）
 │   ├── AllTests.java        # 跑全部测试的入口
 │   ├── plantdisease/PlantDiseaseTest.java
@@ -93,6 +97,8 @@ coding-questions/
 │   ├── kvstore/KVStoreTest.java
 │   ├── cardgame3/CardGame3Test.java
 │   ├── cardgame2/CardGame2Test.java
+│   ├── gridjump/GridJumpTest.java
+│   ├── versioncheck/VersionCheckTest.java
 │   └── testutil/Check.java
 ├── problems/                # 题面、思路、题目里没说清楚的地方
 ├── run-tests.sh             # macOS / Linux
@@ -138,7 +144,7 @@ coding-questions/
 全部通过时最后一行是：
 
 ```
-ALL PASSED (1443 checks)
+ALL PASSED (1509 checks)
 ```
 
 有失败的话会打印 `FAIL <名字>: got ..., expected ...`，退出码为 1。

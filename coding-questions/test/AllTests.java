@@ -36,6 +36,8 @@ public class AllTests {
         SUITES.put("KV store", kvstore.KVStoreTest::run);
         SUITES.put("Card game III", cardgame3.CardGame3Test::run);
         SUITES.put("Card game II", cardgame2.CardGame2Test::run);
+        SUITES.put("Grid jump", gridjump.GridJumpTest::run);
+        SUITES.put("Version check", versioncheck.VersionCheckTest::run);
     }
 
     public static void main(String[] args) throws Exception {

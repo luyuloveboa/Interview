@@ -25,6 +25,8 @@
     { "type": "java", "name": "Data labeling tests", "request": "launch", "mainClass": "labeling.LabelingTest" },
     { "type": "java", "name": "KV store tests", "request": "launch", "mainClass": "kvstore.KVStoreTest" },
     { "type": "java", "name": "Card game III tests", "request": "launch", "mainClass": "cardgame3.CardGame3Test" },
-    { "type": "java", "name": "Card game II tests", "request": "launch", "mainClass": "cardgame2.CardGame2Test" }
+    { "type": "java", "name": "Card game II tests", "request": "launch", "mainClass": "cardgame2.CardGame2Test" },
+    { "type": "java", "name": "Grid jump tests", "request": "launch", "mainClass": "gridjump.GridJumpTest" },
+    { "type": "java", "name": "Version check tests", "request": "launch", "mainClass": "versioncheck.VersionCheckTest" }
   ]
 }
