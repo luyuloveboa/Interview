@@ -28,6 +28,8 @@ public class AllTests {
         SUITES.put("Worker manager", workermanager.OfficeManagerTest::run);
         SUITES.put("Work queue", workqueue.WorkQueueTest::run);
         SUITES.put("Social graph", socialgraph.SocialGraphTest::run);
+        SUITES.put("Chat events", chatevents.ChatEventsTest::run);
+        SUITES.put("Guess number", guessnumber.GuessNumberTest::run);
     }
 
     public static void main(String[] args) throws Exception {
