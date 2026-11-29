@@ -1,0 +1,61 @@
+package recipemanager.base;
+
+import java.util.*;
+
+public class RecipeManager {
+    static class Recipe {
+        String name;
+        List<String> ingredients, steps;
+    }
+
+    private final Map<String, Recipe> recipes = new HashMap<>();     // recipeId -> recipe
+    private final Map<String, String> idByName = new HashMap<>();    // lower-case name -> recipeId
+    private int created = 0;                                         // ids are never reused
+
+    public RecipeManager() {}
+
+    public String addRecipe(String name, List<String> ingredients, List<String> steps) {
+        if (idByName.containsKey(lower(name))) return "";
+        String id = "recipe" + (++created);
+        Recipe r = new Recipe();
+        recipes.put(id, r);
+        set(id, r, name, ingredients, steps);
+        return id;
+    }
+
+    public List<String> getRecipe(String recipeId) {
+        Recipe r = recipes.get(recipeId);
+        if (r == null) return List.of();
+        return List.of(r.name, String.join(",", r.ingredients), String.join(",", r.steps));
+    }
+
+    public boolean updateRecipe(String recipeId, String name, List<String> ingredients, List<String> steps) {
+        return apply(recipeId, name, ingredients, steps);
+    }
+
+    public boolean deleteRecipe(String recipeId) {
+        Recipe r = recipes.remove(recipeId);
+        if (r == null) return false;
+        idByName.remove(lower(r.name));                              // the name is free again
+        return true;
+    }
+
+    /** Replace a recipe's contents; the new name may only clash with the recipe itself. */
+    private boolean apply(String recipeId, String name, List<String> ingredients, List<String> steps) {
+        Recipe r = recipes.get(recipeId);
+        String owner = idByName.get(lower(name));
+        if (r == null || (owner != null && !owner.equals(recipeId))) return false;
+        idByName.remove(lower(r.name));
+        set(recipeId, r, name, ingredients, steps);
+        return true;
+    }
+
+    private void set(String id, Recipe r, String name, List<String> ingredients, List<String> steps) {
+        r.name = name;
+        r.ingredients = new ArrayList<>(ingredients);                // copy: callers may change their lists
+        r.steps = new ArrayList<>(steps);
+        idByName.put(lower(name), id);
+    }
+
+    private static String lower(String s) { return s.toLowerCase(Locale.ROOT); }
+}

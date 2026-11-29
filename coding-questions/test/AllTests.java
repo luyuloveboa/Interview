@@ -21,6 +21,8 @@ public class AllTests {
         SUITES.put("Banking system", bankingsystem.BankingSystemTest::run);
         SUITES.put("In-memory DB", inmemorydb.InMemoryDBTest::run);
         SUITES.put("Profiler events", profilerevents.ProfilerEventsTest::run);
+        SUITES.put("Memo cache", memocache.MemoCacheTest::run);
+        SUITES.put("Recipe manager", recipemanager.RecipeManagerTest::run);
     }
 
     public static void main(String[] args) throws Exception {

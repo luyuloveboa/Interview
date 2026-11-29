@@ -10,6 +10,8 @@
     { "type": "java", "name": "Duplicate files tests", "request": "launch", "mainClass": "duplicatefiles.DuplicateFilesTest" },
     { "type": "java", "name": "Banking system tests", "request": "launch", "mainClass": "bankingsystem.BankingSystemTest" },
     { "type": "java", "name": "In-memory DB tests", "request": "launch", "mainClass": "inmemorydb.InMemoryDBTest" },
-    { "type": "java", "name": "Profiler events tests", "request": "launch", "mainClass": "profilerevents.ProfilerEventsTest" }
+    { "type": "java", "name": "Profiler events tests", "request": "launch", "mainClass": "profilerevents.ProfilerEventsTest" },
+    { "type": "java", "name": "Memo cache tests", "request": "launch", "mainClass": "memocache.MemoCacheTest" },
+    { "type": "java", "name": "Recipe manager tests", "request": "launch", "mainClass": "recipemanager.RecipeManagerTest" }
   ]
 }
