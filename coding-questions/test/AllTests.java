@@ -27,6 +27,7 @@ public class AllTests {
         SUITES.put("Task manager", taskmanager.TaskManagerTest::run);
         SUITES.put("Worker manager", workermanager.OfficeManagerTest::run);
         SUITES.put("Work queue", workqueue.WorkQueueTest::run);
+        SUITES.put("Social graph", socialgraph.SocialGraphTest::run);
     }
 
     public static void main(String[] args) throws Exception {

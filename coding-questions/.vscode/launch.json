@@ -16,6 +16,7 @@
     { "type": "java", "name": "Second brain tests", "request": "launch", "mainClass": "secondbrain.SecondBrainTest" },
     { "type": "java", "name": "Task manager tests", "request": "launch", "mainClass": "taskmanager.TaskManagerTest" },
     { "type": "java", "name": "Worker manager tests", "request": "launch", "mainClass": "workermanager.OfficeManagerTest" },
-    { "type": "java", "name": "Work queue tests", "request": "launch", "mainClass": "workqueue.WorkQueueTest" }
+    { "type": "java", "name": "Work queue tests", "request": "launch", "mainClass": "workqueue.WorkQueueTest" },
+    { "type": "java", "name": "Social graph tests", "request": "launch", "mainClass": "socialgraph.SocialGraphTest" }
   ]
 }
