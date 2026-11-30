@@ -30,6 +30,7 @@
     { "type": "java", "name": "Version check tests", "request": "launch", "mainClass": "versioncheck.VersionCheckTest" },
     { "type": "java", "name": "Chat bot tests", "request": "launch", "mainClass": "chatbot.ChatBotTest" },
     { "type": "java", "name": "Toy language tests", "request": "launch", "mainClass": "toylang.ToyLangTest" },
-    { "type": "java", "name": "Rectangle count tests", "request": "launch", "mainClass": "rectcount.RectCountTest" }
+    { "type": "java", "name": "Rectangle count tests", "request": "launch", "mainClass": "rectcount.RectCountTest" },
+    { "type": "java", "name": "Cloud storage tests", "request": "launch", "mainClass": "cloudstorage.CloudStorageTest" }
   ]
 }

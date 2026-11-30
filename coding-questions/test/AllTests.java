@@ -41,6 +41,7 @@ public class AllTests {
         SUITES.put("Chat bots", chatbot.ChatBotTest::run);
         SUITES.put("Toy language", toylang.ToyLangTest::run);
         SUITES.put("Rectangle count", rectcount.RectCountTest::run);
+        SUITES.put("Cloud storage", cloudstorage.CloudStorageTest::run);
     }
 
     public static void main(String[] args) throws Exception {
