@@ -176,20 +176,41 @@ public class SecondBrainTest {
                 {"mergeNotes", 7, "note3", "note2", true},                          // B -> C: A's alias follows
                 {"getOutgoingLinks", 8, "note4", L("note3")},
                 {"getNote", 9, "note3", "note3|C|c\nb\na|3|7|default"},
-                {"createNote", 10, "a", "new A", "note5"},                          // a real title wins over an alias
-                {"getOutgoingLinks", 11, "note4", L("note3", "note5")},
+                {"createNote", 10, "a", "new A", ""},                               // a merged-away title stays taken
+                {"createNote", 11, "E", "e", "note5"},
+                {"updateNote", 12, "note5", "B", "e", false},                       // ...for renames too
+                {"getOutgoingLinks", 12, "note4", L("note3")},
                 {"mergeNotes", 12, "note3", "note99", false},
                 {"createWorkspace", 13, "w", 1, true},
                 {"moveToWorkspace", 14, "note3", "w", true},
                 {"getNoteAt", 15, "note3", 13, "note3|C|c\nb\na|3|7|default"},
                 {"getNoteAt", 16, "note3", 14, "note3|C|c\nb\na|3|7|w"},             // moves are part of history
                 {"mergeNotes", 17, "note3", "note5", true},                         // target keeps its workspace
-                {"getNote", 18, "note3", "note3|C|c\nb\na\nnew A|3|17|w"},
+                {"getNote", 18, "note3", "note3|C|c\nb\na\ne|3|17|w"},
                 {"deleteNote", 19, "note3", true},
                 {"getOutgoingLinks", 20, "note4", L()},                             // aliases die with their target
-                {"getNoteAt", 21, "note3", 18, "note3|C|c\nb\na\nnew A|3|17|w"},
+                {"getNoteAt", 21, "note3", 18, "note3|C|c\nb\na\ne|3|17|w"},
                 {"getNoteAt", 22, "note3", 19, ""},
                 {"getNoteAt", 23, "note2", 6, "note2|B|b\na|2|6|default"},
+                {"createNote", 24, "a", "new A", "note6"},                          // ...and so do the titles they hold
+                {"getOutgoingLinks", 25, "note4", L("note6")},
+        });
+        steps("ex3 (merged title can't be reused)", new secondbrain.fu3.SecondBrainSystem(), new Object[][]{
+                {"createNote", 1, "Note A", "Content A\n[[Note B]]", "note1"},
+                {"createNote", 2, "Note B", "Content B", "note2"},
+                {"createNote", 3, "Note C", "Links to\n[[Note A]]\n[[Note B]]", "note3"},
+                {"createWorkspace", 4, "ws1", 5, true},
+                {"moveToWorkspace", 5, "note1", "ws1", true},
+                {"moveToWorkspace", 6, "note2", "ws1", true},
+                {"getWorkspaceNotes", 7, "ws1", L("note1", "note2")},
+                {"mergeNotes", 8, "note1", "note2", true},
+                {"getWorkspaceNotes", 9, "ws1", L("note1")},
+                {"getOutgoingLinks", 10, "note1", L()},
+                {"getOutgoingLinks", 11, "note3", L("note1")},
+                {"createNote", 12, "Note B", "Trying to reuse merged title", ""},
+                {"getNoteAt", 13, "note2", 6, "note2|Note B|Content B|2|2|ws1"},
+                {"getNoteAt", 14, "note2", 8, ""},
+                {"getNoteAt", 15, "note1", 8, "note1|Note A|Content A\n[[Note B]]\nContent B|1|8|ws1"},
         });
     }
 
@@ -263,7 +284,7 @@ public class SecondBrainTest {
         }
 
         public String createNote(int ts, String title, String content) {
-            if (title.isEmpty() || byTitle(title) != null) return done(ts, "");
+            if (title.isEmpty() || resolve(title) != null) return done(ts, "");
             N n = new N();
             n.id = "note" + (++created); n.title = title; n.content = content; n.createdAt = n.updatedAt = ts;
             all.put(n.id, n);
@@ -271,8 +292,9 @@ public class SecondBrainTest {
         }
         public String getNote(int ts, String id) { N n = live(id); return done(ts, n == null ? "" : fmt(n)); }
         public boolean updateNote(int ts, String id, String title, String content) {
-            N n = live(id), o = byTitle(title);
-            if (n == null || title.isEmpty() || (o != null && o != n)) return done(ts, false);
+            N n = live(id);
+            String o = title.isEmpty() ? null : resolve(title);
+            if (n == null || title.isEmpty() || (o != null && !o.equals(id))) return done(ts, false);
             n.title = title; n.content = content; n.updatedAt = ts;
             return done(ts, true);
         }

@@ -27,12 +27,29 @@ public class SecondBrainSystem {
     private final Map<String, TreeMap<Integer, Version>> history = new HashMap<>();
 
     /** [FU3 NEW] Immutable snapshot of a note (the strings are shared, not copied). */
-    record Version(String title, String content, int createdAt, int updatedAt, String workspace) {}
+    static final class Version {
+        private final String title, content, workspace;
+        private final int createdAt, updatedAt;
+
+        Version(String title, String content, int createdAt, int updatedAt, String workspace) {
+            this.title = title;
+            this.content = content;
+            this.createdAt = createdAt;
+            this.updatedAt = updatedAt;
+            this.workspace = workspace;
+        }
+
+        String getTitle() { return title; }
+        String getContent() { return content; }
+        int getCreatedAt() { return createdAt; }
+        int getUpdatedAt() { return updatedAt; }
+        String getWorkspace() { return workspace; }
+    }
 
     public SecondBrainSystem() {}
 
     public String createNote(int timestamp, String title, String content) {
-        if (title.isEmpty() || idByTitle.containsKey(lower(title))) return "";
+        if (title.isEmpty() || resolve(title) != null) return "";      // [FU3] a merged-away title stays taken
         Note n = new Note();
         n.id = "note" + (++created);
         n.title = title;
@@ -52,7 +69,7 @@ public class SecondBrainSystem {
     public boolean updateNote(int timestamp, String noteId, String title, String content) {
         Note n = notes.get(noteId);
         if (n == null || title.isEmpty()) return false;
-        String owner = idByTitle.get(lower(title));
+        String owner = resolve(title);                               // [FU3] real title or live merge alias
         if (owner != null && !owner.equals(noteId)) return false;   // its own title (any case) is fine
         idByTitle.remove(lower(n.title));
         idByTitle.put(lower(title), noteId);
@@ -145,7 +162,7 @@ public class SecondBrainSystem {
         Map.Entry<Integer, Version> e = h == null ? null : h.floorEntry(atTimestamp);
         if (e == null || e.getValue() == null) return "";
         Version v = e.getValue();
-        return noteId + "|" + v.title() + "|" + v.content() + "|" + v.createdAt() + "|" + v.updatedAt() + "|" + v.workspace();
+        return noteId + "|" + v.getTitle() + "|" + v.getContent() + "|" + v.getCreatedAt() + "|" + v.getUpdatedAt() + "|" + v.getWorkspace();
     }
 
     /** [FU3 NEW] */
@@ -167,7 +184,7 @@ public class SecondBrainSystem {
 
     /** Links are resolved at query time, so renames and deletes are picked up for free. */
     private String resolve(String title) {
-        String id = idByTitle.get(lower(title));                     // a real title wins
+        String id = idByTitle.get(lower(title));                     // a real title
         if (id == null) id = mergedTitleTo.get(lower(title));       // [FU3 NEW] else a merged-away title
         return id != null && notes.containsKey(id) ? id : null;     // [FU3 NEW] the target may be deleted since
     }
