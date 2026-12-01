@@ -74,20 +74,20 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 
 **Added:** Transaction service + Transaction DB; Payment DB becomes Intent DB
 
-- Intent = the merchant's order; attempt = each real PSP call (several after declines)
+- Intent = the order; attempt = each PSP call (several after declines)
 - States — intent: requires_payment_method → (requires_action) → processing → succeeded, or failed on a non-retryable error; a decline or rollback returns it to requires_payment_method; attempt: pending → (requires_action / unknown) → succeeded / failed / abandoned
-- Idempotency record: key = (merchant_id, Idempotency-Key), kept 24 h, with a hash of the request body. Same key again: done → stored response; in progress → 409; different body → 422
+- Idempotency record: (merchant_id, Idempotency-Key), 24 h, with a body hash. Same key again: done → stored response; in progress → 409; other body → 422
 - The first request inserts it as `in_progress` with a lease (lease_id, 60 s, longer than the 20 s PSP timeout) and picks the attempt_id right away
 - Confirm moves the intent requires_payment_method → processing with a compare-and-set that also records the attempt_id, so a second confirm, even with a new key, can't start another charge
 - Crash mid-request → the lease runs out and the retry takes over. Same attempt_id: a succeeded or failed attempt is returned (after the matching intent CAS); abandoned → the rollback CAS, return that state; else rerun the forward CAS (another attempt_id → 409) and continue (attempt IF NOT EXISTS, same PSP key; an abandoned row → no PSP call); pending → `processing`, requires_action → next_action. Responses are written only `WHERE lease_id = mine`
-- No retry comes → a sweeper takes the expired lease (CAS on lease_id); Transaction inserts the attempt as `abandoned` IF NOT EXISTS, and only that rolls the intent back. A `pending` / `unknown` attempt may have charged, so the intent stays `processing` until the 5-min status sweep
+- No retry comes → a sweeper takes the expired lease (CAS on lease_id); Transaction inserts the attempt as `abandoned` IF NOT EXISTS, and only that rolls the intent back. A `pending` / `unknown` attempt may have charged, so the intent stays `processing` until the 5-min status sweep; a `succeeded` / `failed` one gets the matching intent CAS. Either way the record is marked done
 - Write the attempt (pending) before calling the PSP; attempt_id is the PSP idempotency key. At most one active attempt per intent (partial unique index WHERE status IN (pending, requires_action, unknown))
 
 **Why two services and DBs (Aurora PostgreSQL):** one cluster could take \~1.5k TPS; the split is for blast radius: the money path vs a fast-changing merchant API
 
 **When things fail:**
 
-- PSP timeout, or a crash after `pending` was written → leave the attempt `pending` / `unknown`; never retry with a new key (step 5)
+- PSP timeout or a crash after `pending` → the attempt stays `pending` / `unknown`; never a new key (step 5)
 - Primary DB down → 503 during failover; the client retries with the same key
 
 ### Step 2 · DD2 Card security: add the PCI zone
@@ -148,7 +148,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 
 - Confirm stays synchronous: Payment calls Transaction, gets the result and updates the intent before replying, so a GET right after confirm sees the new status
 - Transaction writes the state and an outbox row in one local transaction; Debezium reads the Postgres WAL and publishes to Kafka
-- Kafka brings later results (an `unknown` resolved, a PSP webhook) back to Payment, and fans events out to History and Webhook. The Kafka → Payment line is left out of the diagram
+- Kafka brings later results (an `unknown` resolved, a PSP webhook) back to Payment, and fans events out to History and Webhook. The Kafka → Payment and Kafka → History lines are left out of the diagram
 - Events carry the attempt's version, and Payment ignores older ones. If Payment crashed after Transaction succeeded, the intent shows `processing` for a few seconds; a GET on a `processing` intent also asks Transaction for the latest attempt
 - Partition by intent_id so each payment's events stay in order
 - History: read model in DynamoDB with cursor pagination; single-payment status is still read from Payment
@@ -203,7 +203,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 **Added:** Reconciliation (Spark), Cold storage (S3)
 
 - Ledger: double-entry and append-only, written in the same Transaction DB transaction that moves an attempt to succeeded (via the API or Recovery), with its outbox event, so attempts and the ledger never disagree; mistakes are fixed only with reversal entries
-- Daily three-way reconciliation: attempts ↔ ledger ↔ PSP settlement files. Spark reads the nightly export of attempts and ledger in S3 (the Cold storage bucket), never the live Aurora
+- Daily three-way reconciliation: attempts ↔ ledger ↔ PSP settlement files. Spark reads the nightly export of attempts and ledger in S3 (an export/ prefix of the Cold storage bucket, expiring after \~30 days), never the live Aurora
 - Settlement files arrive T+1 to T+3 with fees, so match by attempt_id (our merchant reference) over a rolling 3–5 day window; what's still unmatched after the window goes to an exception queue for manual review
 - After 18 months, transactions are exported to S3 as Parquet and deleted from Aurora only after verification
 - Storage classes: S3 Standard-IA, then Glacier Instant Retrieval, which Athena can still query; kept 7 years for compliance, then deleted

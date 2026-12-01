@@ -50,7 +50,7 @@ Auth: search and view are public; writing a review needs a logged-in user
 
 **Used by the deep dives**
 
-- **business** + rating_sum, review_count; **review** + UNIQUE (business_id, user_id) (DD2)
+- **business** + rating_sum, review_count; **review** + idempotency_key, UNIQUE (business_id, user_id) (DD2)
 - **search doc** (Elasticsearch): name, category, geo_point, avg rating, review_count, place_ids
 - **place** (Elasticsearch): place_id, name, type (city / neighborhood), boundary polygon
 
@@ -96,7 +96,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The geo filter uses a spatial index on geo_point (BKD tree), so only nearby businesses are examined
 - Paging: the cursor holds the last hit's sort values (search_after, ties broken by business_id); results stop at \~100
 - Business DB changes flow Postgres → Debezium → Kafka → Indexer within seconds, including new averages (DD2)
-- Sizing: \~20k searches/s at peak; 10M docs × \~1 KB ≈ 10 GB plus the places index, so \~3 primary shards with enough replicas (\~5 each) over \~15–20 data nodes at \~1–2k queries/s each
+- Sizing: \~20k searches/s at peak; 10M docs × \~1 KB ≈ 10 GB plus the places index fits one primary shard, so a search hits one copy: \~15–20 replicas at \~1–2k queries/s each
 - Alternative at this size: 10M businesses fit in one Postgres with PostGIS (GiST index) plus full-text search (GIN), served from read replicas. Fewer moving parts, weaker relevance and typo tolerance
 
 **Why Elasticsearch:** text relevance, geo and filters in one index; reads scale by adding replicas

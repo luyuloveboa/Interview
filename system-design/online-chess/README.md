@@ -105,7 +105,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Both players are claimed atomically with a Lua script (ZREM both, only if both are still queued)
 - Creating the game is idempotent, keyed by the two ticket ids. If it fails for any other reason, both players are re-queued with their original enqueued_at. The final guard is in the Game DB, not Redis: an active_game row per player inserted with the game, deleted in the same write that finishes or aborts it, with a reaper for crashes (once games move to DynamoDB, DD4: one TransactWriteItems with both players' items, absent or already this game, plus the game header). If the insert fails, the player already in a game is dropped from the queue and only the other is re-queued, so even after a Redis failover drops writes nobody ends up in two games
 - Same-region preference relaxes after a few seconds, then any region within the window
-- The result (game_id + game_token) is written to each ticket hash and pushed via Redis pub/sub to the server holding that player's long-poll. Tickets expire after \~10 min, and the matchmaker drops one whose player_active no longer points to it, so a duplicate left by a Redis failover dies out
+- The result (game_id + game_token) is written to each ticket hash and pushed via Redis pub/sub to the server holding that player's long-poll. Tickets expire after \~10 min unless the player's long-poll refreshes them, and the matchmaker drops one whose player_active no longer points to it, so a duplicate left by a Redis failover dies out
 
 **Rating system:** Glicko-2 (rating + deviation, as Lichess uses)
 
@@ -176,7 +176,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Game server dies → its shards move (\~5 s); players see "reconnecting" and both clocks are paused. The new owner first bumps each game's epoch (conditional write on the header), then reads its moves and resumes, so no old-owner write can land after that read. The old server's writes now fail the epoch check
 - A player's own network drops → their clock keeps running (normal chess rules); on reconnect the client sends join {last_ply} and gets the missing moves; after \~60 s away the opponent can claim the win
 - Latency: the transaction adds \~10–20 ms (p95), so a move reaches the opponent in \~85 ms in-region. Cross-region pairs (matched after the region rule relaxes) are hosted near one player; the 200 ms p95 target is for same-region games
-- Size: \~65k moves/s at peak (\~25–35k on average) × \~250 B ≈ 0.55–0.83 TB/day; finished games are marked with their result and moved to S3 after \~30 days
+- Size: \~65k moves/s at peak (\~25–35k on average) × \~250 B ≈ 0.55–0.75 TB/day; finished games are marked with their result and moved to S3 after \~30 days
 
 **Why DynamoDB:** \~65k move writes/s is too much for one Postgres; DynamoDB is partitioned by game_id and its conditional writes give strict order and fencing
 

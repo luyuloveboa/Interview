@@ -52,7 +52,7 @@ Auth: user session for HTTP; the WebSocket uses the short-lived doc_token (never
 - **document**: doc_id PK, owner_id FK, title, created_at, home_region
 - **doc_acl**: (doc_id, user_id) PK, role (owner / editor / viewer)
 - **operation** (op log): (doc_id, rev) PK (a hot doc's item holds a short rev range from rev); author_id, client_id, client_seq, ops, created_at
-- **snapshot**: (doc_id, rev) PK → S3 key of the full document at that rev
+- **snapshot**: (doc_id, rev) PK → S3 key of the full document at that rev, with the client_id → last seq map
 
 **Used by the deep dives**
 
@@ -106,7 +106,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Cost:** a transform costs O(ops since base_rev); a client that falls far behind re-syncs from a snapshot (DD3)
 
-**When things fail:** a transform bug makes copies diverge silently → at each rev that is a multiple of 200, and when a doc goes idle, the server hashes its copy at that rev in the background (≤ \~25k/s fleet-wide, off the ack path) and sends (rev, hash). Each client hashes its confirmed state (pending ops excluded) when it reaches a multiple of 200, keeping only the latest few, and hashes on demand for an idle check if it is still at that rev; otherwise it skips the check. On mismatch it reloads the server's copy (a background task in the Collaboration service, not drawn)
+**When things fail:** a transform bug makes copies diverge silently → at each rev that is a multiple of 200, and when a doc goes idle, the server hashes its copy at that rev in the background (a task in the Collaboration service, not drawn; ≤ \~25k/s fleet-wide, off the ack path) and sends (rev, hash). Each client hashes its confirmed state (pending ops excluded) when it reaches a multiple of 200, keeping only the latest few, and hashes on demand for an idle check if it is still at that rev; otherwise it skips the check. On mismatch it reloads the server's copy
 
 ### Step 2 · DD2 One sequencer per doc: add WebSocket gateway, etcd
 
@@ -145,9 +145,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Order for every op: transform and apply it in memory, write it to the op log, and only then ack the sender and broadcast it to everyone else. Nobody sees an op that isn't stored
 - The write is one DynamoDB transaction: put the op at key (doc_id, rev) only if that rev doesn't exist yet, and update doc_head (latest_rev, epoch) only if latest_rev = (first rev of the write) − 1 and epoch ≤ the writer's, so ordering and fencing come from the DB
-- Cost: \~5M two-item transactions/s ≈ 20M write units/s (a transaction costs double), the largest bill: \~$2M/day on demand at peak rates (\~$0.65M at the daily average), so it runs on reserved provisioned capacity, several times cheaper. 5M ops/s is already after clients merge buffered keystrokes (DD1), and the average doc sees \~1 op/s, so batching saves little. Only hot docs batch: above \~50 ops/s, ops within \~10 ms are written as one op-log item covering that rev range, so a 100-editor doc stays under DynamoDB's \~1k write units/s per partition
-- Every \~1,000 ops, or when a doc goes idle, the Snapshot worker reads the previous snapshot + the ops since, writes the new full document to S3 and records snapshot_rev in the doc's head item: 5M ops/s ÷ 1,000 ≈ \~5k snapshots/s at peak (\~5k S3 PUTs/s, a few thousand $/day). Opening a doc = latest snapshot + ops after it
-- Volume: \~1.5M ops/s averaged over a day × \~300 B ≈ 40 TB/day. DynamoDB keeps \~3 days (\~120 TB; an op is deleted only after its range is archived, never by plain TTL); older ops move to S3 Standard-IA in per-doc rev ranges written at snapshot time (\~1.2 PB for 30 days, readable per doc for DD5), then are deleted; snapshots kept over time give version history
+- Cost: \~5M two-item transactions/s ≈ 20M write units/s (a transaction costs double), the largest bill: \~$1.1M/day on demand at peak rates ($0.625/M units; \~$0.3M at the daily average), so it runs on reserved provisioned capacity, several times cheaper. 5M ops/s is already after clients merge buffered keystrokes (DD1), and the average doc sees \~1 op/s. Only hot docs batch: above \~50 ops/s, ops within \~10 ms are written as one op-log item covering that rev range, so a 100-editor doc stays under DynamoDB's \~1k write units/s per partition
+- Every \~1,000 ops, or when a doc goes idle, the Snapshot worker reads the previous snapshot + the ops since, writes the new full document to S3 and records snapshot_rev in the doc's head item: \~5M ops/s ÷ 1,000 plus idle docs ≈ \~5–8k snapshots/s at peak (a few thousand $/day in PUTs). Opening a doc = latest snapshot + ops after it
+- Volume: \~1.5M ops/s averaged over a day × \~300 B ≈ 40 TB/day. DynamoDB keeps \~3 days (\~120 TB; an op is deleted only after its range is archived, never by plain TTL); older ops move to S3 Standard-IA in per-doc rev ranges written at snapshot time (\~1.2 PB for 30 days, readable per doc for DD5), then are deleted. Snapshots (\~13–130 TB/day written) keep only each doc's latest few plus one a day, which give version history
 - DynamoDB Streams → Kafka feeds version history, email and audit, off the editing path
 
 **Why DynamoDB:** partitioned by doc_id, conditional writes for strict per-doc order, millions of writes/s (Bigtable or Spanner would also work); snapshots go to S3 since items cap at 400 KB
