@@ -28,7 +28,7 @@ Below the line: GPUs, GUI or browser sandboxes, persistent workspaces beyond a d
 **Core**
 
 - POST /sessions {image: "python-3.12", size: small | medium | large, egress?: false} → session_id
-- POST /sessions/{id}/exec {exec_id, code | command, timeout_s} → {stdout, stderr, exit_code, duration} (streamed for long runs); a repeated exec_id returns the first result, never runs twice
+- POST /sessions/{id}/exec {exec_id, code | command, timeout_s} → {stdout, stderr, exit_code, duration} (streamed for long runs); a repeated exec_id returns the first result (or status `unknown` if an agent restart lost it), never runs twice
 - GET /sessions/{id}/executions/{exec_id} → status and result (after a dropped connection)
 - PUT / GET /sessions/{id}/files/{path} (upload inputs, fetch outputs) · DELETE /sessions/{id}
 
@@ -43,7 +43,7 @@ Auth: API key or the agent platform's service token; each session belongs to one
 **Core**
 
 - **session**: session_id PK, tenant_id, image, size class (vCPU, memory, disk), egress on/off, host_id, vm_id, state (starting / ready / busy / idle / gone), last_used_at
-- **execution**: (session_id, exec_id) PK (exec_id from the client), code hash, status, exit_code, stdout / stderr (capped, large output to S3), started_at, finished_at
+- **execution**: (session_id, exec_id) PK (exec_id from the client), code hash, status (queued / running / done / failed / unknown), exit_code, stdout / stderr (capped, large output to S3), started_at, finished_at
 
 **Used by the deep dives**
 
@@ -110,10 +110,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** warm pool per (image, size class, egress) on every host; images as root filesystem + memory snapshot
 
 - Each image is built ahead of time per size class: boot, start the interpreter, import common packages, then take a Firecracker snapshot (memory + device state). Restoring takes \~20–50 ms
-- Every host keeps a few restored VMs per popular (image, size, egress) waiting; a new session claims one (\~10 ms) and the agent restores a replacement in the background. Memory and vCPU are fixed per size class, which is why sizes, not arbitrary limits, are offered
+- Every host keeps a pool of restored VMs per popular (image, size, egress) waiting; a new session claims one (\~10 ms) and the agent restores a replacement in the background. Memory and vCPU are fixed per size class, which is why sizes, not arbitrary limits, are offered
 - Restored VMs must differ: Firecracker's VM generation id tells the guest it was restored; the guest agent then reseeds the kernel RNG, Python's random and OpenSSL, and refreshes the clock before running any user code. Python's hash seed is fixed at interpreter start, so clones of one snapshot share it: acceptable, since it only guards against hash flooding and each VM serves one tenant
 - Restored memory is paged in lazily from the host's NVMe; the agent pre-touches the interpreter's hot pages so the first call meets the < 50 ms overhead
-- Pool size per key follows the recent arrival rate (enough for \~30 s of peak starts); a rare image restores on demand from NVMe (\~100 ms), or from S3 if not cached (seconds); new image versions are pre-warmed on hosts before switching
+- Pool size follows the recent arrival rate: assuming \~100k sessions living \~15 min ≈ \~110 starts/s on average, \~300/s at peak ≈ \~3/s per host, so \~30 s of peak starts is \~90 warm VMs per host (\~3% of its memory, as they share snapshot pages), \~15 for each of the few popular keys; restores take \~20–50 ms, so the pool mainly absorbs bursts; a rare image restores on demand from NVMe (\~100 ms), or from S3 if not cached (seconds); new image versions are pre-warmed on hosts before switching
 
 **Why snapshots:** the expensive part is interpreter start and imports, not the VM; a snapshot skips both
 
@@ -130,14 +130,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Scheduler (placement), Session store (Postgres, cached in Redis), routing through the host agent
 
 - Placement: on create, the API asks the Scheduler, which picks a host in the tenant's region with a warm VM of that key and free memory (least-loaded of a few random candidates); the host agent claims the VM atomically, so two Schedulers can't take the same one, and releases a claim not confirmed within \~10 s. The API writes session_id → (host, vm) to Postgres (source of truth), cached in Redis
-- Calls: the API looks up the session (Redis, then Postgres) and forwards to that host's agent, which runs the code in the VM over vsock; output streams back
-- Idempotent exec: before running, the agent records the exec_id on local disk (fsync) and reloads those records after a restart; it keeps recent (exec_id → status, result) and writes execution rows to Postgres asynchronously (partitioned by day, kept \~2 days; output over 64 KB in S3), so Postgres isn't on the exec path (not drawn); a repeated exec_id returns the stored or running result, and GET /executions/{exec_id} fetches it after a dropped connection
-- One exec at a time per session: the agent queues a second (or returns 409 if asked not to queue), so state changes stay in order
-- Capacity: \~100k sessions at 1–2 GB is 100–200 TB if fully touched; restored VMs share the snapshot's unchanged pages copy-on-write, and idle sessions are ballooned down, so a 1.5 TB host holds \~2–3k sessions → \~35–50 hosts by memory. CPU is the real limit: 5k execs/s × \~2 s ≈ 10k busy vCPUs, \~1 per core without cross-tenant SMT sharing → ≥ 100 hosts of \~96 cores. Hosts report memory and CPU every few seconds and are placed by both
-- Idle sessions (no exec for \~10 min) are destroyed; a hard cap of 24 h ends any session
-- Host lost (heartbeats stop) → its sessions are marked gone; the next call returns "session lost" and the client recreates it and replays its setup
+- Calls: the API looks up the session (Redis, then Postgres) and forwards to the host's agent, which runs the code over vsock
+- Idempotent exec: before running, the agent records the exec_id on local disk (fsync) and reloads those records after a restart; an exec that was started but has no result asks the guest (which keeps its own record) and, if the guest can't tell, becomes `unknown`: returned to the caller as such and never re-run (a still-queued one is failed as not run); it keeps recent results and writes execution rows to Postgres asynchronously (partitioned by day, kept \~2 days; output over 64 KB in S3), off the exec path; a repeated exec_id returns the stored or running result, and GET /sessions/{id}/executions/{exec_id} reads the agent's local record first, then Postgres, so it works before the async row lands; on a lost host it returns the Postgres row if present, else "session lost"
+- One exec at a time per session: a second is queued (or 409 if asked not to queue)
+- Capacity: \~100k sessions at 1–2 GB is 100–200 TB if fully touched; snapshot pages are shared copy-on-write and idle VMs ballooned down, so a 1.5 TB host holds \~2–3k sessions → \~35–50 hosts by memory. CPU is the real limit: 5k execs/s × \~2 s ≈ 10k busy vCPUs, \~1 per core without cross-tenant SMT sharing → ≥ 100 hosts of \~96 cores. Placement uses both
+- Idle sessions (\~10 min without an exec) are destroyed; a 24 h cap ends any session
+- Host lost (no heartbeats) → its sessions are marked gone; the next call returns "session lost" and the client recreates it
 
-**Why sticky, not stateless:** the session's state is the running VM's memory and disk; moving it on every call would cost far more than routing to it
+**Why sticky:** the session's state is the VM's memory and disk; moving it per call costs far more than routing to it
 
 **When things fail:** Redis down → lookups go to Postgres; Postgres down → existing sessions keep working from the cache, new ones wait
 

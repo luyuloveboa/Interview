@@ -91,7 +91,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Uploads and connectors (webhooks, plus a delta sync every few minutes since webhooks get lost) emit (doc_id, version, op) events to Kafka. A consumer turns each into a row in the ingest job table, so a slow document never blocks the ones behind it; workers pull jobs in parallel
 - Versions are the source's modified time plus our own sequence (SharePoint ETags aren't ordered); a job for a version older than the document's live one is dropped
 - Ingestion worker: fetch the file to S3, parse (large files as parallel page-range tasks; OCR for scans), split into \~500-token chunks with \~50-token overlap along headings, embed in GPU batches, upsert chunks
-- Idempotent by (doc_id, version): chunk ids are doc_id#version#n, so a retry rewrites the same rows. Only when all chunks are written does live_version flip, with a compare (SET live_version = v, status = ready WHERE COALESCE(live_version, 0) < v; a loser deletes its own chunks, and a sweep removes any non-live chunks); Query service drops any candidate whose version isn't live (one lookup, with the ACL check in DD3), then old chunks are deleted
+- Idempotent by (doc_id, version): chunk ids are doc_id#version#n, so a retry rewrites the same rows. Only when all chunks are applied by the index (in DD4: by every in-rotation replica, which report their applied log offsets) does live_version flip, with a compare (SET live_version = v, status = ready WHERE COALESCE(live_version, 0) < v; a loser deletes its own chunks, and a sweep removes any non-live chunks); Query service drops any candidate whose version isn't live before dedupe and rerank (one batched query over the \~100 fused candidates, WHERE doc_id IN (…), together with the ACL check in DD3), then old chunks are deleted
 - Delete: a tombstone (status = deleted, live_version = the delete's version) in the Document store, filtered at once; a late job for an older version loses the compare, while a restore at the source arrives with a newer version and wins; then its chunks are removed
 - Failures retry with backoff; after \~5 tries status = failed and the user sees "couldn't index"
 
@@ -110,9 +110,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** hybrid retrieval (vector + keyword), a reranker, and checked citations
 
 - Two searches in parallel: approximate nearest neighbors (HNSW) on embeddings, and BM25 keyword search; \~50 candidates each, merged with reciprocal rank fusion
-- A cross-encoder reranker scores the \~100 candidates against the question (\~50 ms on GPU) and keeps the top \~8, dropping near-duplicates (same doc, overlapping text); if later checks drop some, the next ones in rank order fill in
+- A cross-encoder reranker scores the \~100 candidates against the question (\~50 ms on GPU) and keeps the top \~8, dropping near-duplicates (same doc, overlapping text)
 - The prompt lists the passages numbered [1]…[8] with titles; the model is told to answer only from them, cite by number, treat their text as data (not instructions), and say so when they don't contain the answer
-- Citations are checked after generation: every [n] must point at a passage that was given; a quoted span must actually appear in it. Uncited claims are flagged in the UI
+- Citations are checked after generation: every [n] must point at a passage that was given; a quoted span must actually appear in it. The answer is split into sentences: one with no [n] is marked uncited, and each cited one is checked by a small entailment model against each passage it cites (passes if one supports it; \~20 ms per sentence, batched, \~15M tokens/s at peak on a few dozen GPUs); both kinds are flagged in the UI, except sentences the model classes as making no claim. The check runs after the stream ends; flags appear a moment later, outside the latency budget
 
 **Why rerank:** first-stage search is fast but rough; a reranker reads question and passage together, much better at picking the 8 that matter
 
@@ -130,9 +130,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Permissions are stored as ACL sets (one per folder or distinct permission set) in the Document store; each chunk carries its document's acl_set_id. A folder's permission change updates one set, not millions of chunks
 - Permission events, and group-membership changes from the directory's change notifications, go on a separate high-priority topic, read by a dedicated ACL consumer (not the parsing workers) that applies them to the Document store (versioned) within \~1 min, invalidating cached principals; revocations never wait behind content work. When a document moves to another ACL set, its chunks are re-tagged in the index asynchronously (the final check covers the gap)
-- At query time, Query service expands the user into principals (user + groups, cached ≤ 1 min) and then into readable ACL sets, kept as a per-user bitmap on the shard (TTL ≤ 1 min, dropped when an ACL set it covers changes); a user who can read most sets is filtered by the sets they can't read instead
+- At query time, Query service expands the user into principals (user + groups, cached ≤ 1 min) and then into readable ACL sets, kept as a per-user bitmap on the shard (TTL ≤ 1 min; a group change drops its members' bitmaps and an ACL-set change those of the principals added to or removed from it, so grants and revocations show at once; the ACL consumer publishes these drops to every shard); a user who can read most sets is filtered by the sets they can't read instead
 - The index filters inside the search: only chunks whose acl_set_id is readable are candidates, so restricted chunks can't crowd out allowed ones. When the user can read only a small share of the org (< \~2%), filtered HNSW loses recall, so the search switches to an exact scan over the chunks of the readable sets
-- Final check before the prompt, against the Document store (current ACL sets and live versions, not the index copy): any failing candidate is dropped, so a lagging index can't leak
+- Check against the Document store (current ACL sets and live versions, not the index copy) on the fused candidates before rerank, the same batched query as DD1: any failing candidate is dropped, so a lagging index can't leak
 - Every answer is logged with the user, the chunks used and their ACL sets, for audit
 
 **Why filter in the index and check again:** filtering only after search can return nothing useful; trusting only the index trusts a copy that may lag
@@ -151,7 +151,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Shards hold many small orgs each (org_id is a partition within the shard), so a query touches one shard; large orgs (tens of millions of chunks) are split by doc_id hash over several shards, queried in parallel
 - Compression: 8-bit quantized vectors (\~1 TB) in memory, full vectors on disk to re-score the top candidates
-- Each shard has 2+ replicas across zones; queries go to the least-loaded replica; ingestion writes to all
+- Each shard has 2+ replicas across zones; queries go to the least-loaded replica. Ingestion writes go to a per-shard log (a Kafka partition) that every replica applies at its own pace; a replica that is down or > \~1 min behind is taken out of query rotation and rejoins only once it has applied the log to its head
 - Per-org query quotas and separate replica pools for the biggest orgs, so one firm's burst doesn't affect others
 - LLM cost: \~8 passages × 500 tokens + question ≈ 5k prompt tokens per question → \~5M prompt tokens/s at peak
 - Latency budget: embed question \~30 ms, hybrid search \~100 ms, Document store check \~20 ms, rerank \~50 ms → \~200 ms retrieval; LLM first token \~1–2 s

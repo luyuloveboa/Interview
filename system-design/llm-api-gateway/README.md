@@ -108,11 +108,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - One Lua script per request: take 1 from the key's rpm bucket and reserve the estimated tokens from its tpm bucket, recording reservation:{key_hash}:request_id; over either → 429 with Retry-After, nothing taken
 - Estimate = prompt tokens (exact tokenizer for our models when short; bytes ÷ 3 otherwise or for providers) + max_tokens, capped at 4k when max_tokens is omitted; any overage is charged at settle, and the bucket may go briefly negative
-- Settle when the reply ends: charge the backend's reported prompt + output tokens and return the rest. It uses the actual count even if the reservation is gone; a settled marker makes a second settle a no-op
+- Settle when the reply ends, in one script: add (reserved − actual) back to the bucket (negative when the estimate was low; never above the bucket's capacity) and delete the reservation. Reservations live \~1 h, longer than any request, so one is missing only after an earlier settle, a TTL expiry or a Redis failover that lost it; then settle changes nothing (the original debit stands; a rare overage then goes uncounted), so nothing is counted twice. Billing is separate (DD3)
 - A Gateway that crashes mid-stream never settles; the over-reservation heals as the bucket refills within a minute (the reservation's TTL only cleans up)
-- Keys are spread by hash tag {key_hash}: \~50k script calls/s per region over \~10 shards
+- Keys are spread by hash tag {key_hash}: \~100k script calls/s at peak in total (reserve + settle at the NFR's 50k req/s), each region's share on its own cluster of \~10 shards
 - Regions: each region has its own buckets with the key's limit split by its recent traffic share (with a floor, so a quiet region still admits), rebalanced every minute
-- Monthly budgets: Flink keeps month-to-date spend per key in Redis next to its buckets (DD3), read in the same script; a key can overshoot by \~1–2 min of spend
+- Monthly budgets: Flink writes month-to-date spend per key to Redis every \~30 s, next to its buckets (DD3), read in the same script; with Kafka lag a key can overshoot by \~1–2 min of spend
 
 **Why reserve max_tokens:** it never lets a key exceed its limit; clients that set a lower max_tokens get more concurrent requests
 
@@ -152,7 +152,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Orgs can restrict backends (data residency, zero-retention terms); failover only ever picks a backend the org allows
 - The Gateway tracks per backend: error rate, time to first token, open streams. Over a threshold → circuit open for \~30 s, traffic shifts to the next backend
 - Retries only before the first token is sent: after that, the client has partial output, so the stream ends with an error event and the client decides
-- Per-backend concurrency caps protect our GPU pools (each Gateway holds a weighted share of the cap, at least 1, rebalanced every few seconds); when every allowed backend is at its cap, the Gateway returns 429 (overloaded) rather than queueing for minutes. Paid tiers draw from reserved concurrency first
+- Per-backend concurrency caps protect our GPU pools (each Gateway holds a weighted share of the cap, rebalanced every few seconds; when the cap is under \~10 per Gateway, shares are too coarse, so those backends use a shared semaphore in the Rate limit store instead, with the cap split per region (so acquire stays a local call): a counted lease per stream, renewed every \~10 s and expiring \~30 s after its Gateway stops renewing; if that Redis is down, the backend's traffic moves to the next allowed backend until it's back); when every allowed backend is at its cap, the Gateway returns 429 (overloaded) rather than queueing for minutes. Paid tiers draw from reserved concurrency first
 - The Gateway is stateless (state in Redis, Kafka, Postgres), runs in several zones per region behind an L4 load balancer, and streams through without buffering
 
 **Why fail over only before the first token:** after tokens have been streamed, switching backends would splice two different answers together
