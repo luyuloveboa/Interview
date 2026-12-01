@@ -100,12 +100,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Match queue in Redis: one sorted set per time control (bullet, blitz, rapid), scored by rating; ticket details in a hash per ticket
 
 - Join: refused if the player already has a ticket or a game (player_active, SET NX). Otherwise ZADD queue:{time_control} rating player_id, and the ticket hash stores region, deviation and enqueued_at
-- Matchmaker workers (one per time control, or per rating band for big pools; a leader lease each) loop every \~100 ms: two ZRANGE BYSCORE … LIMIT 1 queries, just above and just below a player's rating, find the closest opponent; the pair must fit both players' windows
+- Matchmaker workers (one per time control, or per rating band for big pools; a leader lease each) loop every \~100 ms: one ZRANGE over the band's waiting players in rating order (a few thousand, \~1–2 ms in Redis, \~10 passes/s per worker) and pair neighbors; the pair must fit both players' windows, and among fitting candidates a same-region one wins
 - The window widens with waiting time: ±50 at first, ±100 after 10 s, ±200 after 30 s; high-deviation (new) players start wider
 - Both players are claimed atomically with a Lua script (ZREM both, only if both are still queued)
 - Creating the game is idempotent, keyed by the two ticket ids. If it fails for any other reason, both players are re-queued with their original enqueued_at. The final guard is in the Game DB, not Redis: an active_game row per player inserted with the game, deleted in the same write that finishes or aborts it, with a reaper for crashes (once games move to DynamoDB, DD4: one TransactWriteItems with both players' items, absent or already this game, plus the game header). If the insert fails, the player already in a game is dropped from the queue and only the other is re-queued, so even after a Redis failover drops writes nobody ends up in two games
-- Same-region opponents are preferred for latency; the rule relaxes after a few seconds
-- The result (game_id + game_token) is written to each ticket hash and pushed via Redis pub/sub to the server holding that player's long-poll
+- Same-region preference relaxes after a few seconds, then any region within the window
+- The result (game_id + game_token) is written to each ticket hash and pushed via Redis pub/sub to the server holding that player's long-poll. Tickets expire after \~10 min, and the matchmaker drops one whose player_active no longer points to it, so a duplicate left by a Redis failover dies out
 
 **Rating system:** Glicko-2 (rating + deviation, as Lichess uses)
 
@@ -173,10 +173,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Each game has a header item (game_id, ply 0) holding owner_epoch, players and status. A server that takes over a shard bumps the epoch of each game it loads
 - Each move is one TransactWriteItems: check header epoch = mine, and put (game_id, ply) only if that ply doesn't exist. Only then is it acked and broadcast. Clocks are saved with each move
-- Game server dies → its shards move (\~5 s); players see "reconnecting" and both clocks are paused. The new owner bumps the epoch, rebuilds each game from the store and resumes. The old server's writes now fail the epoch check
+- Game server dies → its shards move (\~5 s); players see "reconnecting" and both clocks are paused. The new owner first bumps each game's epoch (conditional write on the header), then reads its moves and resumes, so no old-owner write can land after that read. The old server's writes now fail the epoch check
 - A player's own network drops → their clock keeps running (normal chess rules); on reconnect the client sends join {last_ply} and gets the missing moves; after \~60 s away the opponent can claim the win
 - Latency: the transaction adds \~10–20 ms (p95), so a move reaches the opponent in \~85 ms in-region. Cross-region pairs (matched after the region rule relaxes) are hosted near one player; the 200 ms p95 target is for same-region games
-- Finished games are marked with their result; old games are archived to S3
+- Size: \~65k moves/s at peak (\~25–35k on average) × \~250 B ≈ 0.55–0.83 TB/day; finished games are marked with their result and moved to S3 after \~30 days
 
 **Why DynamoDB:** \~65k move writes/s is too much for one Postgres; DynamoDB is partitioned by game_id and its conditional writes give strict order and fencing
 
@@ -198,7 +198,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Rating worker computes Glicko-2 for both players and updates Rating DB in one transaction (locking both rows in player_id order) together with a processed_game row
 - Then, for every event, even a replay already processed, it reads both players' ratings back from Rating DB and writes Redis with a version check (a Lua script applies it only if games_played is newer). A crash between the DB commit and Redis heals on redelivery, and out-of-order writes can't go backwards
 - My rank: ZREVRANK in O(log n); top 100: ZREVRANGE, cached \~5 s; players around me: ZREVRANGE rank − 5 … rank + 5
-- 10M players × \~100 bytes ≈ 1 GB per time control: one Redis primary with read replicas
+- A player joins a time control's set only after their first rated game in it, so 10M players × \~100 bytes ≈ 1 GB per time control is a ceiling: one Redis primary with read replicas
 - Rating service (and matchmaking through it) reads rating + deviation from the Redis rating hash; Rating DB stays the source of truth
 
 **Why a Redis sorted set:** rank and range queries are built in and O(log n)

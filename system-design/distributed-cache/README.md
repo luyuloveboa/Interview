@@ -27,7 +27,7 @@ Out of scope: configuring the cache size
 
 **Core** (called through a client library, over a binary protocol on persistent TCP connections)
 
-- set(key, value, ttl_seconds?) → ok (overwrites; no ttl = default maximum TTL of 24 h, which also caps larger TTLs)
+- set(key, value, ttl_seconds?) → ok (overwrites; no ttl = default maximum TTL of 24 h, which also caps larger TTLs; the stored expiry is now + ttl × (0.9–1.0), DD4's jitter)
 - get(key, allow_replica?) → value or miss (an expired key is a miss); the client library also receives expires_at. allow_replica (default off) permits replica reads up to \~0.5 s stale; keys flagged hot (DD4) may be a few seconds stale, even after a delete, whatever the option
 - delete(key) → ok (idempotent)
 

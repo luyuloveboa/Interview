@@ -100,10 +100,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Kafka between ingestion and storage
 
 - Agents (OpenTelemetry Collector or Prometheus agent) batch \~5 s of points, compress them and retry; a local disk buffer covers short outages
-- Ingestion is stateless behind a load balancer: checks the API key, validates, applies per-tenant limits and produces to Kafka. It answers 202 only once all in-sync replicas have the batch (acks=all, RF 3 across zones, min.insync.replicas 2, no unclean leader election), so every point in a 202 is stored
-- The topic is partitioned by series_id (hash of name + sorted labels), keeping each series in order. \~250 MB/s (5M × \~50 bytes) → a few hundred partitions; TSDB shards consume them, and Kafka absorbs bursts and replays after a crash (\~24 h)
-- Cardinality guard, before the 202 (a label like user_id would create millions of series): shards publish per tenant a Bloom filter of active series; a Redis set of series admitted since (keyed by filter generation, cleared once every shard's publish covers it) fills the gap (neither line drawn). Shards also publish each tenant's exact active-series count (summed, one replica each); the filter only answers "known?". A new series is admitted with SADD (counted once) from the instance's share of the tenant's headroom, under a per-tenant cap on new series per second
-- Refused new series are named; the rest of the batch is stored and acked. Over the cap, the agent retries them at each publish (\~1 min); over the quota, they wait for room. With Redis up, a series that stays active (Bloom false positives included) is never refused later: shards charge it to the quota; one returning after going quiet is checked as new
+- Ingestion is stateless behind a load balancer: checks the API key, validates, applies per-tenant limits, produces to Kafka, and answers 202 only once in-sync replicas have the batch (acks=all, RF 3 across zones, min.insync.replicas 2, no unclean leader election)
+- The topic is partitioned by series_id (hash of name + sorted labels), keeping each series in order. \~250 MB/s (5M × \~50 bytes) → a few hundred partitions; Kafka absorbs bursts and replays after a crash: 24 h retained ≈ 21.6 TB, \~65 TB with RF 3
+- Cardinality guard, before the 202 (a label like user_id would create millions of series): shards publish per tenant a Bloom filter of active series, at \~0.01% false positives (\~20 bits a series: an attack of \~60M new series slips \~6k past the cap, later charged to the quota); a Redis set of series admitted since (per filter generation, cleared once every shard's publish covers it) fills the gap (together the Series guard). Shards also publish each tenant's exact active-series count; the filter only answers "known?". A new series is admitted with SADD (counted once) from the instance's share of the tenant's headroom, under a per-tenant cap on new series per second
+- Refused new series are named; the rest is stored and acked; the agent retries them at each publish (\~1 min). With Redis up, a series that stays active (Bloom false positives included) is never refused later: shards charge it to the quota; one returning after going quiet is checked as new
 - Redis down, or its set lost in a failover → each instance uses its local copy of the admitted set (written back on recovery) and admits unchecked series under a small per-instance cap. The one exception: a series admitted elsewhere can be refused until the first shard publish that covers it (normally ≤ \~2 min)
 - TSDB shards never refuse an acked point: their ceiling is soft; series that slipped past are written, counted and alerted
 
@@ -124,7 +124,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** a sharded time-series DB (the Prometheus TSDB design, as in Mimir or VictoriaMetrics) with blocks in S3; the Query service becomes a Querier that fans out
 
-- Sharded by series_id; each shard keeps the last \~2 h in memory (the head block) with a write-ahead log. Replicated 3×: three shards consume the same partition; only one replica uploads each block, and queries merge replicas by timestamp
+- Sharded by series_id; each shard keeps the last \~2 h in memory (the head block) with a write-ahead log. Replicated 3×: three shards consume the same partition; only one replica uploads each block (the lowest-numbered live one; if two race, both PUT identical bytes, so it's harmless), and queries merge replicas by timestamp
 - Memory: \~50M series × \~3 KB ≈ 150 GB for one copy of the head → \~20 shards of \~7.5 GB (\~250k points/s each), × 3 replicas = 60 nodes
 - Compression (Gorilla): timestamps stored as delta-of-delta, values XOR'd with the previous one → \~1.5 bytes per point instead of 16 → \~650 GB/day
 - Every 2 h the head becomes an immutable block (per-series chunks + label index) uploaded to S3
@@ -155,7 +155,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Percentiles: latency is sent as histogram bucket counters, so p99 by region = histogram_quantile over the summed bucket rates. Bucket counts add up across hosts and time; averaging each host's p99 would be wrong
 - The API service splits a query by time bucket and caches finished buckets in Redis. Buckets inside the late-data window (\~1 h) aren't cached, because late points can still change them; when an older backlog is compacted in, the cached buckets for that tenant and time range are invalidated
 - Guardrails: max series per query, timeouts and per-user concurrency
-- Retention: 5-minute rollups 90 days (\~1.3T rows), 1-hour rollups 2 years (\~0.9T rows); at \~10 bytes a compressed row ≈ 20 TB in S3, more than 15 days of raw (\~10 TB) but cheap, and a query reads only its own series
+- Retention: 5-minute rollups 90 days (\~1.3T rows), 1-hour rollups 2 years (\~0.9T rows); at \~10 bytes a compressed row ≈ 20 TB in S3 (at \~20 B, with min/max/sum/count/last, \~44 TB: still cheap), more than 15 days of raw (\~10 TB), and a query reads only its own series
 
 **Why 5 minutes, not 1:** at a 10 s interval a 1-minute bucket holds only 6 points; storing 5 aggregates for it saves nothing
 

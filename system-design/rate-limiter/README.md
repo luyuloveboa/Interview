@@ -93,7 +93,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Redis, holding one bucket per (rule, client key)
 
 - Keys are hash-tagged by client ({user:123}:r7), so all of one client's buckets sit on one shard and one Lua script checks them together: refill by elapsed time, take a token from each only if all allow. The script is atomic, so two gateways can't both take the last token
-- A request with a user key and an IP key touches at most two shards, called in parallel; a token taken by one before the other says no isn't refunded (slightly strict, acceptable)
+- A request touches one shard per key it's limited on (user or API key, plus the IP): up to three, called in parallel; a token taken by one before the other says no isn't refunded (slightly strict, acceptable)
 - Time comes from Redis (TIME) inside the script, so gateway clock skew doesn't matter
 - Idle buckets expire (TTL = time to refill completely). \~300M active keys (users, IPs, API keys × rules) × \~200 B ≈ 60 GB
 
@@ -132,7 +132,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** each shard gets a replica with automatic failover; each rule has a failure mode; the load balancer sends each client key to a preferred pair of gateways
 
 - Each primary has a replica in another zone. Redis Cluster promotes it after its node timeout plus an election (\~10–20 s unless tuned); the circuit breaker and local limiter below cover that gap. Asynchronous replication may lose a few seconds of counts, which is fine
-- Fail open (most rules): if Redis doesn't answer within \~5 ms, use a local in-memory bucket per gateway. For this, the L7 load balancer now hashes each request on its primary client key (user_id or API key from the token; the IP for anonymous traffic) to a preferred pair of gateways, spilling elsewhere only on overload. The pair splits the key's traffic evenly, and each runs half of each rule on that key: refill limit / 2 per window, capacity burst / 2 rounded up to at least 1 token (so limit = 1 still admits a request), so a client stays at about its limit, at most 2× for tiny limits, however many gateways there are; rules on other keys (an IP rule for logged-in traffic) aren't enforced during the outage, since their traffic is spread over all gateways and a limit / N slice would reject almost everything; hot keys that spill can exceed their limit during an outage
+- Fail open (most rules): if Redis doesn't answer within \~5 ms, use a local in-memory bucket per gateway. For this, the L7 load balancer (in front of the gateways, not drawn) now hashes each request on its primary client key (user_id or API key from the token; the IP for anonymous traffic) to a preferred pair of gateways, spilling elsewhere only on overload. The pair splits the key's traffic evenly, and each runs half of each rule on that key: refill limit / 2 per window, capacity burst / 2 rounded up to at least 1 token (so limit = 1 still admits a request), so a client stays at about its limit, at most 2× for tiny limits, however many gateways there are; rules on other keys (an IP rule for logged-in traffic) fall back to limit / N per gateway, rounded up to 1: their traffic is spread over all N gateways, so that's about the limit in total (looser only for tiny limits), and a botnet with valid tokens is still held by both its user and IP rules; hot keys that spill can exceed their limit during an outage
 - Fail closed (sensitive endpoints such as login and password reset): reject with 503, because a brute-force attack costs more than a short outage there
 - A circuit breaker stops calling a dead shard for a few seconds, so timeouts don't pile up
 
@@ -153,7 +153,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Ops edit rules through the Rules service, which validates them and stores versioned rules in the Rules DB (Postgres)
 - Each gateway holds a long poll to the Rules service with the rule-set version it has; the call returns as soon as a newer version exists, and gateways also re-fetch every \~30 s as a backup. New rules apply within seconds
 - All matching rules apply, each with its own bucket: an endpoint rule (10 posts/min) stacks with the global per-user rule (100 requests/min)
-- A changed rule keeps existing buckets: the new capacity and refill rate apply from the next check
+- A changed rule keeps existing buckets, clamped to the new capacity; the new refill rate applies from the next check
 - Tiers come from the API-key record or the user's token, cached for a few minutes, so an upgrade takes effect within that window
 
 **Why push and cache:** rules are read on every request but change rarely; a lookup per request would add latency

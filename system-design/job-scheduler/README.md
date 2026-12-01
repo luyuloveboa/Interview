@@ -30,7 +30,7 @@ Out of scope: cancelling or rescheduling jobs
 
 - POST /jobs {task_id, schedule: {type: now | at | cron, value, timezone}, params} + Idempotency-Key → job_id
 - GET /jobs/{id} → the job, its next run and recent executions (status, attempts, last error)
-- GET /jobs?status=&from=&to=&cursor= → the user's executions
+- GET /jobs?status=&from=&to=&cursor= → the user's executions (the cursor holds the last key read in each of the 10 GSI shards; a page merges the 10 queries by scheduled_time)
 
 **Below the line**
 
@@ -45,7 +45,7 @@ Auth: user session; tasks are registered ahead of time by developers
 - **task**: task_id PK, name, handler (code loaded by a worker pool), timeout, max_attempts
 - **job**: job_id PK, user_id, task_id, schedule (a time or a cron expression + time zone), params, created_at
 - **idempotency**: (user_id, Idempotency-Key) PK → job_id, expires after \~24 h
-- **execution** (one run of a job): key (hour#shard, scheduled_time#execution_id), DD1/DD4; execution_id = hash(job_id, scheduled_time), job_id, user_id, scheduled_time, status (pending / queued / running / succeeded / failed), attempt, next_attempt_at, lease_expires_at, last_error, started_at, finished_at
+- **execution** (one run of a job): key (hour bucket, scheduled_time#execution_id), the hour becoming hour#shard in DD4; execution_id = hash(job_id, scheduled_time), job_id, user_id, scheduled_time, status (pending / queued / running / succeeded / failed), attempt, next_attempt_at, lease_expires_at, last_error, started_at, finished_at
 
 **Used by the deep dives**
 
@@ -108,7 +108,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** a job queue (SQS) with per-message delay; the Scheduler loads work a few minutes ahead
 
-- Each minute, the Scheduler reads only the new slice [last horizon, now + 5 min) plus any overdue pending executions (from the sparse unfinished index), and sends each to SQS with DelaySeconds = scheduled_time − now (up to 15 min). The message becomes visible at the right second
+- Each minute, the Scheduler reads only the new slice [last horizon, now + 5 min) plus any overdue pending executions (from the sparse unfinished index), and sends each to SQS with DelaySeconds = scheduled_time − now (up to 15 min), 10 per SendMessageBatch call (\~1k calls/s at peak). The message becomes visible at the right second
 - Order: send first, then mark queued (pending → queued, conditional). A crash in between leaves it pending, so it's sent again; a duplicate is harmless because a worker only runs an execution it can move from pending or queued to running (a delay-0 message can arrive before the mark)
 - Whoever inserts an execution due before the horizon + a margin (now + \~6 min) sends it right away with the right delay (a duplicate is harmless): Job service for new jobs, and the Scheduler pass that inserts a recurring job's next run inside the window. The horizon is stored with the Scheduler's shard lease, so a failover resumes from it
 - Workers long-poll the queue and start a job the moment it appears: typically < 1 s late
@@ -128,14 +128,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** visibility-timeout leases with heartbeats, retries the worker controls, a leased Scheduler leader, a sweeper
 
-- A worker takes a message (carrying attempt m) and moves the execution from pending or queued → running, setting lease_expires_at, conditional on the row's attempt ≤ m; it sets attempt = m, and a message older than the row's attempt is dropped. Heartbeats extend both the lease and the message's visibility. A second copy of the message finds it running with a live lease and is dropped
+- A worker takes a message (carrying attempt m) and moves the execution from pending or queued → running, setting lease_expires_at, conditional on the row's attempt ≤ m; it sets attempt = m, and a message older than the row's attempt is dropped. Heartbeats every \~10 s extend the lease \~25 s and the message's visibility \~30 s ahead, so the lease expires first. A second copy of the message finds it running with a live lease and is dropped
 - Worker dies → heartbeats stop → the message reappears; a worker may take over a running row only once its lease has expired, setting attempt = row's attempt + 1 (conditional on the old value); a sweeper takeover instead sends a message first, then marks running → queued with attempt + 1, the same send-then-mark order as a task failure; if the row is already at max_attempts, the takeover (worker or sweeper) sends it to the DLQ, then marks it failed, instead, so a task that kills its worker still ends there
 - Task fails → the worker records last_error, re-sends with attempt + 1 and a backoff delay (10 s, 1 min, 5 min; all within SQS's 15-min limit, so a retry never moves the row), then marks it running → queued, setting attempt = a + 1 and next_attempt_at, conditional on attempt = a (the same send-then-mark order as DD2; a first run's next_attempt_at is its scheduled_time). After max_attempts the worker sends it to a dead-letter queue, then marks it failed
-- A job can run twice (a slow worker whose lease ran out), so tasks get the execution_id and attempt and are expected to be idempotent
-- Scheduler: two or more instances; a lease (in DynamoDB) makes one the leader, and another takes over within seconds if it dies
-- A sweeper (attempt starts at 1; pending and queued rows are re-sent with their current attempt; only a running row with an expired lease counts as a used attempt, via the takeover above) reads the sparse unfinished index and re-sends executions running with an expired lease, pending ones past their time, and queued ones far past their next_attempt_at (when the message becomes visible), since a queued row always already has a message
+- A job may run twice, so tasks must be idempotent (by execution_id)
+- Scheduler: 2+ instances, one leader by DynamoDB lease
+- A sweeper, every \~30 s (attempt starts at 1; pending and queued rows are re-sent with their current attempt; only a running row with an expired lease counts as a used attempt, via the takeover above) reads the sparse unfinished index and re-sends executions running with an expired lease, pending ones past their time, and queued ones > \~2 min past their next_attempt_at (when the message becomes visible), since a queued row always already has a message
 
-**Why at least once:** exactly once isn't possible across crashes without the task's help; at least once plus idempotent tasks is the standard deal
+**Why at least once:** exactly once isn't possible across crashes without the task's help
 
 **When things fail:** SQS unavailable → executions stay pending in the table and are sent (overdue) when it's back
 
@@ -152,8 +152,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - One hour bucket would be a hot partition, so the key becomes hour#shard (0–199): each execution's shard = hash(execution_id) mod 200, so a retried insert hits the same key, and each Scheduler instance holds the lease for a range of shards. A pass reads its shards in parallel
 - Writes: \~4 per execution (insert, queued, running, done) ≈ 40k/s across \~200 hot partitions (\~200/s each, \~400/s at a 2× spike); each also hits up to three GSIs (\~160k), plus heartbeats: provision \~200k+ write units/s
 - Workers are long-lived processes with many slots and the task code already loaded, grouped in pools per task family: 10k/s × \~5 s average ≈ 50k busy slots across a few hundred hosts
-- Pre-scaling: the Scheduler knows how many executions are due in the next 5 minutes. Cron jobs bunch at :00 (and hh:00): plan for \~2× peak, \~20k due in one second, so pools scale to \~100k slots just before, SQS absorbs the rest, and table capacity is provisioned for 2× (\~400k write units/s); starts stay within \~2 s; the age of the oldest message is only a backstop alarm
-- Long jobs (minutes) get their own queue and pool, so they don't hold slots short jobs need
+- Pre-scaling: the Scheduler knows how many executions are due in the next 5 minutes. Cron jobs bunch at :00 (and hh:00): recurring jobs that don't ask for an exact second are spread over their first \~30 s, so the per-second peak stays \~2× the NFR's 10k/s average (\~20k/s). It sends the due counts per pool to the autoscaler (not drawn), which scales pools to \~2× (\~100k slots) just before as headroom; SQS absorbs the rest, and table capacity is provisioned for 2× (\~400k write units/s); starts stay within \~2 s; the age of the oldest message is only a backstop alarm
+- Long jobs (minutes) get their own queue and pool (not drawn), so they don't hold slots short jobs need
 
 **Why shard the time bucket:** time-ordered keys put all current writes on one partition; shards spread the load while keeping each read a cheap range
 

@@ -85,7 +85,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** read replicas; a short-lived cache
 
 - Availability service reads from Postgres read replicas: SELECT item_id, SUM(quantity) FROM inventory WHERE dc_id IN (…) AND item_id IN (…) GROUP BY item_id, served by the (dc_id, item_id) primary key
-- That's \~10 DCs × 50 items = 500 key lookups per query, so each instance holds (dc_id, item_id) → quantity in memory and sums the per-DC values itself; the gateway routes by coarse location so each instance covers a few metros. Looked up key by key, a cold cache would be 20k × 500 = 10M lookups/s. Instead an instance loads its metros' whole stock before taking traffic (\~100 DCs × 100k items ≈ 10M rows, \~200 MB) and refreshes each DC every \~5 s with one query for rows changed since its watermark (the max updated_at it has read) minus \~30 s, plus a full reload per DC hourly (every write sets updated_at; index (dc_id, updated_at); repeats are harmless): instances × DCs ÷ 5 s, a few thousand queries/s with \~2 instances per metro group, whatever the customer traffic. A DC not held in memory is read point by point from a replica
+- That's \~10 DCs × 50 items = 500 key lookups per query, so each instance holds (dc_id, item_id) → quantity in memory and sums the per-DC values itself; the gateway routes by coarse location so each instance covers a few metros. Looked up key by key, a cold cache would be 20k × 500 = 10M lookups/s. Instead an instance loads its metros' whole stock before taking traffic (\~100 DCs × 100k items ≈ 10M rows, \~200 MB) and refreshes each DC every \~5 s with one query for rows changed since its watermark (the max updated_at it has read) minus \~30 s, plus a full reload per DC hourly (every write sets updated_at; index (dc_id, updated_at); repeats are harmless): instances × DCs per instance (\~100) ÷ 5 s, a few thousand queries/s with \~2 instances per metro group, whatever the customer traffic. A DC not held in memory (a misrouted query) is read point by point from a replica, capped at \~2 such DCs per query and \~1k lookups/s per instance; past that the DC is left out and the gateway's routing is fixed
 - Numbers shown may be up to \~10 s stale; that's fine because the order step re-checks on the primary (DD3)
 - Orders use only the primary, so browsing load stays off its CPU and I/O
 
@@ -130,15 +130,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** Order service places the whole order in one transaction on the primary
 
-- First, look up (customer_id, Idempotency-Key): if that order exists, return it (a `rejected` row → 422); nothing else runs
+- First, look up (customer_id, Idempotency-Key) on the primary: if that order exists, return it (a `rejected` row → 422); nothing else runs
 - Candidate DCs = the reachable DCs for the delivery cell, nearest first. If the cell's region isn't the key's region (a drifted retry), skip planning and go straight to the transaction, which returns the existing order or the 422 (DD4)
 - Plan: read their current stock from the primary, without locks. Prefer one DC that has every item; otherwise split across the fewest DCs (each part is its own delivery)
-- Commit in one transaction: insert the order row first (UNIQUE (customer_id, key), so a concurrent duplicate waits here and then returns the stored order without touching stock); then, in (dc_id, item_id) order to avoid deadlocks, UPDATE inventory SET quantity = quantity − q, updated_at = now() WHERE dc_id = ? AND item_id = ? AND quantity >= q for each planned row; then insert the lines
-- An update that matches 0 rows (someone just took that stock) → roll back, re-plan with fresh numbers (up to \~3 tries). 409 only when the candidate DCs together are short, listing those items
+- Commit in one transaction: insert the order row first (UNIQUE (customer_id, key), so a concurrent duplicate waits here and then returns the stored order without touching stock); then check the cell's region against the key's (mismatch → the row is kept as `rejected`, commit, 422; DD4); then, in (dc_id, item_id) order to avoid deadlocks, UPDATE inventory SET quantity = quantity − q, updated_at = now() WHERE dc_id = ? AND item_id = ? AND quantity >= q for each planned row; then insert the lines
+- An update that matches 0 rows (someone just took that stock) → roll back, re-plan with fresh numbers (up to \~3 tries, then 503 with Retry-After). 409 only when the candidate DCs together are short, listing those items
 
 **Why one relational transaction:** atomic across items and DCs (all in one region, DD4), simple and correct; even the hottest rows (a popular item in one DC) see only a few orders per second
 
-**When things fail:** database failover mid-transaction → nothing was committed; the client retries with the same key
+**When things fail:** database failover mid-transaction (\~30 s, DD4) → nothing was committed; the client retries with the same key
 
 ### Step 4 · DD4 Scale by region: shard the inventory
 
@@ -153,10 +153,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Regions are a fixed split by metro. Each cell belongs to exactly one region, and only that region's DCs serve it, for both availability and ordering, so what customers see matches what they can order
 - Trade-off: a border cell ignores a reachable DC across the border (rare: borders run through sparse areas)
 - The Reachability job keeps only the cell's own region's DCs before taking the nearest \~10; Nearby DC service returns the region with the DC list; Availability and Order services route to that shard, so an order's transaction stays on one shard
-- Retries route by key, not by location: GPS drift could carry a retry across a border. The availability response names the region; the client makes its Idempotency-Key region:uuid and reuses it on every retry, so all retries reach the same shard, which returns the existing order if the key is there. The region check runs inside the transaction, after the order-row insert (DD3), so a retry racing an in-flight attempt waits on the UNIQUE key and gets that order. A new order whose cell left the region commits its key as a `rejected` row and gets 422 "region changed". The first commit under a key decides, so a slower original attempt gets the same 422 and the client re-orders once: a fresh availability call, then a new region:uuid key. A rejected row reserves no stock. No availability call yet → the client asks for one before ordering
+- Retries route by key, not by location: GPS drift could carry a retry across a border. The availability response names the region; the client makes its Idempotency-Key region:uuid and reuses it on every retry, so all retries reach the same shard, which returns the existing order if the key is there. The region check runs in the transaction after the order-row insert (DD3): a racing retry waits on the UNIQUE key and gets that order; a cell that left the region commits the key as `rejected` (no stock) → 422 "region changed", and the client re-orders with a fresh availability call and a new key. The first commit under a key decides; with no availability call yet, the client makes one first
 - order_id starts with the region, so GET /orders/{id} finds the shard
 - Each shard: a primary, two standbys with quorum commit (an order is confirmed only once a standby has it, and losing one standby blocks nothing), and read replicas
 - The item catalog is small and global, so it's replicated to every region
+- Size: stock is 10k DCs × \~100k items ≈ 1B rows (\~50 GB); orders \~10M/day × \~1 KB ≈ 10 GB/day, kept 90 days in Postgres (\~1 TB over the shards), then archived to S3
 
 **Why shard by region:** orders and availability are local by nature; a problem in one metro doesn't affect the others, and each shard stays small enough to fail over and back up quickly
 

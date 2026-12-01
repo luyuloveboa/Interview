@@ -106,7 +106,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Cost:** a transform costs O(ops since base_rev); a client that falls far behind re-syncs from a snapshot (DD3)
 
-**When things fail:** a transform bug makes copies diverge silently → every \~200 revs, or when a doc goes idle with revs since the last check, the server hashes a copy of the doc at that rev in the background (≤ \~25k/s fleet-wide, off the ack path) and sends it; clients keep hashes of their confirmed state (pending ops excluded) at every 200th rev, compare an idle check only if still at that rev, and on mismatch reload the server's copy
+**When things fail:** a transform bug makes copies diverge silently → at each rev that is a multiple of 200, and when a doc goes idle, the server hashes its copy at that rev in the background (≤ \~25k/s fleet-wide, off the ack path) and sends (rev, hash). Each client hashes its confirmed state (pending ops excluded) when it reaches a multiple of 200, keeping only the latest few, and hashes on demand for an idle check if it is still at that rev; otherwise it skips the check. On mismatch it reloads the server's copy (a background task in the Collaboration service, not drawn)
 
 ### Step 2 · DD2 One sequencer per doc: add WebSocket gateway, etcd
 
@@ -118,20 +118,20 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** WebSocket gateway, a shard map in etcd
 
-- Each open doc is owned by exactly one Collaboration server, which keeps it in memory and orders all its edits
-- Ownership is by shard: hash(doc_id) picks one of \~16k shards, and etcd holds only shard → server (with an epoch per shard) plus one lease per server. Per-doc keys would mean \~5M leases and a Raft write per open and close
-- The WebSocket gateway watches the shard map, caches it, and routes every connection for a doc to its shard's server
+- Each open doc is owned by one Collaboration server, which keeps it in memory and orders its edits
+- Ownership is by shard: hash(doc_id) picks one of \~16k shards, and etcd holds only shard → server (with an epoch per shard) plus one lease per server (the servers' lease line to etcd isn't drawn). Per-doc keys would mean \~5M leases and a Raft write per open and close
+- The WebSocket gateway caches the shard map (watch) and routes each doc's connections to its owner
 - One server easily handles a doc with 100 editors and owns many shards: \~5k open docs, \~0.5–5 GB of doc state at 100 KB–1 MB a doc, so \~1k servers hold 5M open docs (\~5k ops/s each); rebalancing moves whole shards: the shard is first marked as moving with a new epoch; the old owner sees it (or fails to renew its lease), closes that shard's connections and stops serving it; only then does the map name the new owner, and it loads each doc when clients reconnect. Servers refuse docs from shards they don't hold
 - Fencing: every op-log write is conditional on the write's first rev = last + 1 and on the shard epoch stored in doc_head being ≤ the writer's, so a server that lost its shard (GC pause, network split) can't append once the new owner has written; until then the rev condition keeps each doc's order. The controller sets a shard's epoch once, at assignment, as (failover generation, counter), so epochs only rise, also after a region failover; servers never derive it on load
 
-**Why etcd:** small, strongly consistent, with leases and watches; the map is tiny and changes only when servers join, leave or rebalance. ZooKeeper would also work
+**Why etcd:** small, strongly consistent, with leases and watches; the map is tiny and rarely changes
 
-**Why a separate WebSocket gateway:** long-lived connections need sticky routing by doc, and survive Collaboration server restarts by reconnecting to the new owner
+**Why a separate WebSocket gateway:** long-lived connections need sticky routing by doc and survive owner restarts
 
 **When things fail:**
 
-- Collaboration server dies → its one lease expires (\~5 s) and a controller (leader-elected through etcd, not drawn) reassigns its shards with new epochs; the new owner loads snapshot + recent ops when clients reconnect. Clients resend unacknowledged ops (DD5)
-- etcd unavailable → gateways keep routing with their cached map and owners keep serving; only reassigning shards waits
+- Collaboration server dies → its one lease expires (\~5 s) and a controller (leader-elected through etcd, not drawn) reassigns its shards with new epochs; the new owner loads snapshot + recent ops when clients reconnect and rebuilds dedupe state (client_id → last seq) from the snapshot's saved map plus later ops' (client_id, seq). Clients resend unacked ops (DD5)
+- etcd down → cached maps keep routing and owners keep serving; only reassignment waits
 
 ### Step 3 · DD3 Storage: add snapshots, Snapshot worker, Kafka
 
@@ -145,14 +145,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Order for every op: transform and apply it in memory, write it to the op log, and only then ack the sender and broadcast it to everyone else. Nobody sees an op that isn't stored
 - The write is one DynamoDB transaction: put the op at key (doc_id, rev) only if that rev doesn't exist yet, and update doc_head (latest_rev, epoch) only if latest_rev = (first rev of the write) − 1 and epoch ≤ the writer's, so ordering and fencing come from the DB
-- Cost: \~5M two-item transactions/s ≈ 20M write units/s (a transaction costs double), the system's largest bill. 5M ops/s is already after clients merge buffered keystrokes (DD1), and the average doc sees \~1 op/s, so batching saves little. Only hot docs batch: above \~50 ops/s, ops within \~10 ms are written as one op-log item covering that rev range, so a 100-editor doc stays under DynamoDB's \~1k write units/s per partition
-- Every \~1,000 ops, or when a doc goes idle, the Snapshot worker reads the previous snapshot + the ops since, writes the new full document to S3 and records snapshot_rev in the doc's head item. Opening a doc = latest snapshot + ops after it
-- Volume: \~5M ops/s at peak, \~1.5M/s averaged over a day, × \~300 B ≈ 40 TB/day. DynamoDB keeps \~3 days (\~120 TB; an op is deleted only after its range is archived, never by plain TTL); older ops move to S3 Standard-IA in per-doc rev ranges written at snapshot time (\~1.2 PB for 30 days, readable per doc for DD5), then are deleted; snapshots kept over time give version history
-- DynamoDB Streams → Kafka feeds version history, email notifications and audit without touching the editing path
+- Cost: \~5M two-item transactions/s ≈ 20M write units/s (a transaction costs double), the largest bill: \~$2M/day on demand at peak rates (\~$0.65M at the daily average), so it runs on reserved provisioned capacity, several times cheaper. 5M ops/s is already after clients merge buffered keystrokes (DD1), and the average doc sees \~1 op/s, so batching saves little. Only hot docs batch: above \~50 ops/s, ops within \~10 ms are written as one op-log item covering that rev range, so a 100-editor doc stays under DynamoDB's \~1k write units/s per partition
+- Every \~1,000 ops, or when a doc goes idle, the Snapshot worker reads the previous snapshot + the ops since, writes the new full document to S3 and records snapshot_rev in the doc's head item: 5M ops/s ÷ 1,000 ≈ \~5k snapshots/s at peak (\~5k S3 PUTs/s, a few thousand $/day). Opening a doc = latest snapshot + ops after it
+- Volume: \~1.5M ops/s averaged over a day × \~300 B ≈ 40 TB/day. DynamoDB keeps \~3 days (\~120 TB; an op is deleted only after its range is archived, never by plain TTL); older ops move to S3 Standard-IA in per-doc rev ranges written at snapshot time (\~1.2 PB for 30 days, readable per doc for DD5), then are deleted; snapshots kept over time give version history
+- DynamoDB Streams → Kafka feeds version history, email and audit, off the editing path
 
-**Why DynamoDB:** partitioned by doc_id, conditional writes for strict per-doc order, millions of writes/s; Bigtable or Spanner would also work
-
-**Why S3 for snapshots:** cheap and durable for large blobs; DynamoDB items are capped at 400 KB
+**Why DynamoDB:** partitioned by doc_id, conditional writes for strict per-doc order, millions of writes/s (Bigtable or Spanner would also work); snapshots go to S3 since items cap at 400 KB
 
 **When things fail:**
 

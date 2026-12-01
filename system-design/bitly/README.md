@@ -33,15 +33,15 @@ Out of scope: user authentication and account management, analytics on link clic
 
 **Below the line**
 
-- DELETE /urls/{short_code} (needs accounts)
+- DELETE /urls/{short_code} (needs accounts, which are out of scope)
 
-Auth: none (accounts are out of scope); creates are rate-limited per IP
+Auth: none; creates are rate-limited per IP
 
 ### Entities
 
 **Core**
 
-- **url**: short_code PK, long_url, id (unique; empty for custom aliases), created_at, expires_at, status (active / expired / disabled)
+- **url**: short_code PK, long_url, id (UNIQUE; NULL for custom aliases, and NULLs don't collide), created_at, expires_at, status (active / expired / disabled)
 
 **Used by the deep dives**
 
@@ -114,7 +114,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Reads and writes are split: the Redirect service is stateless and scales on its own; the Create service stays small
 - Cache-aside: look the code up in Redis (code → long URL, expires_at, status); on a miss, read the database (one read per code at a time) and fill the cache with SET NX, so a fill never overwrites what Create service wrote (TTL 24 h, or until the link expires if sooner)
-- Create service writes each new link into the cache right away, replacing any cached "not found"
+- Create service writes each new link into the cache right away, only after its DB insert has committed (so a failed insert never leaves a live cached link), replacing any cached "not found"
 - Hot set: 1B links × \~500 bytes ≈ 500 GB in total; the \~20% that get almost all clicks (\~100 GB) fit a Redis cluster
 - CDN in front: 302s for popular codes are cached at the edge with Cache-Control s-maxage ≤ 5 min (never past expires_at) and max-age=0, so the CDN keeps them but browsers don't
 - 302, not 301: browsers keep a 301 forever, so we could never expire or change the link; 302 keeps control (and would allow click counting later)
@@ -139,7 +139,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Size: 1B links × \~500 bytes ≈ 500 GB, which fits one Postgres primary; writes are only \~12/s (peaks of a few hundred)
 - Each region has Redirect service instances, a Redis cache and a read replica; redirects never leave the region
-- Create service writes each new link into every region's cache (asynchronously, retried), so it works everywhere before the replicas catch up; a cache miss is answered by the local replica alone
+- Create service writes each new link into every region's cache after the commit (asynchronously, retried), so it works everywhere before the replicas catch up; a cache miss is answered by the local replica alone
 - The primary (one region) takes the rare creates, with synchronous standbys in its own region and in a second one: a create is confirmed only once both have it (\~+60 ms on a rare call). A failed standby is replaced automatically within minutes. If the primary fails, a standby is promoted (creates pause a few minutes, until a replacement standby is attached; no confirmed link is lost); other regions' replicas stay asynchronous
 - If writes or size grow 10×, shard by hash of short_code; a key-value store (DynamoDB, Cassandra) fits this access pattern equally well
 

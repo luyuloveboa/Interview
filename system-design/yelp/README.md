@@ -29,10 +29,10 @@ Out of scope: admin tools to add or edit businesses, map view, recommendations
 
 **Core**
 
-- GET /businesses/search?q=&category=&lat=&long=&radius=&location=&cursor= → businesses (name, avg rating, distance), next_cursor; location = a place name (DD4); lat/long are still sent when known
+- GET /businesses/search?q=&category=&lat=&long=&radius=&location=&place_id=&cursor= → businesses (name, avg rating, distance), next_cursor; location = a place name (DD4), and an ambiguous one returns suggestions [{place_id, name, parent}] instead, which the client repeats with place_id; lat/long are still sent when known
 - GET /businesses/{id} → details, avg_rating, review_count
 - GET /businesses/{id}/reviews?cursor= → reviews, newest first
-- POST /businesses/{id}/reviews {rating 1–5, text?} → review_id (409 if you already reviewed it)
+- POST /businesses/{id}/reviews {rating 1–5, text?} + Idempotency-Key → review_id (409 if you already reviewed it)
 
 **Below the line**
 
@@ -96,6 +96,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The geo filter uses a spatial index on geo_point (BKD tree), so only nearby businesses are examined
 - Paging: the cursor holds the last hit's sort values (search_after, ties broken by business_id); results stop at \~100
 - Business DB changes flow Postgres → Debezium → Kafka → Indexer within seconds, including new averages (DD2)
+- Sizing: \~20k searches/s at peak; 10M docs × \~1 KB ≈ 10 GB plus the places index, so \~3 primary shards with enough replicas (\~5 each) over \~15–20 data nodes at \~1–2k queries/s each
 - Alternative at this size: 10M businesses fit in one Postgres with PostGIS (GiST index) plus full-text search (GIN), served from read replicas. Fewer moving parts, weaker relevance and typo tolerance
 
 **Why Elasticsearch:** text relevance, geo and filters in one index; reads scale by adding replicas
@@ -120,7 +121,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Contention is low: \~12 reviews/s overall, a few a minute even for popular businesses, and the row lock lasts milliseconds
 - Editing a review adjusts the sum by (new − old); deleting subtracts
 - UNIQUE (business_id, user_id): a second insert fails → 409 "you already reviewed this; edit it instead". A check-then-insert in code alone would race; the database makes it safe
-- Retries are safe: a retried POST hits the same constraint; if the stored review has the same rating and text, it's returned instead of a 409
+- Retries are safe: the Idempotency-Key is stored with the review, so a retry with the same key returns that review instead of a 409; the unique constraint still guards against two different requests
 - If reviews are ever sharded, shard by business_id so both the constraint and the rating update stay on one shard
 
 **Why one transaction:** count, sum and review can never disagree
@@ -137,9 +138,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Redis cache for business pages; cursor pagination for reviews; read replicas
 
-- Business service caches the details + first page of reviews in Redis (TTL \~5 min); a miss is rebuilt from a read replica
-- Invalidation rides CDC: a small consumer on Kafka deletes the page key when a review or business change arrives, and again \~5 s later, so a page refilled from a lagging replica is fixed within seconds. A crash after commit can't lose the delete
-- The author sees their own review at once: the POST returns it, and it (or an edit or delete) sets a session marker (business_id, \~5 min); while it's set, that user's views of the page skip the cache and read the primary
+- Business service caches the details + first page of reviews in Redis (TTL \~5 min); a miss takes a short rebuild lock (SET NX, \~2 s) so one request rebuilds from a read replica while others wait briefly for it
+- Invalidation rides CDC: a small consumer on Kafka deletes the page key when a review or business change arrives, and again \~5 s later (it puts the key in a Redis sorted set by due time and a loop deletes what's due), so a page refilled from a lagging replica is fixed within seconds. A crash after commit can't lose the delete
+- The author sees their own review at once: the POST returns it, and it (or an edit or delete) sets a marker in Redis keyed (user_id, business_id), \~5 min; while it's set, that user's views of the page on any device skip the cache and read the primary
 - Reviews come newest first, paged by a cursor (created_at, review_id) on an index (business_id, created_at DESC, review_id DESC), never OFFSET
 - Page reads go to read replicas (except an author's marked views); the primary takes writes
 - Photos and static files come from a CDN (not drawn)

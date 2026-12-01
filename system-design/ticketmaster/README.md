@@ -50,7 +50,7 @@ Auth: user session; hold and confirm need a logged-in user (and, for hot events,
 - **event**: event_id PK, venue_id FK, performer_ids, name, category, start_time, on_sale_at, price_tiers, status, queue K and permutation key id (DD4)
 - **venue**: venue_id PK, name, city, geo, seat map (sections, rows, seats)
 - **ticket**: (event_id, seat_id) PK, section, price_tier, status (available / held / sold), booking_id, hold_expires_at
-- **booking**: (event_id, booking_id) PK, user_id FK, seat_ids, total, status (held / paying / confirmed / failed / expired), expires_at, idempotency_key (UNIQUE (event_id, user_id, key), enforced within one shard; a repeat with the same request returns that booking, a different one gets 422), payment_id, payment_status (none / authorized / captured / voided)
+- **booking**: (event_id, booking_id) PK (booking_id = event_id + ULID, so it names its shard), user_id FK, seat_ids, total, status (held / paying / confirmed / failed / expired), expires_at, idempotency_key (UNIQUE (event_id, user_id, key), enforced within one shard; a repeat with the same request returns that booking, a different one gets 422), payment_id, payment_status (none / authorized / captured / voided)
 
 **Used by the deep dives**
 
@@ -99,11 +99,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Hold: in one transaction, insert a booking (held, expires_at = now + 15 min by the DB clock, Idempotency-Key) and UPDATE the tickets to `held` only where they're `available` or their hold expired. Fewer rows than seats asked → roll back. Walking away just lets the hold expire
 - Confirm: only the booking's own user can confirm. A booking already `confirmed` returns its result at once; otherwise it moves held|paying → `paying` (conditional) and its holds are extended past the payment provider's timeout (+ margin), so they can't expire mid-payment
 - 1. Authorize the card (funds reserved, nothing captured), key booking_id:auth, so a retried confirm never authorizes twice; payment_status = authorized
-- 2. One conditional write: tickets → `sold` and booking → `confirmed`, WHERE the tickets are held by, or already sold to, this booking AND the booking is `paying` or already `confirmed` (a retry passes, a failed booking can't); all N seats must match or it rolls back. 3. Capture (key booking_id:capture) → payment_status = captured
+- 2. One transaction, two conditional UPDATEs: tickets → `sold` WHERE held by, or already sold to, this booking (the row count must be N, else roll back), and booking → `confirmed` WHERE it is `paying` or already `confirmed` (a retry passes, a failed booking can't). 3. Capture (key booking_id:capture) → payment_status = captured
 - The write rolls back (fewer than N seats) or times out → a conditional write moves the booking paying → failed; only if it matched is the authorization voided (booking_id:void). If it didn't, re-read: capture only if the booking is `confirmed`; if it is already `failed`, whoever failed it voids.
-- A reconciler captures confirmed bookings still `authorized`; for a stale `paying` one it first moves it to `failed` (conditional write), then voids; it also voids any failed or expired booking still `authorized`
+- A reconciler (every \~1 min) captures confirmed bookings still `authorized`; for a `paying` one older than \~5 min (well past the payment call's \~30 s timeout) it first moves it to `failed` (conditional write), then voids; it also voids any failed or expired booking still `authorized`
 
-**Why no lock during payment:** a lock held for minutes blocks everyone; a Redis lock could disagree with the DB after a failover. \~1k bookings/s is easy for Postgres
+**Why no lock during payment:** a lock held for minutes blocks everyone, and a Redis lock can disagree with the DB after a failover
 
 **When things fail:**
 
@@ -194,7 +194,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** Booking DB sharded by event_id; seats picked without waiting on locks
 
 - Tickets and bookings of an event live on the same shard (booking key (event_id, booking_id)), so hold and confirm stay one local transaction. Sharding isolates events: one hot on-sale doesn't slow the others
-- \~2k holds/s on one event fits one Postgres primary when transactions are tiny: hold = one INSERT + one conditional UPDATE, sale = one conditional write (tickets + booking); the payment call happens outside any transaction
+- \~2k holds/s on one event fits one Postgres primary when transactions are tiny: hold = one INSERT + one conditional UPDATE, sale = one transaction (tickets + booking); the payment call happens outside any transaction
 - Best available: users ask for "2 seats in section 102"; Booking service picks a block of adjacent free seats from the seat states in Redis and conditionally UPDATEs exactly those rows; if any is taken, it tries the next block. No request waits on another's lock
 - Users who pick an exact seat on the map get an instant "taken" from the seat states if it's held — no retries against the DB
 - GET /bookings/{id} goes straight to the right shard (booking_id encodes event_id); "my bookings" is a per-user index fed by CDC (line not drawn)
