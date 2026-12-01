@@ -85,7 +85,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Click service publishes each click to Kafka (keyed by impression_id; Flink re-keys by ad_id to count), waits for the broker's ack (a few ms), then returns the 302
 - Flink reads the stream and counts clicks per ad in 1-minute tumbling windows by event time. It writes early partial counts every \~10 s and the final count when the window closes (a watermark waits a few seconds for late clicks), so a click shows up within \~10–20 s
-- Writes go to the OLAP store as (ad_id, minute) → clicks with a version (Flink: the window's cumulative count of all events, valid and invalid, so it rises with any change and a replay writes the same value; Spark: a higher tier plus its run sequence, so a later recount wins even if lower): ClickHouse ReplacingMergeTree keeps the highest version per key, and queries read it with FINAL (or argMax)
+- Writes go to the OLAP store as (ad_id, minute) → clicks with a version (Flink: total events × 2^24 + invalid_clicks, where total counts every event, valid and invalid, so it rises with any change, two different rows never share a version, and a replay writes the same value; Spark: a higher tier plus its run sequence, so a later recount wins even if lower): ClickHouse ReplacingMergeTree keeps the highest version per key, and queries read it with FINAL (or argMax)
 - 1-hour and 1-day points are summed from minutes at query time: 30 days at 1 day is at most \~43k minute rows for one ad, still milliseconds
 
 **Why Flink:** stateful event-time windows with exactly-once checkpoints; Spark Structured Streaming also works, with more latency
@@ -127,7 +127,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - When an ad is shown, the ad server (out of scope) creates a unique impression_id and signs (impression_id, ad_id, expires_at) with HMAC; the click URL carries them
 - Click service checks the signature and expiry. Every click is still redirected and published, with valid = false and a reason when the signature is bad, the impression expired, or the ad doesn't match
-- Bot filters run first, before dedup: known bot user agents and data-center IPs inline, then bursts per IP in a stage keyed by IP (a burst is only recognised once it crosses the threshold in its window, so its first clicks can still pass; Spark's recount applies burst rules over the whole hour and re-picks the first valid click, and its answer wins)
+- Bot filters run first, before dedup: known bot user agents and data-center IPs inline, then bursts per IP in a stage keyed by IP (a burst is only recognised once it crosses the threshold in its window; the stage then re-emits that IP's earlier clicks in the window, same click ids, as corrections that move them from valid to invalid without adding to total (allowed lateness is at least the burst window, so a closed minute still takes them); dedup releases an impression only if that same click claimed it, and the next early firing drops them, so they count for seconds, not hours. Spark's recount applies burst rules over the whole hour and its answer wins)
 - Dedup is its own Flink stage keyed by impression_id, after the bot filters: the first *valid* click of an impression counts, in its own minute; later valid repeats are marked invalid. A click already flagged (bot, bad signature) never claims the impression, so a bot click arriving first can't push out the real one. Seen ids stay in state for 24 h (\~1B ids, in RocksDB), and signatures expire within that time
 - Spark applies the same rules and loads the previous 24 h of impression ids when it recounts an hour. Where arrival order and event time pick a different "first" click, the difference is alerted and Spark's answer wins
 - Counts and charts use valid clicks; invalid ones are counted separately for review
@@ -148,11 +148,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Sizing: one Kafka partition takes \~10 MB/s (\~20k small messages/s) and one Flink task tens of thousands of events/s, so even all 10k clicks/s on one ad fits today. Two-stage counting is the plan for 10× growth
 - Kafka is keyed by impression_id (DD1), so a hot ad is already spread across all partitions; dedup gets an impression's repeats together by re-keying on impression_id after the bot stage
-- This replaces DD1's single count keyed by ad_id (after DD3's dedup). Stage 1, keyed by (ad_id, minute, hash(impression_id) mod P) with a fixed P, emits cumulative counts; stage 2, keyed by ad_id, keeps the latest per sub-key and sums them, so rescaling Flink changes nothing and replays are harmless. Stage 2 sees at most P small records per window, not every click, so a viral ad never overloads one task
+- This replaces DD1's single count keyed by ad_id (after DD3's dedup). Stage 1, keyed by (ad_id, minute, hash(impression_id) mod P) with a fixed P, emits cumulative counts; stage 2, keyed by ad_id, keeps the latest per sub-key and sums them, so rescaling Flink changes nothing and replays are harmless. Stage 2 sees at most \~7P small records per window (an early firing every \~10 s plus the final, per sub-key), not every click, so a viral ad never overloads one task
 - There's still one row per ad and minute in the OLAP store
 - Click service is stateless apart from its fallback log volume (DD2), behind a load balancer, and autoscales; the redirect target comes from a cached ad_id → URL map, loaded from the ad server's catalog (out of scope, not drawn); Query service checks ad ownership against the same catalog
 - Query service caches recent answers for a few seconds; the OLAP store has replicas
 
-**Why two stages:** the merge cost is one partial count per task per minute, regardless of how hot the ad is; no hot-ad list has to be detected and shared
+**Why two stages:** the merge cost is \~7 small records per sub-key per minute, regardless of how hot the ad is; no hot-ad list has to be detected and shared
 
 **When things fail:** a Flink task fails → the job restarts from its last checkpoint; Kafka holds the clicks meanwhile

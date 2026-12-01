@@ -139,9 +139,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Business service caches the details + first page of reviews in Redis (TTL \~5 min); a miss is rebuilt from a read replica
 - Invalidation rides CDC: a small consumer on Kafka deletes the page key when a review or business change arrives, and again \~5 s later, so a page refilled from a lagging replica is fixed within seconds. A crash after commit can't lose the delete
-- The author sees their own review at once, from the POST response
+- The author sees their own review at once: the POST returns it, and it (or an edit or delete) sets a session marker (business_id, \~5 min); while it's set, that user's views of the page skip the cache and read the primary
 - Reviews come newest first, paged by a cursor (created_at, review_id) on an index (business_id, created_at DESC, review_id DESC), never OFFSET
-- Page reads go to read replicas; the primary only takes writes
+- Page reads go to read replicas (except an author's marked views); the primary takes writes
 - Photos and static files come from a CDN (not drawn)
 
 **Why cache:** a business page is the same for everyone, so most views become one Redis read

@@ -114,14 +114,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD2 · One sequencer per document
 
-**Problem:** OT needs one place that orders a doc's edits, but there are thousands of Collaboration servers and connections land anywhere
+**Problem:** OT needs one place that orders a doc's edits, but there are \~1k Collaboration servers and connections land anywhere
 
 **Added:** WebSocket gateway, a shard map in etcd
 
 - Each open doc is owned by exactly one Collaboration server, which keeps it in memory and orders all its edits
 - Ownership is by shard: hash(doc_id) picks one of \~16k shards, and etcd holds only shard → server (with an epoch per shard) plus one lease per server. Per-doc keys would mean \~5M leases and a Raft write per open and close
 - The WebSocket gateway watches the shard map, caches it, and routes every connection for a doc to its shard's server
-- One server easily handles a doc with 100 editors and owns many shards (tens of thousands of open docs); rebalancing moves whole shards: the shard is first marked as moving with a new epoch; the old owner sees it (or fails to renew its lease), closes that shard's connections and stops serving it; only then does the map name the new owner, and it loads each doc when clients reconnect. Servers refuse docs from shards they don't hold
+- One server easily handles a doc with 100 editors and owns many shards: \~5k open docs, \~0.5–5 GB of doc state at 100 KB–1 MB a doc, so \~1k servers hold 5M open docs (\~5k ops/s each); rebalancing moves whole shards: the shard is first marked as moving with a new epoch; the old owner sees it (or fails to renew its lease), closes that shard's connections and stops serving it; only then does the map name the new owner, and it loads each doc when clients reconnect. Servers refuse docs from shards they don't hold
 - Fencing: every op-log write is conditional on the write's first rev = last + 1 and on the shard epoch stored in doc_head being ≤ the writer's, so a server that lost its shard (GC pause, network split) can't append once the new owner has written; until then the rev condition keeps each doc's order. The controller sets a shard's epoch once, at assignment, as (failover generation, counter), so epochs only rise, also after a region failover; servers never derive it on load
 
 **Why etcd:** small, strongly consistent, with leases and watches; the map is tiny and changes only when servers join, leave or rebalance. ZooKeeper would also work
@@ -147,7 +147,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The write is one DynamoDB transaction: put the op at key (doc_id, rev) only if that rev doesn't exist yet, and update doc_head (latest_rev, epoch) only if latest_rev = (first rev of the write) − 1 and epoch ≤ the writer's, so ordering and fencing come from the DB
 - Cost: \~5M two-item transactions/s ≈ 20M write units/s (a transaction costs double), the system's largest bill. 5M ops/s is already after clients merge buffered keystrokes (DD1), and the average doc sees \~1 op/s, so batching saves little. Only hot docs batch: above \~50 ops/s, ops within \~10 ms are written as one op-log item covering that rev range, so a 100-editor doc stays under DynamoDB's \~1k write units/s per partition
 - Every \~1,000 ops, or when a doc goes idle, the Snapshot worker reads the previous snapshot + the ops since, writes the new full document to S3 and records snapshot_rev in the doc's head item. Opening a doc = latest snapshot + ops after it
-- Ops stay in the op log for \~30 days (long-offline clients need them, DD5), then move to S3 Standard-IA, still readable; snapshots kept over time give version history
+- Volume: \~5M ops/s at peak, \~1.5M/s averaged over a day, × \~300 B ≈ 40 TB/day. DynamoDB keeps \~3 days (\~120 TB; an op is deleted only after its range is archived, never by plain TTL); older ops move to S3 Standard-IA in per-doc rev ranges written at snapshot time (\~1.2 PB for 30 days, readable per doc for DD5), then are deleted; snapshots kept over time give version history
 - DynamoDB Streams → Kafka feeds version history, email notifications and audit without touching the editing path
 
 **Why DynamoDB:** partitioned by doc_id, conditional writes for strict per-doc order, millions of writes/s; Bigtable or Spanner would also work
@@ -170,7 +170,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Presence store (Redis)
 
 - Cursors and selections are ephemeral: never written to the op log
-- The client sends at most \~10 cursor updates per second (only the latest); the owner coalesces them and broadcasts every \~50–100 ms
+- The client sends a cursor only when it moves, at most \~10/s (only the latest). \~10M connected clients could send up to \~100M/s; in practice \~2/s each (\~20M/s, \~20k/s per server), and the owner coalesces them and broadcasts every \~50–100 ms, so fan-out is per tick, not per move
 - A cursor is a position at a rev and is transformed by later ops (DD1), so it doesn't drift when others type above it
 - Who is in the doc lives in Redis with a 30 s TTL refreshed by heartbeats: a crashed client disappears on its own, and a new owner after failover shows presence at once
 - A doc with thousands of viewers: view-only connections subscribe through Redis pub/sub on fan-out nodes, so the owner sends each update once (line not drawn)
@@ -193,7 +193,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - On reconnect it sends its last rev; the server returns the ops it missed; the client transforms its pending ops against them and resends
 - Lost ack: if a missed op carries this client's own (client_id, seq), the server had already applied it. The client treats it as the ack and drops it from pending, so the text isn't inserted twice
 - The server keeps the last applied seq per client_id; an op it already applied is acked again, not applied twice
-- Long offline (thousands of ops behind): the server composes all ops since the client's rev into one op (read from the op log, or S3 after 30 days); the client transforms its pending ops against it once and resends. Offline longer than we keep ops: the client's version is saved as a copy instead
+- Long offline (thousands of ops behind): the server composes all ops since the client's rev into one op (read from the op log, or S3 after 3 days); the client transforms its pending ops against it once and resends. Offline longer than we keep ops: the client's version is saved as a copy instead
 - Long offline edits can still clash in meaning (both rewrote one paragraph); OT keeps the text consistent and version history lets users restore either version
 
 **Why IndexedDB:** the browser's durable local store; survives a closed tab

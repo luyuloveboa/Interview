@@ -52,7 +52,7 @@ Auth: user JWT on every call; the stream uses its short-lived stream token
 
 **Used by the deep dives**
 
-- **message_dedupe**: (conversation_id, client_message_id) PK → message_id, generation_id, state
+- **message_dedupe**: (conversation_id, client_message_id) PK → message_id, generation_id, state, pending_since
 - **reply_chunk**: (message_id, epoch, offset) → text (checkpoints + final reply)
 - **generation** (DynamoDB): generation_id PK, message_id, conversation_id, user_id, epoch, winning_epoch, lease_until, state
 - **conversation_lock** (DynamoDB): conversation_id PK → generation_id, lease_until
@@ -151,7 +151,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Two checks: the gateway limits requests per minute; Chat service reserves tokens, because only Chat knows the real prompt size (after it builds the context)
 - Token buckets per user, tier and model, in Redis
-- Reserve prompt tokens + max_tokens before generating; settle with the real count when the reply finishes. A reservation has a TTL (10 min), so a crash gives the tokens back instead of leaking them
+- Reserve prompt tokens + max_tokens before generating, keyed by generation_id (same hash tag as the user's bucket) so a retried send can't reserve twice; settle once with the real count when the reply finishes (one Lua script sets {user}:settled:generation_id and adjusts the bucket, so a takeover can't settle twice); the reservation's TTL is refreshed with the generation's lease, so a long reply still finds it. A reservation has a TTL (10 min), so a crash gives the tokens back instead of leaking them
 - Each finished generation emits one usage event keyed by generation_id → Kafka → Flink → Usage DB (billing, monthly quotas, analytics)
 - The token count is also saved on the message in Conversation DB, and a daily job compares it with Usage DB, so a lost event is found and re-sent
 
@@ -204,20 +204,19 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Moderation (input), Output guard (output), deletion in Async workers
 
-- Ownership: the API gateway turns the JWT into a user_id; Chat service checks conversation.user_id on every read and write (the gateway can't know who owns what); streams are protected by the stream token (DD1)
+- Ownership: the gateway turns the JWT into a user_id; Chat service checks conversation.user_id on every read and write; streams need the stream token (DD1)
 - Input: Moderation checks the message synchronously before it goes to the GPU; a flagged message gets a policy refusal, releases the reservation and marks the dedupe row `rejected`
-- Output: the GPU worker streams raw text to Output guard instead of the buffer. The guard releases text in small steps — the first \~20 tokens with a fast classifier, then every \~32 tokens (each step 20–50 tokens) — and each check sees the previous \~200 tokens, so content split across steps is still caught. With the input check (\~50 ms) this puts the first text at \~0.5 s, within the < 1 s goal. The buffer's chunks are now these release steps, not 50 ms chunks
+- Output: the GPU worker streams raw text to Output guard instead of the buffer. The guard releases text in small steps — the first \~10 tokens with a fast classifier, then every \~32 tokens (each later step 20–50 tokens) — and each check sees the previous \~200 tokens, so content split across steps is still caught. First text, typical short prompt (p50) ≈ 0.75 s: client POST then stream GET \~100 ms, gateway + send-flow writes + context \~100, input check \~50, queue \~100, prefill \~150 + first \~10 tokens at \~50 tok/s \~200, guard \~30, SSE \~20 (goal < 1 s). The buffer's chunks are now these release steps, not 50 ms chunks
 - The guard returns the approved offset; the worker saves checkpoints and the final reply only up to it, so the DB never holds unchecked text. Guard writes carry the worker's epoch and pass the same epoch check (DD6)
-- On a violation the guard stops the generation and writes a `stopped` event; the reply is cut at the approved offset
-- Output options: check each chunk before sending it (ours: small delay, nothing unchecked shown) or stream first and pull the message back later (no delay, but it may already be read; low-risk only)
-- Sizing: \~1.5 checks per stream per second → \~450k checks/s at peak, batched on GPU classifiers
+- On a violation the guard stops the generation and writes a `stopped` event; the reply is cut at the approved offset. Sizing: \~1.5 checks per stream per second → \~450k/s at peak, batched on GPU classifiers
+- Instead of checking before release, one could stream first and pull the message back later: no delay, but it may already be read (low-risk only)
 - Delete: set a deleted flag so it disappears at once; Async workers then purge Cassandra, Redis, S3 and analytics data. Usage events (no content) stay
 
 **Why separate services:** moderation changes often and scales on its own GPUs, apart from chat logic. Encryption at rest; no chat content in logs
 
 **When things fail:**
 
-- Input moderation down → a smaller on-host classifier before the GPU; if that fails, refuse "try again": reservation released, dedupe row left retryable
+- Input moderation down → a smaller on-host classifier before the GPU; if that fails, refuse "try again": reservation released, dedupe row marked `rejected` (retryable)
 - A guard node dies → the worker resends from the last approved offset to another guard node; the guard keeps no other state
 - Guard overloaded → hold the stream rather than release unchecked text; after a few seconds end the reply with an error
 - Delete task fails → it retries until it succeeds (SQS in DD6)
@@ -233,8 +232,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** SQS (+ DLQ); fenced leases in GPU scheduler (DynamoDB lease table, lines not drawn); idempotency in Chat service
 
 - Send flow: (1) dedupe row (conversation_id, client_message_id) IF NOT EXISTS, state `pending`, holding the message_id and generation_id chosen now; (2) reserve tokens; (3) input moderation; (4) conversation lock — held by another reply → 409; (5) save the user message and an empty reply `queued`; (6) hand it to the scheduler; then mark the dedupe row `committed`
-- A retry that finds `committed` returns the stored ids. One that finds a stale `pending` or a `rejected` row re-runs the steps with the same ids; every step is an idempotent upsert, so nothing is written twice
-- A 429 marks the reply and the dedupe row `rejected` and releases this request's lock and reservation; a 409 only releases this request's reservation and leaves the other reply's lock alone. A sweeper re-queues replies stuck in `queued` with no lease
+- A retry that finds `committed` returns the stored ids. One that finds a fresh `pending` gets the stored ids and opens the stream (a stream whose reply row is still missing once pending_since is \~60 s old returns a retryable error, so the client re-POSTs); one that finds a stale `pending` (pending_since older than \~60 s, past the send flow's timeout; a re-run refreshes it) or a `rejected` row re-runs the steps with the same ids; every step is an idempotent upsert, so nothing is written twice, and step 5 moves a `rejected` reply back to `queued` (conditional write). Releasing a reservation deletes it and never sets the settled marker, so the re-run can reserve again
+- A 429 at step 2 marks only the dedupe row `rejected`; one at step 6 (scheduler shedding) also marks the reply `rejected` and releases the lock and reservation; a 409 marks the dedupe row `rejected` and releases only this request's reservation, leaving the other reply's lock alone. A sweeper re-queues replies stuck in `queued` with no lease
 - Reply states: queued → running → done / stopped / failed / rejected
 - Leases and epochs live in DynamoDB with conditional writes (linearizable), not Redis. A worker renews its lease every \~5 s (\~60k writes/s at peak); each handover bumps the epoch. The conversation lock is a DynamoDB item renewed with the lease and released on done, cancel or error
 - Fencing the stream: every buffer write goes through a Lua script that checks a per-stream epoch key in the same hash slot ({message_id}), so a paused worker's writes are rejected once it has lost its lease

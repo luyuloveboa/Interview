@@ -41,7 +41,7 @@ Auth: customer session
 
 - **dc**: dc_id PK, location (lat, long), region
 - **item**: item_id PK, name
-- **inventory**: (dc_id, item_id) PK, quantity (CHECK ≥ 0)
+- **inventory**: (dc_id, item_id) PK, quantity (CHECK ≥ 0), updated_at
 - **order**: order_id PK, customer_id, delivery location (lat, long), status (incl. rejected), idempotency_key, created_at; UNIQUE (customer_id, idempotency_key)
 - **order_line**: (order_id, item_id, dc_id) PK, qty
 
@@ -85,7 +85,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** read replicas; a short-lived cache
 
 - Availability service reads from Postgres read replicas: SELECT item_id, SUM(quantity) FROM inventory WHERE dc_id IN (…) AND item_id IN (…) GROUP BY item_id, served by the (dc_id, item_id) primary key
-- That's \~10 DCs × 50 items = 500 key lookups per query, so each instance also caches (dc_id, item_id) → quantity for \~5 s and sums the per-DC values itself. Every customer a DC serves shares those entries, and the gateway routes by coarse location so each instance covers a few metros: popular items come from memory, and replicas see only the misses
+- That's \~10 DCs × 50 items = 500 key lookups per query, so each instance holds (dc_id, item_id) → quantity in memory and sums the per-DC values itself; the gateway routes by coarse location so each instance covers a few metros. Looked up key by key, a cold cache would be 20k × 500 = 10M lookups/s. Instead an instance loads its metros' whole stock before taking traffic (\~100 DCs × 100k items ≈ 10M rows, \~200 MB) and refreshes each DC every \~5 s with one query for rows changed since its watermark (the max updated_at it has read) minus \~30 s, plus a full reload per DC hourly (every write sets updated_at; index (dc_id, updated_at); repeats are harmless): instances × DCs ÷ 5 s, a few thousand queries/s with \~2 instances per metro group, whatever the customer traffic. A DC not held in memory is read point by point from a replica
 - Numbers shown may be up to \~10 s stale; that's fine because the order step re-checks on the primary (DD3)
 - Orders use only the primary, so browsing load stays off its CPU and I/O
 
@@ -133,7 +133,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - First, look up (customer_id, Idempotency-Key): if that order exists, return it (a `rejected` row → 422); nothing else runs
 - Candidate DCs = the reachable DCs for the delivery cell, nearest first. If the cell's region isn't the key's region (a drifted retry), skip planning and go straight to the transaction, which returns the existing order or the 422 (DD4)
 - Plan: read their current stock from the primary, without locks. Prefer one DC that has every item; otherwise split across the fewest DCs (each part is its own delivery)
-- Commit in one transaction: insert the order row first (UNIQUE (customer_id, key), so a concurrent duplicate waits here and then returns the stored order without touching stock); then, in (dc_id, item_id) order to avoid deadlocks, UPDATE inventory SET quantity = quantity − q WHERE dc_id = ? AND item_id = ? AND quantity >= q for each planned row; then insert the lines
+- Commit in one transaction: insert the order row first (UNIQUE (customer_id, key), so a concurrent duplicate waits here and then returns the stored order without touching stock); then, in (dc_id, item_id) order to avoid deadlocks, UPDATE inventory SET quantity = quantity − q, updated_at = now() WHERE dc_id = ? AND item_id = ? AND quantity >= q for each planned row; then insert the lines
 - An update that matches 0 rows (someone just took that stock) → roll back, re-plan with fresh numbers (up to \~3 tries). 409 only when the candidate DCs together are short, listing those items
 
 **Why one relational transaction:** atomic across items and DCs (all in one region, DD4), simple and correct; even the hottest rows (a popular item in one DC) see only a few orders per second

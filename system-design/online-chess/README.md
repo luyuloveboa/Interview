@@ -56,7 +56,7 @@ Auth: user session for HTTP; the WebSocket uses the short-lived game_token
 **Used by the deep dives**
 
 - **ticket** (Redis hash): ticket_id → player, time_control, rating, deviation, region, enqueued_at, status, game_id; plus one sorted set per time control: player → rating
-- **player_active**: player_id → current ticket or game, so nobody is in two games
+- **player_active** (Redis): player_id → current ticket or game; **active_game** (Game DB): player_id PK → game_id, so nobody is in two games
 - **shard_owner** (etcd): shard (= hash(game_id) mod \~4k) → game server, epoch
 - **leaderboard** (Redis): sorted set per time control + rating hash {rating, deviation, games_played}
 - **processed_game**: game_id PK, so a game's rating update is applied once
@@ -103,7 +103,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Matchmaker workers (one per time control, or per rating band for big pools; a leader lease each) loop every \~100 ms: two ZRANGE BYSCORE … LIMIT 1 queries, just above and just below a player's rating, find the closest opponent; the pair must fit both players' windows
 - The window widens with waiting time: ±50 at first, ±100 after 10 s, ±200 after 30 s; high-deviation (new) players start wider
 - Both players are claimed atomically with a Lua script (ZREM both, only if both are still queued)
-- Creating the game is idempotent, keyed by the two ticket ids. If it fails, both players are re-queued with their original enqueued_at. The final guard is a conditional write of player → game, so even after a Redis failover nobody ends up in two games
+- Creating the game is idempotent, keyed by the two ticket ids. If it fails for any other reason, both players are re-queued with their original enqueued_at. The final guard is in the Game DB, not Redis: an active_game row per player inserted with the game, deleted in the same write that finishes or aborts it, with a reaper for crashes (once games move to DynamoDB, DD4: one TransactWriteItems with both players' items, absent or already this game, plus the game header). If the insert fails, the player already in a game is dropped from the queue and only the other is re-queued, so even after a Redis failover drops writes nobody ends up in two games
 - Same-region opponents are preferred for latency; the rule relaxes after a few seconds
 - The result (game_id + game_token) is written to each ticket hash and pushed via Redis pub/sub to the server holding that player's long-poll
 

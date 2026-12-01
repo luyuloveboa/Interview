@@ -24,7 +24,7 @@ Out of scope: resale and transfers, refunds, dynamic pricing, recommendations, v
 - **Low latency:** event pages and search < 300 ms (p95); a seat hold answers in < 1 s
 - **Availability vs consistency:** browsing and search favor availability (seconds stale is fine); booking favors consistency
 - **Bursts and fairness:** a hot on-sale brings \~10M users in minutes for \~50k seats; served in arrival order (random order for everyone who arrives before the sale opens), and the system stays up
-- **Scale:** 100M daily users, reads:writes ≈ 100:1; \~100k live events; \~1k bookings/s normally. A hot on-sale sends 50k+ requests/s to the waiting room, but only \~2k holds/s reach booking
+- **Scale:** 100M daily users, reads:writes ≈ 100:1; \~100k live events; bookings peak at \~1k/s outside on-sales (the daily average is far lower, \~20/s). A hot on-sale sends 50k+ requests/s to the waiting room, but only \~2k holds/s reach booking
 
 ### API
 
@@ -39,7 +39,7 @@ Out of scope: resale and transfers, refunds, dynamic pricing, recommendations, v
 
 **Below the line (waiting room)**
 
-- POST /queue/{event_id} → signed queue ticket {seq} · GET /queue/{event_id}/status → admitted_upto (CDN-cached) · POST /queue/{event_id}/admit → admission token
+- POST /queue/{event_id} → signed queue ticket {seq} · GET /queue/{event_id}/status → admitted_upto (CDN-cached) · POST /queue/{event_id}/rank (early ticket → re-signed with rank, once after opening) · POST /queue/{event_id}/admit → admission token (compares rank)
 
 Auth: user session; hold and confirm need a logged-in user (and, for hot events, an admission token)
 
@@ -47,16 +47,16 @@ Auth: user session; hold and confirm need a logged-in user (and, for hot events,
 
 **Core**
 
-- **event**: event_id PK, venue_id FK, performer_ids, name, category, start_time, on_sale_at, price_tiers, status
+- **event**: event_id PK, venue_id FK, performer_ids, name, category, start_time, on_sale_at, price_tiers, status, queue K and permutation key id (DD4)
 - **venue**: venue_id PK, name, city, geo, seat map (sections, rows, seats)
 - **ticket**: (event_id, seat_id) PK, section, price_tier, status (available / held / sold), booking_id, hold_expires_at
-- **booking**: (event_id, booking_id) PK, user_id FK, seat_ids, total, status (held / paying / confirmed / failed / expired), expires_at, idempotency_key UNIQUE, payment_id, payment_status (none / authorized / captured / voided)
+- **booking**: (event_id, booking_id) PK, user_id FK, seat_ids, total, status (held / paying / confirmed / failed / expired), expires_at, idempotency_key (UNIQUE (event_id, user_id, key), enforced within one shard; a repeat with the same request returns that booking, a different one gets 422), payment_id, payment_status (none / authorized / captured / voided)
 
 **Used by the deep dives**
 
 - **search doc** (Elasticsearch): event fields + venue city / geo + performer names + price range
 - **seat availability** (Redis): per event, counts per section + 2 bits per seat (available / held / sold)
-- **queue** (Redis, per event): next_seq, admitted_upto; queue ticket and admission token are signed JWTs {user_id, event_id, seq or max_seats, exp}
+- **queue** (Redis, per event): next_seq, admitted_upto; queue ticket and admission token are signed JWTs {user_id, event_id, seq, rank or max_seats, exp}
 
 ## Part 2 · Design, step by step
 
@@ -149,6 +149,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Event service reads through a Redis cache (TTL \~5 min); changes from the CDC stream invalidate it; hot events are pre-warmed before the on-sale
 - Request coalescing: on a cache miss only one request goes to the DB, the rest wait for it (no stampede)
 - Seat availability lives in Redis per event: counts per section plus 2 bits per seat (available / held / sold). Booking service updates it on every hold, sale and expiry, and serves GET /events/{id}/seats from it, never from Booking DB
+- Release: a booking that fails releases its tickets in the same write; a sweeper (every \~10 s) expires bookings still `held` past expires_at and frees their tickets WHERE booking_id = it AND status = `held` (a re-held seat is untouched). Bits are set from the ticket rows as they are after each write, and a per-event check against the DB (every few minutes) repairs any a crash left wrong
 - For a hot event, the seat map is published as a snapshot every \~1 s to the CDN, so millions of viewers don't all hit one Redis key
 - Search adds "few left / sold out" badges from the section counts
 - The seat map can be a few seconds stale; every hold (DD1) is checked against the DB, so a stale map can't cause a double sale
@@ -170,8 +171,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Waiting room service + Queue counters (Redis); signed queue tickets and admission tokens
 
-- For a hot event (flagged ahead of time, or automatically when traffic spikes), users join the queue instead of booking: POST /queue gives a signed ticket with a sequence number (Redis INCR). Everyone who arrives before the sale opens gets a random number from that early range, so refreshing early gives no edge
-- Position = my seq − admitted_upto. The waiting room only advances one counter, admitted_upto, and clients read it from the CDN every few seconds: no per-user reads, even with 10M people waiting
+- For a hot event (flagged ahead of time, or automatically when traffic spikes), users join the queue instead of booking: POST /queue gives a signed ticket with a sequence number (Redis INCR). At opening, the job freezes K (one Lua step that also stops early numbering), writes K and the permutation key id to Event DB, and only then marks the queue opened. Early tickets get rank = a keyed permutation of seq over 1..K (a small Feistel cipher over the next power of two ≥ K, cycle-walking until the value is ≤ K: distinct, random, and recomputable after a Redis loss); once /status shows opened, clients call POST /rank with jitter (uncached, stateless: Feistel + key) to get the early ticket re-signed with that rank, and /admit recomputes it for one that wasn't, and later arrivals continue from K+1, so refreshing early gives no edge
+- Position = my rank − admitted_upto (rank = seq for arrivals after K). The waiting room only advances one counter, admitted_upto, and clients read it from the CDN every few seconds: no per-user reads, even with 10M people waiting
 - Admission follows inventory: admitted shoppers still choosing are kept to about the seats not yet held ÷ \~2.5 seats per order, and never more than booking can take (\~2k holds/s). Holds that expire re-open admission
 - When it's your turn you exchange the ticket for an admission token {user_id, event_id, max 4 seats, \~15 min}; Booking service checks it on hold, and the confirm is authorized by the hold itself
 - Sold out is declared only when every seat is sold; until then, waiting users see "all seats are held, some may come back"
@@ -179,7 +180,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:**
 
-- Redis primary lost → tickets are signed and carry their seq, so nobody loses their place; the counters are restored from the highest values seen
+- Redis primary lost → tickets are signed and carry their seq, so nobody loses their place; the counters are restored from the highest values seen, and K from Event DB, so ranks don't change
 - Waiting room down → pause sales for that event rather than let the flood through
 
 ### Step 5 · DD5 Booking under on-sale load: shards, no lock waits

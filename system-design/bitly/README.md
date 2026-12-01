@@ -135,12 +135,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** 1B links, 99.99% redirect availability, users worldwide
 
-**Changed:** URL DB gets a standby and read replicas; Redirect service and cache run in every region
+**Changed:** URL DB gets two synchronous standbys (in-region and a second region) and read replicas; Redirect service and cache run in every region
 
 - Size: 1B links × \~500 bytes ≈ 500 GB, which fits one Postgres primary; writes are only \~12/s (peaks of a few hundred)
 - Each region has Redirect service instances, a Redis cache and a read replica; redirects never leave the region
 - Create service writes each new link into every region's cache (asynchronously, retried), so it works everywhere before the replicas catch up; a cache miss is answered by the local replica alone
-- The primary (one region) takes the rare creates, with a synchronous standby beside it: if the primary fails, the standby is promoted (creates pause \~1 min, no confirmed link is lost); cross-region replicas stay asynchronous
+- The primary (one region) takes the rare creates, with synchronous standbys in its own region and in a second one: a create is confirmed only once both have it (\~+60 ms on a rare call). A failed standby is replaced automatically within minutes. If the primary fails, a standby is promoted (creates pause a few minutes, until a replacement standby is attached; no confirmed link is lost); other regions' replicas stay asynchronous
 - If writes or size grow 10×, shard by hash of short_code; a key-value store (DynamoDB, Cassandra) fits this access pattern equally well
 
 **Why Postgres:** small, simple data with a unique key; replicas are easy
@@ -148,8 +148,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **When things fail:**
 
 - Primary down → creates fail briefly; redirects continue from replicas and caches
+- Either synchronous standby unreachable → creates pause until it's back or replaced, rather than risk a code's loss; redirects continue. After a region failover the other replicas re-sync from the promoted one
 - A region's cache write fails → retried; at worst a new link answers 404 there for \~10 s
-- A whole region down → DNS sends redirects to the next region. If it's the primary's region, a replica elsewhere is promoted: creates pause for minutes, the last seconds of async writes may be lost, and the counter is rebuilt from MAX(id) + margin, so no code is reused
+- A whole region down → DNS sends redirects to the next region. If it's the primary's region, the second region's synchronous standby is promoted: creates pause for minutes, no confirmed link is lost, and the counter is rebuilt from MAX(id) + margin, so no code is reused
 
 ### Step 4 · DD4 Expiration, custom aliases, abuse
 
