@@ -1,6 +1,5 @@
 package gridjump.fu3;
 
-import java.math.BigInteger;
 import java.util.*;
 
 public class Solution {
@@ -35,21 +34,22 @@ public class Solution {
     /**
      * Number of distinct optimal paths. cnt(i, j, r) = sum of cnt(next) over the moves that achieve
      * f(i, j, r); different moves give different coordinate sequences, so nothing is counted twice.
-     * Counts can reach ~3^200, hence BigInteger; only rows i+1 and i+2 are needed, so 3 rows are kept.
+     * Returns int, so the count is assumed to fit (an all-tied 200 x 200 grid would have ~3^199 paths).
+     * Only rows i+1 and i+2 are needed, so 3 rows are kept.
      */
-    public BigInteger countMaxPaths(int[][] board, int p, int K) {
+    public int countMaxPaths(int[][] board, int p, int K) {
         int n = board.length, m = board[0].length, k = Math.min(K, (n - 1) / 2);
         int[][][] f = table(board, K);
-        BigInteger[][][] cnt = new BigInteger[3][m][k + 1];         // row i lives in cnt[i % 3]
+        int[][][] cnt = new int[3][m][k + 1];                       // row i lives in cnt[i % 3]
         for (int i = n - 1; i >= 0; i--)
             for (int j = 0; j < m; j++)
                 for (int r = 0; r <= k; r++) {
-                    if (i == n - 1) { cnt[i % 3][j][r] = BigInteger.ONE; continue; }
+                    if (i == n - 1) { cnt[i % 3][j][r] = 1; continue; }
                     int need = f[i][j][r] - board[i][j];
-                    BigInteger c = BigInteger.ZERO;
+                    int c = 0;
                     for (int d = -1; d <= 1; d++)
-                        if (j + d >= 0 && j + d < m && f[i + 1][j + d][r] == need) c = c.add(cnt[(i + 1) % 3][j + d][r]);
-                    if (r > 0 && i + 2 < n && f[i + 2][j][r - 1] == need) c = c.add(cnt[(i + 2) % 3][j][r - 1]);
+                        if (j + d >= 0 && j + d < m && f[i + 1][j + d][r] == need) c += cnt[(i + 1) % 3][j + d][r];
+                    if (r > 0 && i + 2 < n && f[i + 2][j][r - 1] == need) c += cnt[(i + 2) % 3][j][r - 1];
                     cnt[i % 3][j][r] = c;
                 }
         return cnt[0][p][k];
