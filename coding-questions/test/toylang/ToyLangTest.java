@@ -35,6 +35,13 @@ public class ToyLangTest {
         Check.eq("deep nesting", () -> b(List.of(List.of(List.of(List.of("float"))))).toString(), "[[[[float]]]]");
         Check.eq("function with no params", () -> new toylang.base.Function(List.of(), b("int")).toString(), "[] -> int");
         Check.eq("function returning a tuple", () -> new toylang.base.Function(List.of(b("T1")), b(List.of("T1", List.of()))).toString(), "[T1] -> [T1,[]]");
+        Check.eq("tuple of tuples", () -> b(List.of(List.of("int", "char"), List.of("T1", "T2"), List.of("float", "T3"))).toString(), "[[int,char],[T1,T2],[float,T3]]");
+        Check.eq("single-element tuple", () -> b(List.of("int")).toString(), "[int]");
+        Check.eq("tuple holding a single-element tuple", () -> b(List.of(List.of("int"))).toString(), "[[int]]");
+        Check.eq("function: nested params, tuple return", () -> new toylang.base.Function(List.of(b(List.of("int", "char")), b("T1"), b(List.of("float", List.of("T2", "T3")))), b(List.of("int", "T1"))).toString(), "[[int,char],T1,[float,[T2,T3]]] -> [int,T1]");
+        Check.eq("function: one param", () -> new toylang.base.Function(List.of(b("int")), b("char")).toString(), "[int] -> char");
+        Check.eq("function: empty-tuple param", () -> new toylang.base.Function(List.of(b("int"), b(List.of())), b("T1")).toString(), "[int,[]] -> T1");
+        Check.eq("function: returns empty tuple", () -> new toylang.base.Function(List.of(b("int")), b(List.of())).toString(), "[int] -> []");
         Check.eq("1000-deep nesting doesn't break", () -> {
             Object o = "int";
             for (int i = 0; i < 1000; i++) o = List.of(o);

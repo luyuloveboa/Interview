@@ -15,10 +15,10 @@ public class TypeInference {
 
     /** Can `pattern` (may contain generics) describe `concrete`, consistently with the bindings so far? */
     static boolean match(Node pattern, Node concrete, Map<String, String> bound, Map<String, Node> boundNode) {
-        if (pattern.isTuple()) {
-            if (!concrete.isTuple() || concrete.children.size() != pattern.children.size()) return false;
-            for (int i = 0; i < pattern.children.size(); i++)
-                if (!match(pattern.children.get(i), concrete.children.get(i), bound, boundNode)) return false;
+        if (pattern.isTuple) {
+            if (!concrete.isTuple || concrete.tuple.size() != pattern.tuple.size()) return false;
+            for (int i = 0; i < pattern.tuple.size(); i++)
+                if (!match(pattern.tuple.get(i), concrete.tuple.get(i), bound, boundNode)) return false;
             return true;
         }
         if (isGeneric(pattern.value)) {                              // binds to anything, but always the same thing
@@ -26,14 +26,14 @@ public class TypeInference {
             if (prev == null) boundNode.put(pattern.value, concrete);
             return prev == null || prev.equals(concrete.toString());
         }
-        return !concrete.isTuple() && pattern.value.equals(concrete.value);   // primitive: exact match
+        return !concrete.isTuple && pattern.value.equals(concrete.value);   // primitive: exact match
     }
 
     /** The return type with every bound generic replaced (an unbound one is left as it is). */
     static Node substitute(Node t, Map<String, Node> boundNode) {
-        if (!t.isTuple()) return isGeneric(t.value) && boundNode.containsKey(t.value) ? boundNode.get(t.value) : t;
+        if (!t.isTuple) return isGeneric(t.value) && boundNode.containsKey(t.value) ? boundNode.get(t.value) : t;
         List<Node> kids = new ArrayList<>();
-        for (Node c : t.children) kids.add(substitute(c, boundNode));
+        for (Node c : t.tuple) kids.add(substitute(c, boundNode));
         return new Node(kids);
     }
 
