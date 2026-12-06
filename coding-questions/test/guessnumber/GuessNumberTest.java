@@ -11,23 +11,6 @@ public class GuessNumberTest {
         fu1();
     }
 
-    /** Simulated server: checks every rule and counts calls. */
-    static class Server implements GuessServer {
-        final int upper, secret;
-        final Set<Integer> used = new HashSet<>();
-        Integer pending;
-        int calls = 0;
-        Server(int upper, int secret) { this.upper = upper; this.secret = secret; }
-        public String check(int guess) {
-            calls++;
-            if (guess < 1 || guess > upper) throw new IllegalStateException("guess " + guess + " out of [1, " + upper + "]");
-            if (!used.add(guess)) throw new IllegalStateException("guess " + guess + " repeated");
-            String fb = pending == null ? "PENDING" : pending < secret ? "TOO_LOW" : pending > secret ? "TOO_HIGH" : "CORRECT";
-            pending = guess;
-            return fb;
-        }
-    }
-
     static class BatchServer implements BatchGuessServer {
         final int[] upper, secret;
         final List<Set<Integer>> used = new ArrayList<>();
@@ -91,9 +74,9 @@ public class GuessNumberTest {
     }
 
     static String play(int upper, int secret) {
-        Server s = new Server(upper, secret);
+        GuessServer s = new GuessServer(secret, upper);
         int got = new guessnumber.base.Solution().findNumber(upper, s);
-        return got + " in " + s.calls + " calls";
+        return got + " in " + s.getCallCount() + " calls";
     }
 
     static void base() {
@@ -105,15 +88,18 @@ public class GuessNumberTest {
         Check.eq("upperBound 2, secret 1", () -> play(2, 1), "1 in 2 calls");
         Check.eq("upperBound 2, secret 2", () -> play(2, 2), "2 in 2 calls");
         Check.eq("upperBound 3, secret 3", () -> play(3, 3), "3 in 2 calls");
+        Check.eq("upperBound 100, secret 1", () -> play(100, 1).split(" ")[0], "1");
+        Check.eq("upperBound 5, secret 5", () -> play(5, 5).split(" ")[0], "5");
+        Check.eq("upperBound 1e9, secret 1e9", () -> play(1_000_000_000, 1_000_000_000).split(" ")[0], "1000000000");
 
         int[] opt = optimum(40);
         Check.eq("worst case = exhaustive minimax optimum, every n in 1..40", () -> {
             for (int n = 1; n <= 40; n++) {
                 int worst = 0;
                 for (int s = 1; s <= n; s++) {
-                    Server srv = new Server(n, s);
+                    GuessServer srv = new GuessServer(s, n);
                     if (new guessnumber.base.Solution().findNumber(n, srv) != s) return "wrong answer for n=" + n + " secret=" + s;
-                    worst = Math.max(worst, srv.calls);
+                    worst = Math.max(worst, srv.getCallCount());
                 }
                 if (worst != opt[n]) return "n=" + n + ": worst " + worst + " but optimum " + opt[n];
             }
@@ -126,9 +112,9 @@ public class GuessNumberTest {
         Check.eq("every secret for n = 1000 found within the bound", () -> {
             int worst = 0;
             for (int s = 1; s <= 1000; s++) {
-                Server srv = new Server(1000, s);
+                GuessServer srv = new GuessServer(s, 1000);
                 if (new guessnumber.base.Solution().findNumber(1000, srv) != s) return "wrong for " + s;
-                worst = Math.max(worst, srv.calls);
+                worst = Math.max(worst, srv.getCallCount());
             }
             return worst == bound(1000) ? "ok" : "worst " + worst + " vs bound " + bound(1000);
         }, "ok");
@@ -138,9 +124,9 @@ public class GuessNumberTest {
             List<Integer> secrets = new ArrayList<>(List.of(1, ub, ub - 1, 2));
             for (int i = 0; i < 2000; i++) secrets.add(1 + r.nextInt(ub));
             for (int s : secrets) {
-                Server srv = new Server(ub, s);
+                GuessServer srv = new GuessServer(s, ub);
                 if (new guessnumber.base.Solution().findNumber(ub, srv) != s) return "wrong for " + s;
-                if (srv.calls > bound(ub)) return srv.calls + " calls for " + s;
+                if (srv.getCallCount() > bound(ub)) return srv.getCallCount() + " calls for " + s;
             }
             return "ok";
         }, "ok");
@@ -156,9 +142,9 @@ public class GuessNumberTest {
     static int expectedBatches(int[] upper, int[] secret) {
         int worst = 0;
         for (int i = 0; i < upper.length; i++) {
-            Server s = new Server(upper[i], secret[i]);
+            GuessServer s = new GuessServer(secret[i], upper[i]);
             new guessnumber.base.Solution().findNumber(upper[i], s);
-            worst = Math.max(worst, s.calls);
+            worst = Math.max(worst, s.getCallCount());
         }
         return worst;
     }
