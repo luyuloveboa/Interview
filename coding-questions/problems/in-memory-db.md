@@ -1,43 +1,172 @@
 # Design In-memory Database with Backup
 
-内存数据库：每条记录用一个字符串 `key` 标识，记录里有若干 `field -> value`，全是字符串。
+An in-memory database: each record is identified by a string `key` and holds `field -> value` pairs; all
+keys, fields and values are strings. Missing data reads as `""`, deleting something absent returns `false`.
 
-| 版本 | 新增 |
+| Version | Adds |
 |---|---|
-| base | `setData`、`getData`（缺失返回 `""`）、`deleteData`（删掉返回 `true`，不存在返回 `false`） |
-| FU1 | `scanData(key)`、`scanDataByPrefix(key, prefix)`：按字段名字典序，格式 `"field(value)"` |
-| FU2 | 所有操作的带时间戳版本 `xxxAt(..., timestamp)`；`setDataAtWithTtl`：字段在 `[timestamp, timestamp + ttl)` 内存在 |
-| FU3 | `backup(timestamp)`：保存状态（含剩余 TTL），返回非空且未过期的记录数；`restore(timestamp, timestampToRestore)`：恢复到 `timestampToRestore` 当时或之前最近的一次备份，TTL 从 `timestamp` 重新算 |
+| base | `setData`, `getData` (missing → `""`), `deleteData` (`true` if deleted, `false` if absent) |
+| FU1 | `scanData(key)`, `scanDataByPrefix(key, prefix)`: fields in lexicographic order, formatted `"field(value)"` |
+| FU2 | Timestamped versions `xxxAt(..., timestamp)` of every operation; `setDataAtWithTtl`: the field exists during `[timestamp, timestamp + ttl)` |
+| FU3 | `backup(timestamp)`: save the state (with remaining TTLs), return the number of non-empty, non-expired records; `restore(timestamp, timestampToRestore)`: restore the latest backup at or before `timestampToRestore`, with TTLs counting again from `timestamp` |
 
-## 思路
+## base: set / get / delete
 
-- **base**：`Map<key, Map<field, value>>`。删掉最后一个字段时把整条记录也删掉。FU3 要数"非空记录"，从一开始就只存非空记录，后面最省事。
-- **FU1**：内层换成 `TreeMap`。同一个前缀的字段在排序后是连续的一段，而且从前缀本身开始，
-  所以 `tailMap(prefix, true)` 往后走，遇到第一个不以 prefix 开头的就 `break`。空前缀 = 全部，`scanData` 直接复用。
-  复杂度 O(log F + 命中数)。
-- **FU2**
-  - 值换成 `Entry {value, expireAt}`，在 `[设置时间, expireAt)` 内存活，没有 TTL 的 `expireAt = Long.MAX_VALUE`。
-  - **惰性过期**：不做后台清理，读 / 删 / 扫描碰到过期的字段时顺手删掉。过期的字段对所有操作都等于不存在，
-    所以 `deleteDataAt` 对过期字段返回 `false`（例 2 最后一步）。
-  - 覆盖写会连 TTL 一起覆盖：`setDataAt` 覆盖一个带 TTL 的字段后，这个字段就永不过期了；新的 TTL 也可以比原来的短。
-  - 旧接口直接转调新接口，时间戳随便填一个固定值（代码里是 0）。题目保证同一个测试不会混用两套接口，
-    而旧接口写进去的字段永不过期，所以时间填几都不影响结果。
-  - `timestamp + ttl` 用 `long` 算，避免溢出。
-- **FU3**
-  - `TreeMap<备份时间, 快照>`，恢复时 `floorEntry(timestampToRestore)`。
-  - 快照里存**剩余 TTL**（`expireAt - 备份时间`），不存绝对过期时间。恢复时 `expireAt = 恢复时间 + 剩余 TTL`。
-    例子：字段在 1 设置、TTL 10（到 11 过期），5 备份时剩 6，10 恢复后到 16 过期。
-  - 快照只放备份那一刻还活着的字段，空记录不放；返回值就是快照里的记录数。
-  - 恢复是整体替换：备份之后写的东西全部消失。快照本身不会被之后的操作改到（恢复时新建 `Entry`），
-    所以同一份备份可以恢复多次。
-  - 每次备份是一次全量拷贝，O(总字段数)。面试官问"备份很频繁怎么办"，可以说 copy-on-write / 持久化数据结构，
-    把每次备份的代价降到 O(改动量)。
+### Thought process
+1. Two-level lookup → `Map<String, Map<String, String>> records` (key → field → value), O(1) per call.
+2. `setData`: `computeIfAbsent(key, new HashMap).put(field, value)` (overwrites).
+3. `getData`: `""` if the record or field is missing.
+4. `deleteData`: `false` if the record is missing or `rec.remove(field) == null`; **when the last field is
+   removed, the whole record is removed too**. Storing only non-empty records from the start makes FU3's
+   "count non-empty records" trivial.
+5. Edge cases (tests "edge"): keys are case-sensitive; deleting twice → second returns `false`; a record that
+   became empty can be re-created.
 
-## 题目里有问题的地方
+### Example
+Test "ex":
 
-- base 例子最后一行写的是 `{"A": {"c": "F"}}`，应为大写 `"C"`。
-- FU2 里 `deleteDataAt` 只说了"key 不存在返回 false"；字段不存在、字段已过期也都返回 `false`（例 2 就是过期的情况）。
-- FU2 例 2 的解释里方法名写成 `setDataAtwithTtl`、值写成小写 `"z"`，都是笔误。
-- FU3 例子的方法名写成 `setAtWithTtl`，正文是 `setDataAtWithTtl`，测试里用的是后者。
-- FU3 说备份要保存"所有记录和字段的剩余 TTL"，但 TTL 只设在字段上，记录本身没有 TTL。
-- FU3 没说恢复之后，比被恢复的那次更新的备份还能不能用。代码里所有备份都一直保留，之后照样可以恢复到它们。
+| Call | Return | `records` after |
+|---|---|---|
+| `setData(A, B, E)` | – | `{A: {B: E}}` |
+| `setData(A, C, F)` | – | `{A: {B: E, C: F}}` |
+| `getData(A, B)` | `"E"` | same |
+| `getData(A, D)` | `""` | same |
+| `deleteData(A, B)` | `true` | `{A: {C: F}}` |
+| `deleteData(A, D)` | `false` | `{A: {C: F}}` |
+
+### Complexity
+- Time: O(1) average per operation (plus O(length) for hashing strings).
+- Space: O(N), N = total number of stored fields over all records.
+
+## FU1: scan all fields / fields with a prefix, in sorted order
+
+### Thought process
+1. Naive: copy the record's fields, filter by `startsWith`, sort: O(F log F) per scan, F = fields in the record.
+2. **Key observation:** in sorted order, all fields that start with `prefix` form one contiguous block, and
+   that block starts at `prefix` itself (a prefix sorts before every extension of it).
+3. Change the inner map to `TreeMap<String, String>` (the one-line `[FU1 CHANGED]`). `scanDataByPrefix` walks
+   `rec.tailMap(prefix, true)` and `break`s at the first field that doesn't start with `prefix`.
+4. `scanData(key)` = `scanDataByPrefix(key, "")` — every string starts with `""`.
+5. Edge cases: missing record → `[]`; an exact match of the prefix is included; ordering is by Java
+   `String.compareTo` (UTF-16 code units: uppercase before lowercase, `"B" < "a"`); a prefix that matches
+   nothing (e.g. `"A"`, which sorts before `"B"`) visits exactly one entry and stops.
+
+### Example
+Test "edge": record `R` = `{b:1, B:2, ab:3, a:4}`; the `TreeMap` order is `B, a, ab, b`.
+
+| Call | `tailMap(prefix, true)` starts at | Walk | Result |
+|---|---|---|---|
+| `scanData(R)` (prefix `""`) | `B` | B ✓, a ✓, ab ✓, b ✓ | `[B(2), a(4), ab(3), b(1)]` |
+| `scanDataByPrefix(R, "a")` | `a` | a ✓, ab ✓, b ✗ → break | `[a(4), ab(3)]` |
+| `scanDataByPrefix(R, "ab")` | `ab` | ab ✓, b ✗ → break | `[ab(3)]` |
+| `scanDataByPrefix(R, "abc")` | `b` | b ✗ → break | `[]` |
+| `scanDataByPrefix(R, "A")` | `B` | B ✗ → break | `[]` |
+
+### Complexity
+Let F = fields in the record, m = number of matching fields, p = prefix length.
+- Time: set / get / delete O(log F) string comparisons. Scan O(log F + m) entries visited (+1 for the
+  breaking entry), each costing O(p) for `startsWith`.
+- Space: O(N) for the data (TreeMap nodes); O(m) for the result list.
+
+## FU2: timestamps and TTL
+
+### Thought process
+1. Replace the value with `Entry {value, expireAt}`; the field is alive during `[set time, expireAt)`, i.e.
+   `aliveAt(t) = t < expireAt`. Fields without TTL use `expireAt = NEVER = Long.MAX_VALUE`.
+   `expireAt = (long) timestamp + ttl` — computed in `long` to avoid `int` overflow.
+2. **Lazy expiry**: no background cleanup. The helper `live(key, field, t)` returns the entry if alive; if it
+   is expired it removes it (and the record if it becomes empty) and returns `null`. Scans skip expired
+   fields and remove them through the iterator. **An expired field is identical to a missing one for every
+   operation**, so `deleteDataAt` on an expired field returns `false` (example 2, last step).
+3. **Overwrite replaces the TTL too**: `setDataAt` over a TTL field makes it permanent, and a new TTL may be
+   shorter than the old one.
+4. The old API forwards to the new one with a fixed timestamp `NO_TS = 0`. The problem guarantees a test never
+   mixes the two APIs, and fields written by the old API never expire, so the fixed time can't change a result.
+5. Edge cases: expiry is exclusive (alive at `t + ttl − 1`, gone at `t + ttl`); an expired field can be set again.
+
+### Example
+Test "ex2":
+
+| Call | State after (`expireAt`) | Return |
+|---|---|---|
+| `setDataAt(A, B, C, 1)` | `A: {B: C@∞}` | – |
+| `setDataAtWithTtl(X, Y, Z, 2, 15)` | `X: {Y: Z@17}` | – |
+| `getDataAt(X, Y, 3)` | 3 < 17 alive | `"Z"` |
+| `setDataAtWithTtl(A, D, E, 4, 10)` | `A: {B: C@∞, D: E@14}` | – |
+| `scanDataAt(A, 13)` | both alive | `[B(C), D(E)]` |
+| `scanDataAt(X, 16)` | 16 < 17 | `[Y(Z)]` |
+| `scanDataAt(X, 17)` | Y expired → removed, record X removed | `[]` |
+| `deleteDataAt(X, Y, 20)` | missing | `false` |
+
+Test "ex1" shows the TTL overwrite: `BC` set at 1 with ttl 9 (expires 10), then re-set at 5 with ttl 10
+(expires 15); `BD` set at 5 without TTL. Scan at 14 → `[BC(E), BD(F)]`, at 15 → `[BD(F)]`.
+
+### Complexity
+Let F = fields in the record, m = fields in the prefix block (alive or expired), N = total stored fields.
+- Time: same as FU1 — O(log F) for set / get / delete, O(log F + m) for scans. Removing an expired field is
+  O(log F) and happens at most once per write, so lazy expiry adds amortized O(log F) per write.
+- Space: O(N), but N includes expired fields that have not been touched yet (lazy expiry never visits them).
+
+## FU3: backup and restore
+
+### Thought process
+1. Backups are looked up by "latest at or before t" → `TreeMap<Integer, snapshot> backups` with
+   `floorEntry(timestampToRestore)`.
+2. **Store the remaining TTL, not the absolute expiry**: `Saved {value, remaining}` where
+   `remaining = expireAt − backupTime`, or `null` for "never expires". On restore,
+   `expireAt = restoreTime + remaining`. E.g. a field set at 1 with TTL 10 (expires at 11), backed up at 5
+   (6 left), restored at 10 → now expires at 16.
+3. `backup(t)`: for every record, copy only fields alive at `t`; skip records that end up empty; return
+   `snap.size()` (= number of non-empty, non-expired records). It does not mutate the live data.
+4. `restore(t, t0)`: `records.clear()`, then rebuild from the snapshot, creating **new** `Entry` objects. The
+   restore is a full replacement — anything written after the backup disappears. The snapshot is never
+   modified, so one backup can be restored many times; all backups are kept, including ones newer than the
+   restored one.
+5. Edge cases: backup of an empty DB → 0; restore with no backup at or before `t0` → no-op (the problem
+   guarantees one exists); restoring at an exact backup time works (`floorEntry` is inclusive).
+
+### Example
+Test "ex":
+
+| Call | Live data after (`expireAt`) | Backups | Return |
+|---|---|---|---|
+| `setDataAtWithTtl(A, B, C, 1, 10)` | `A: {B@11}` | – | – |
+| `backup(3)` | same | `3: A{B rem 8}` | 1 |
+| `setDataAt(A, D, E, 4)` | `A: {B@11, D@∞}` | | – |
+| `backup(5)` | same | `5: A{B rem 6, D rem null}` | 1 |
+| `deleteDataAt(A, B, 8)` | `A: {D@∞}` | | `true` |
+| `backup(9)` | same | `9: A{D rem null}` | 1 |
+| `restore(10, 7)` | floor(7) = backup 5 → `A: {B@10+6=16, D@∞}` | | – |
+| `backup(11)` | same | `11: A{B rem 5, D}` | 1 |
+| `scanDataAt(A, 15)` | | | `[B(C), D(E)]` |
+| `scanDataAt(A, 16)` | B expired → removed | | `[D(E)]` |
+
+### Complexity
+Let N = total stored fields, S = fields in the restored snapshot, F = fields per record, B = number of backups.
+- Time: `backup` O(N) (full copy). `restore` O(S log F) (rebuilding TreeMaps) plus O(log B) for `floorEntry`
+  (and `records.clear()` of the current data). Other operations unchanged from FU2.
+- Space: O(N) live data + O(sum of snapshot sizes) — every backup is a full copy, up to O(B·N).
+
+## Problem errata
+- base example's last line shows `{"A": {"c": "F"}}`; it should be uppercase `"C"`.
+- FU2 says `deleteDataAt` returns `false` only when the key doesn't exist; it also returns `false` when the
+  field doesn't exist or has expired (example 2 is the expired case).
+- FU2 example 2's explanation spells the method `setDataAtwithTtl` and the value lowercase `"z"` — typos.
+- FU3's example calls the method `setAtWithTtl`; the statement says `setDataAtWithTtl` (the tests use the latter).
+- FU3 says the backup saves "the remaining TTL of all records and fields", but TTLs exist only on fields.
+- FU3 doesn't say whether backups newer than the restored one remain usable after a restore. The code keeps
+  every backup forever and can restore to any of them later.
+
+## Talking points
+- Remove empty records eagerly: keeps "count non-empty records" O(1) and avoids ghost keys.
+- Sorted map + `tailMap` + early `break` is the standard prefix scan; alternative is a trie per record
+  (O(p + m) scans, but more memory and code).
+- Lazy expiry vs active expiry: lazy is simple and O(1) extra per access, but expired data that is never
+  touched leaks memory. Redis does both: lazy on access plus a periodic random-sample sweep. An active option
+  here: a min-heap of `(expireAt, key, field)` popped at the start of each call (verify it is not stale).
+- Relative TTL in backups is the key FU3 insight; storing absolute times would make restored fields expire
+  too early (or already be dead).
+- Full-copy backups cost O(N) each. If backups are frequent: copy-on-write / persistent data structures
+  (path-copying trees) so each backup costs O(changes since the last one); or an operation log + periodic
+  snapshots, replaying the log on restore.
+- `(long) timestamp + ttl` avoids `int` overflow for huge TTLs.

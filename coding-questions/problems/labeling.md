@@ -1,24 +1,91 @@
 # Data Labeling Task Scheduler
 
-`totalTask` 个任务、`totalModel` 个模型、`totalHuman` 个标注员；每条分配是 `[task, model, human]`。
-要求每个标注员至少 k 条分配，同一个人不能标同一个任务两次。
+There are `totalTask` tasks (`t1..tT`), `totalModel` models (`m1..mM`) and `totalHuman` annotators (`h1..hH`).
+Return a list of assignments `[task, model, human]` such that every annotator gets **at least `k`** assignments and
+no annotator labels the same task twice. Constraints guarantee `0 <= k <= totalTask`.
 
-| 版本 | 额外要求 |
+| Version | Requirement |
 |---|---|
-| base | 无 |
-| FU1 | **每个前缀**都要平衡：每个任务用到各模型的次数相差 ≤ 1；每个标注员用到各模型的次数相差 ≤ 1 |
+| base | Any valid schedule |
+| FU1 | **Every prefix** of the list is balanced: for each task, its per-model usage counts differ by at most 1; for each human, their per-model usage counts differ by at most 1 |
 
-## 思路：按任务逐个排
+## base: any schedule where each human labels k distinct tasks
 
-- 对 `j = 0..k-1`：任务 `t(j+1)` 由所有标注员依次标一遍。每个人正好 k 条分配、k 个不同任务；
-  因为 `k ≤ totalTask`，**解一定存在**（k = 0 时空列表就是合法解，所以永远不需要返回"无解"）。
-- **FU1：模型 = `(h + j) mod M`**（h 是标注员下标，j 是任务下标）。
-  - 任务 j 被标注员 0, 1, 2, … 依次使用，模型是 j, j+1, j+2, … 循环 → 任意前缀里次数相差 ≤ 1。
-  - 标注员 h 依次标任务 0, 1, 2, …，模型是 h, h+1, h+2, … 循环 → 任意前缀里次数相差 ≤ 1。
-  - 题目的例 1 和例 3 的输出正好就是这个顺序。
-- 测试对 FU1 的每个参数组合（都到 10）检查了**每一个前缀**。
+### Thought process
+1. Naive idea: treat it as a matching / flow problem (humans on one side, tasks on the other, capacity k per human,
+   each (human, task) edge used at most once). That works but is overkill.
+2. Key observation: the only real constraint is "k distinct tasks per human", and `k <= totalTask`. So simply give
+   **every** human the **same** first k tasks. Models are unconstrained in base, so always use `m1`.
+3. Algorithm (`Scheduler.schedule`): two nested loops, outer over tasks `j = 0..k-1`, inner over humans
+   `h = 0..H-1`, appending `List.of("t"+(j+1), "m1", "h"+(h+1))` to an `ArrayList`. Task by task: task `t(j+1)` is
+   labeled by every human.
+4. Correctness: human `h` appears once per `j`, i.e. exactly `k` times, each with a different task. No human-task pair
+   repeats.
+5. Edge cases:
+   - `k = 0`: the loops do nothing; the empty list is a valid schedule (every human has `>= 0` assignments). So there
+     is **never** a "no solution" case and the code never needs to return one.
+   - `k = totalTask`: every human labels every task.
+   - More humans than tasks, one model, etc. all work because only `k <= T` matters.
+   - The schedule is minimal: exactly `k * H` assignments (a test checks `(5,2,4,3)` has size 12).
 
-## 要提的点
+### Example
+`totalTask = 3, totalModel = 1, totalHuman = 2, k = 2` (example 1):
 
-- 没有"无解"的情况：约束保证 `k ≤ totalTask`。
-- 一个关键观察：让每个实体的模型序列"循环"，前缀平衡就自动成立；问题就变成找一个顺序，让任务和人两边都循环。
+| j | h | appended |
+|---|---|---|
+| 0 | 0 | `[t1, m1, h1]` |
+| 0 | 1 | `[t1, m1, h2]` |
+| 1 | 0 | `[t2, m1, h1]` |
+| 1 | 1 | `[t2, m1, h2]` |
+
+`h1` has {t1, t2}, `h2` has {t1, t2}: 2 assignments each, all on distinct tasks. Task `t3` is never used, which is fine.
+
+### Complexity
+Let `H = totalHuman`, `k` = required assignments per human.
+- Time: `O(k * H)`, one constant-time append per assignment (optimal: that is the output size).
+- Space: `O(k * H)` for the returned list; `O(1)` extra besides the output.
+
+## FU1: every prefix must be model-balanced per task and per human
+
+### Thought process
+1. Naive idea: greedily pick, for each assignment, the model with the fewest uses for that task *and* that human.
+   The two "least used" sets may not intersect, and repairing that needs backtracking.
+2. Key observation: if an entity's sequence of models **cycles** (`a, a+1, a+2, ... mod M`), then any prefix of
+   length `L` contains every model either `floor(L/M)` or `ceil(L/M)` times, so prefix counts differ by at most 1.
+   The problem becomes: find an order in which **both** each task's sequence and each human's sequence cycle.
+3. Keep the base order (task by task, humans in order) and set model = `(h + j) mod M` (0-based `h`, `j`); the only
+   changed line is `"m" + ((h + j) % totalModel + 1)` (`[FU1 CHANGED]`).
+   - Task `j` is used by humans `0, 1, 2, ...` in that order, with models `j, j+1, j+2, ...` mod M -> cycles.
+   - Human `h` sees tasks `0, 1, 2, ...` in that order, with models `h, h+1, h+2, ...` mod M -> cycles.
+   Interleaving does not matter: a prefix of the whole list restricted to one task (or one human) is a prefix of that
+   entity's own sequence.
+4. Problem examples 1 and 3 are exactly this order (tests compare them verbatim).
+5. Edge cases: `M = 1` degenerates to base (always `m1`); `M > H` or `M > T` is fine (counts are 0/1 and differ by
+   at most 1); `k = 0` -> empty list.
+
+### Example
+`totalTask = 3, totalModel = 2, totalHuman = 4, k = 2` (example 1). Model index = `(h + j) % 2 + 1`:
+
+| j \ h | h1 (h=0) | h2 (h=1) | h3 (h=2) | h4 (h=3) |
+|---|---|---|---|---|
+| t1 (j=0) | m1 | m2 | m1 | m2 |
+| t2 (j=1) | m2 | m1 | m2 | m1 |
+
+Output order (row by row): `[t1,m1,h1] [t1,m2,h2] [t1,m1,h3] [t1,m2,h4] [t2,m2,h1] [t2,m1,h2] [t2,m2,h3] [t2,m1,h4]`.
+
+Prefix check, e.g. after 6 assignments: task t1 counts (m1, m2) = (2, 2); task t2 = (1, 1); h1 = (1, 1); h2 = (1, 1);
+h3 = (1, 0); h4 = (0, 1). Every spread is at most 1. The same holds after every other prefix.
+
+### Complexity
+- Time: `O(k * H)`, unchanged (one modulo per assignment).
+- Space: `O(k * H)` output, `O(1)` extra.
+
+## Talking points
+- There is no "impossible" case: the constraints guarantee `k <= totalTask`, and `k = 0` gives the empty list.
+- The core insight for FU1: make every entity's model sequence a **cyclic shift**; prefix balance then follows for
+  free. Using `(h + j) mod M` is a Latin-square-like assignment, the same trick as round-robin scheduling.
+- Tests: the FU1 validator checks **every prefix** for every `(T, M, H, k)` with all values up to 10 (and base up to
+  12), plus a negative test proving the validator catches an unbalanced schedule.
+- If asked to spread load across tasks too (not just use the first k), rotate the task start per human:
+  human `h` takes tasks `(h + j) mod T`. Then the model formula must be rechecked for the task side.
+- The output size `k * H` is a lower bound, so the solution is optimal.

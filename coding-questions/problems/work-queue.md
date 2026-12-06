@@ -1,30 +1,105 @@
 # Fault-Tolerant Work Queue
 
-任务按 `taskIds` 顺序排在 ready 队列里。`reserve` 取出队首并给一个租约（lease），租约在 `now + leaseDuration`
-到期（到期那一刻就已经无效）。租约内 `complete` 成功；`fail` 或到期则重试（还有次数就排回队尾）或进死信队列（DLQ）。
-没有后台线程：**每个带 `now` 的方法先处理所有到期时间 ≤ now 的租约**，按到期时间、再按 token 排序。
+`WorkQueue(taskIds, leaseDuration, maxAttempts)`: tasks start in a ready queue in `taskIds` order. `reserve(now)` takes
+the head and grants a lease `[now, now + leaseDuration)` with a fresh token — the lease is already invalid at the
+expiry instant. Within the lease `complete` succeeds; `fail` or expiry means **retry** (back of the ready queue if
+attempts remain) or **dead-letter** (DLQ). There is no background thread: every method that takes `now` first processes
+all leases expiring at or before `now`, in (expiry time, token) order.
 
-| 版本 | 新增 |
+| Version | Requirement |
 |---|---|
-| base | `reserve`、`complete`、`fail`、`getDeadLetterTaskIds` |
-| FU1 | 依赖（DAG）：所有直接前置任务都成功完成后才变成 ready；一次完成放出多个任务时按 `taskIds` 顺序 |
+| base | `reserve`, `complete`, `fail`, `getDeadLetterTaskIds` |
+| FU1 | Dependencies (DAG): a task becomes ready only after all its direct prerequisites completed successfully; tasks released by one completion enter the ready queue in `taskIds` order |
 
-## 思路
+## base: leases, retries, dead letters
 
-- **base**
-  - 每个任务记状态、已用次数、当前 token 和到期时间。token 全局递增。
-  - **到期顺序不需要堆**：所有租约都是 `now + leaseDuration`，而 `now` 不减，所以租约按发放顺序到期，
-    这正好就是"到期时间、再 token"的顺序。用一个 FIFO 队列存发放过的租约即可。
-  - 已经 complete / fail 的租约不从队列里删，**懒删除**：到期出队时只要它不再是这个任务的当前 token，就跳过。
-  - `complete` / `fail` 只认当前 token，且 `now < expiresAt`。过期的 token 在 `expire(now)` 里已经被处理掉，
-    再用就是 stale，返回 false 且不改任务。
-  - 显式失败和到期走同一个 `retryOrDeadLetter()`。
-- **FU1**：每个任务记"还差几个前置没完成"（入度）和后继列表。成功完成时给后继减一，减到 0 的收集起来、
-  按 `taskIds` 里的下标排序后依次放进 ready 队列。失败、到期、进 DLQ 都不算完成，后继一直保持 blocked，
-  不需要额外处理。复杂度 O(任务数 + 依赖数)。
+### Thought process
+1. State per task (`Task`): `state` (`READY`, `RESERVED`, `DONE`, `DEAD`), `attempts` (reservations used),
+   current `token` (0 = none) and `expiresAt`. Tokens come from a global counter `lastToken`, so they are unique and increasing.
+2. Expiry without timers: call a private `expire(now)` at the start of every public method.
+3. **Key observation — no heap needed.** Every lease expires at `now + leaseDuration` with the same duration, and `now`
+   never decreases, so leases expire in the order they were granted. Grant order is also token order, so a FIFO
+   `Deque<long[]> leases` of `{expiresAt, token, taskId}` is already sorted by (expiry, token).
+4. **Lazy deletion.** Completed/failed leases are not removed from `leases`. When `expire` pops an entry it acts only if
+   the task is still `RESERVED` with **that** token; otherwise the entry is stale and skipped.
+5. `reserve`: `expire(now)`, pop the ready head (empty -> `int[0]`), mark `RESERVED`, `attempts++`, new token,
+   `expiresAt = now + leaseDuration` (as `long`), push the lease, return `{taskId, token}`.
+6. `complete` / `fail`: `expire(now)` then `holds(t, token, now)` = task exists, `RESERVED`, token matches and
+   `now < expiresAt`. A token whose lease has expired was already handled by `expire`, so it is stale -> false, task untouched.
+   `complete` sets `DONE`; `fail` calls `retryOrDeadLetter`.
+7. `retryOrDeadLetter(t)` is shared by explicit failure and expiry: clear the token; if `attempts < maxAttempts` go back
+   to the tail of `ready`, else `DEAD` and append to `deadLetters`.
 
-## 容易错的地方
+### Example
+Test "ex": `taskIds = [10, 20]`, `leaseDuration = 3`, `maxAttempts = 2`.
 
-- 到期时间相同的多个租约，按 token 小的先处理，所以它先排回 ready 队列。
-- 租约在 `expiresAt` 那一刻就无效了：`complete(..., now = expiresAt)` 返回 false。
-- 被 blocked 的任务从来没有被 reserve 过，对它 `complete` 返回 false。
+| Call | expire step | Result | ready | leases (exp,tok,id) | DLQ |
+|---|---|---|---|---|---|
+| `reserve(0)` | — | [10, 1] | [20] | (3,1,10) | |
+| `reserve(0)` | — | [20, 2] | [] | (3,1,10),(3,2,20) | |
+| `complete(20, 2, 1)` | — | true (20 DONE) | [] | unchanged (lazy) | |
+| `reserve(3)` | (3,1,10): live -> attempts 1 < 2 -> retry; (3,2,20): stale, skip | [10, 3] | [] | (6,3,10) | |
+| `complete(10, 1, 3)` | — | false (token 1 is stale) | | | |
+| `fail(10, 3, 4)` | — | true; attempts 2 = max -> DEAD | | (6,3,10) stale | [10] |
+| `getDeadLetterTaskIds(4)` | | [10] | | | |
+| `reserve(4)` | | [] | | | |
+
+Tie by token (test "lease ties by token", lease 2, max 1): tokens 1, 2 at t=0 and 3 at t=1 expire at 2, 2, 3
+-> `getDeadLetterTaskIds(3)` = `[5, 6, 7]`. In the "edge" test, tasks 2 and 3 both expire at 7 and re-enter the ready queue
+as 2 then 3 because token 2 < token 3.
+
+### Complexity
+Let n = number of tasks, R = total reservations made, D = dead letters.
+- Time: `reserve`, `complete`, `fail` O(1) amortized (each lease entry is pushed once and popped once over the whole run);
+  `getDeadLetterTaskIds` O(D) to copy, plus amortized expiry.
+- Space: O(n) for tasks and the ready queue, plus O(number of not-yet-expired lease entries) <= O(R), including stale ones.
+
+## FU1: dependencies
+
+### Thought process
+1. Classic Kahn-style topological release. Each `Task` gains `order` (index in `taskIds`), `waitingFor` (number of
+   prerequisites not yet completed = in-degree) and `List<Task> dependents`. New state `BLOCKED`.
+2. Constructor (now `WorkQueue(taskIds, dependencies, leaseDuration, maxAttempts)`): build all tasks, then for each
+   edge `{prerequisite, dependent}` add to `dependents` and increment `waitingFor`. In `taskIds` order, tasks with
+   `waitingFor == 0` go to `ready`, others are `BLOCKED`.
+3. On a successful `complete`: decrement `waitingFor` of every dependent; collect those that hit 0, sort them by `order`
+   and append them to `ready` as `READY`. That gives "several released at once -> `taskIds` order".
+4. Failure, expiry and dead-lettering are **not** completion: nothing is decremented, so dependents of a dead task stay
+   `BLOCKED` forever (they are not dead-lettered). No extra code needed — only `complete` changed.
+5. A blocked task was never reserved, so `complete` on it fails `holds` (state is not `RESERVED`).
+6. A stale token after an expiry cannot release dependents, because `holds` rejects it first.
+
+### Example
+Test "ex": `taskIds = [1,2,3,4]`, edges 1->2, 1->3, 2->4, 3->4, lease 5, max 2. Initially `waitingFor` = {1:0, 2:1, 3:1, 4:2}, ready = [1].
+
+| Call | Effect | waitingFor | ready |
+|---|---|---|---|
+| `reserve(0)` | [1, 1] | | [] |
+| `complete(1, 1, 1)` | true; 2 and 3 hit 0, sorted by order | 2:0, 3:0, 4:2 | [2, 3] |
+| `reserve(1)`, `reserve(1)` | [2, 2], [3, 3] | | [] |
+| `complete(2, 2, 2)` | true; 4: 2 -> 1 | 4:1 | [] |
+| `reserve(2)` | [] (4 still blocked) | | |
+| `complete(3, 3, 2)` | true; 4 -> 0 | 4:0 | [4] |
+| `reserve(2)` | [4, 4] | | [] |
+
+Test "edge": `taskIds = [9,8,7,6,5]`, edges 5->8, 5->9, 7->6, max 1. Ready starts as [7, 5]. Completing 5 releases 8 and 9,
+which enter as **9, 8** (their `taskIds` order), not the edge order. Failing 7 dead-letters it; 6 stays blocked and
+never appears in the DLQ.
+
+### Complexity
+Let n = number of tasks, E = number of dependency edges, r = tasks released by one completion.
+- Time: constructor O(n + E); `complete` O(out-degree + r log r); over the whole run O(n + E + n log n) worst case for the
+  sorts (O(n + E) if the released tasks are few). Other operations unchanged.
+- Space: O(n + E) for the dependents lists and counters.
+
+## Talking points
+- Why FIFO instead of a min-heap for leases: constant lease duration + non-decreasing `now` => grant order = expiry order.
+  If lease durations varied per task (or `extendLease` existed), switch to a `PriorityQueue` ordered by (expiresAt, token) — O(log R) per op — still with lazy deletion.
+- Lazy deletion avoids O(R) removal from the middle of the queue; the token check (`t.token == l[1]`) is what makes it safe.
+- The expiry boundary: a lease is invalid **at** `expiresAt` (`now < expiresAt`), and since `expire(now)` runs first with
+  `<= now`, a `complete` exactly at the expiry time returns false and the task has already been retried.
+- Fencing tokens: a slow worker holding an old token cannot complete a task that was re-leased — this is the standard
+  idea from distributed locks.
+- FU1 assumes a DAG; with a cycle those tasks just stay blocked forever. Validating the input with Kahn's algorithm at
+  construction would detect it in O(n + E).
+- A dead prerequisite leaves dependents blocked; an alternative policy is to cascade them into the DLQ — worth asking.

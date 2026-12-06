@@ -1,28 +1,120 @@
 # Monster Team Battle
 
-两队怪兽回合制对战，输出完整的事件日志。每回合 A 队当前怪兽先攻击 B 队当前怪兽；防守方活下来就立刻反击。
-HP ≤ 0 就死亡，下一个活着的怪兽顶上；一队全灭时记录胜者。
+Two teams of monsters fight turn by turn; return the full event log. Each round, team A's current monster attacks
+team B's current monster; if the defender survives it counterattacks immediately. A monster with HP ≤ 0 dies and the
+next living monster of its team steps in; when a team has no monsters left, the other team wins. Log lines:
+`[ATTACK] A:x -> B:y | DMG=d | HP:before -> after`, `[DEATH] B:y defeated | NEXT=B:z` (or `NONE`), `[RESULT] WINNER=A`.
 
-| 版本 | 伤害规则 |
+| Version | Damage rule |
 |---|---|
-| base | 伤害 = 攻击方的 `attack` |
-| FU1 | 加属性：防守方弱点包含攻击方属性则 ×2；攻击方弱点包含防守方属性则 ÷2（向下取整） |
-| FU2 | 每个怪兽有多个招式（各自有伤害、属性、弱点），每次攻击都选对当前对手伤害最高的那一招 |
+| base | damage = attacker's `attack` |
+| FU1 | types: ×2 if the defender's weaknesses contain the attacker's type; ÷2 (floor) if the attacker's weaknesses contain the defender's type |
+| FU2 | each monster has several `Attack`s (damage, type, own weakness list); every hit uses the attack that does the most damage to the current opponent |
 
-## 思路
+## base: plain attack values
 
-- 每队一个 `Side`：复制一份 HP（不改输入）、记录当前怪兽的下标，死了就往后跳。
-- `hit(攻击方, 防守方)`：算伤害、记 `[ATTACK]`，HP 记成 `max(0, before - dmg)`（例子里 `HP:2 -> 0`，不显示负数）；
-  死了就记 `[DEATH]`（`NEXT` = 下一个活着的或 `NONE`），全灭就记 `[RESULT]`。
-- 主循环：A 攻击；B 没死就反击；有一方全灭就结束。击杀之后没有反击，下一回合还是 A 先手。
-- 只有 `damage()` 随版本变化：base 是 `attack`；FU1 是 `multiplied()`；FU2 是所有招式里 `multiplied()` 的最大值。
-- HP 和伤害用 `long`：10⁹ 翻倍会超过 `int`。
-- **FU2**：最优招式只取决于 (攻击方, 防守方) 这一对，所以每一对只算一次并缓存，而不是每次攻击都扫一遍最多 10⁴ 个招式。
+### Thought process
+1. This is a pure simulation — no clever algorithm; the work is getting the turn order and log format exactly right.
+2. **State per team** (`BattleSimulator.Side`): a copy of HP in `long[] hp` (the input `Monster`s are not modified),
+   and `active` = index of the first living monster. `skipDead()` advances `active` past dead monsters;
+   `defeated()` = `active >= hp.length`; `nextLabel()` = `"B:Wolf"` or `"NONE"`.
+3. **`hit(att, def, log)`**: `dmg = damage(att, def)`, `after = max(0, before - dmg)` (the log shows `HP:2 -> 0`,
+   never negative), log `[ATTACK]`. If `after == 0`: `skipDead()`, log `[DEATH] ... NEXT=...`, and if the team is
+   wiped out log `[RESULT] WINNER=<attacker>`. Returns whether the defender died.
+4. **Main loop** (`simulateBattle`): A hits B; if B's monster died, there is **no counterattack** — end if B is
+   defeated, otherwise start the next round (A again attacks first). Otherwise B counterattacks; end if that wiped A.
+5. **Only `damage()` changes between versions**: base returns `att.current().attack`.
+6. **Edge cases:** HP and damage are `long` (FU1 doubling 10⁹ overflows `int`); a team with no living monsters at the
+   start → immediate `[RESULT]` for the other team; if both current monsters would deal 0 damage the loop would never
+   end, so the code logs `[RESULT] WINNER=NONE` (not in the problem — ask the interviewer).
 
-## 题目没说清楚、代码里的选择
+### Example
+Test `ex`: A = [Dragon(HP 10, atk 5)], B = [Goblin(HP 12, atk 3)].
 
-- 两条规则同时成立时都生效（×2 再 ÷2）。
-- 伤害可能被减半成 0。**FU1 里不可能两边都是 0**：同一份弱点列表双向起作用，A 打 B 被减半，说明 A 弱 B 的属性，
-  那么 B 打 A 一定翻倍。**FU2 里可以**（招式有自己的弱点列表），双方都只能打出 0 时会无限循环，
-  代码记一条 `[RESULT] WINNER=NONE` 结束——面试时应该问一下期望的行为。
-- 日志必须包含每一个事件，所以 HP 很大、攻击很小时日志会非常长；这由题目本身决定，无法压缩。
+| Round | Event | Dragon HP | Goblin HP | Log line |
+|---|---|---|---|---|
+| 1 | A hits | 10 | 12 → 7 | `[ATTACK] A:Dragon -> B:Goblin \| DMG=5 \| HP:12 -> 7` |
+| 1 | B survives, counters | 10 → 7 | 7 | `[ATTACK] B:Goblin -> A:Dragon \| DMG=3 \| HP:10 -> 7` |
+| 2 | A hits / B counters | 7 → 4 | 7 → 2 | `HP:7 -> 2`, `HP:7 -> 4` |
+| 3 | A hits, Goblin dies | 4 | 2 → 0 | `[ATTACK] ... HP:2 -> 0`, `[DEATH] B:Goblin defeated \| NEXT=NONE`, `[RESULT] WINNER=A` |
+
+No counterattack after the kill. With a second B monster (test "next monster steps in"), `NEXT=B:Wolf` and the next
+round starts with A attacking Wolf.
+
+### Complexity
+n = total monsters in both teams, E = number of attacks in the battle (bounded by the log length; up to
+ΣHP / min damage, e.g. 2·10⁴ in the long-battle test).
+- Time: O(n + E) — each attack is O(1); `skipDead` moves `active` forward only, O(n) in total.
+- Space: O(n) for the HP copies + O(E) for the output log (required by the problem).
+
+## FU1: types and weaknesses
+
+### Thought process
+1. `Monster` gains `type` and `weakness` (stored as a `HashSet` for O(1) `contains`).
+2. `damage()` → `multiplied(x.attack, x.type, x.weakness, y)`:
+   - start with `d = base`; if `defender.weakness.contains(type)` → `d *= 2`;
+   - if `weakAgainst.contains(defender.type)` → `d /= 2` (integer floor). Both may apply: ×2 then ÷2.
+3. Multipliers are recomputed per hit, so they automatically follow whichever monster is currently active.
+4. **Damage can become 0** (1 halved). In FU1 both sides cannot be 0 at once (given positive attack): one weakness
+   list works in both directions — if A's hit on B is halved, A's weaknesses contain B's type, so B's hit on A is
+   doubled. The `WINNER=NONE` guard stays for safety.
+
+### Example
+Test "attacker weak against defender": A = [Grass(HP 100, atk 7, type Grass, weak {Fire})],
+B = [Fire(HP 4, atk 1, type Fire, weak {})].
+
+| Hit | `multiplied` | DMG | Log |
+|---|---|---|---|
+| A→B | B weak to Grass? no; A weak to Fire? yes → 7 / 2 = 3 | 3 | `HP:4 -> 1` |
+| B→A | A weak to Fire? yes → 1 × 2 = 2; B weak to Grass? no | 2 | `HP:100 -> 98` |
+| A→B | same as before | 3 | `HP:1 -> 0`, `[DEATH] B:Fire defeated \| NEXT=NONE`, `[RESULT] WINNER=A` |
+
+### Complexity
+- Time: O(n + E) — `multiplied` is two O(1) HashSet lookups per hit.
+- Space: O(n + Σ weakness-list sizes) for monsters/sets + O(E) log.
+
+## FU2: several attacks, choose the best one
+
+### Thought process
+1. `Monster.attack` is replaced by `List<Attack> attacks`; each `Attack` has `damage`, `type`, and its own `weakness`
+   set (types this attack is weak against). The monster's own `weakness` now only matters when it is the defender.
+2. Damage for a hit = `max` over the attacker's attacks of `multiplied(at.damage, at.type, at.weakness, defender)`.
+3. **Optimization:** the best attack depends only on the (attacker, defender) pair, not on HP. With up to 10⁴ attacks
+   and a long fight, scanning every hit is wasteful, so `damage()` caches it in `Map<String, Long> best`, keyed by
+   `attackerName + "\u0000" + defenderName`, computed with `computeIfAbsent`; `best` is cleared at the start of each
+   `simulateBattle`.
+4. **Stalemate is now possible:** attacks have their own weakness lists, so both sides can be reduced to 0
+   (test "all attacks resisted to 0") → `[RESULT] WINNER=NONE` before any attack.
+
+### Example
+Test `ex`: A = [Chimera(HP 20, Normal, weak {}), attacks: (8, Water, weak {Electric}), (40, Grass, weak {Fire})];
+B = [Flare(HP 18, Fire, weak {Water}), attack (5, Fire, weak {Water})].
+
+| Chimera's attack | Flare weak to it? | Attack weak against Fire? | Damage |
+|---|---|---|---|
+| 8 Water | yes → 16 | no | 16 |
+| 40 Grass | no | yes → 20 | **20** |
+
+Best = 20 → `[ATTACK] A:Chimera -> B:Flare | DMG=20 | HP:18 -> 0`, `[DEATH] B:Flare defeated | NEXT=NONE`,
+`[RESULT] WINNER=A`. The choice depends on the defender: in test "choice changes with the defender", Mage's
+(10 Fire, 10 Water) picks Fire (20) against Grass-type Leaf (weak Fire) and Water (20) against Fire-type Ember
+(weak Water); each pair is computed once and then read from `best`.
+
+### Complexity
+a = max attacks per monster, P = distinct (attacker, defender) pairs met (≤ 2n, since each side's `active` only moves
+forward, the current pair changes at most n times), L = name length.
+- Time: O(P · a + E · L) — each pair's best attack is computed once (O(a)), then each hit is a hash lookup on a
+  concatenated key (O(L)). Without the cache it would be O(E · a).
+- Space: O(n · a) for the input + O(P) cache + O(E) log.
+
+## Talking points
+- Keep the version-specific logic in one `damage()` method; turn order, death handling and logging are shared.
+- Use `long` for HP and damage; clamp HP at 0 for the log.
+- Ambiguities to ask about: both multipliers at once (code: ×2 then ÷2), zero damage / stalemate (code:
+  `WINNER=NONE`), whether input objects may be mutated (code: copies HP).
+- The log must contain every event, so a huge-HP / tiny-attack battle produces a huge log; that is inherent in the
+  output and cannot be compressed. (If only the winner were needed, you could compute hits-to-kill per pair with
+  `ceil(hp / dmg)` and skip the per-hit loop.)
+- The FU2 cache key uses monster **names** and assumes they are unique across both teams (the comment says "names are
+  unique"); if both teams could contain a monster with the same name but different stats, key by object identity
+  (e.g. an `IdentityHashMap` or `(side, index)` pair) instead.
