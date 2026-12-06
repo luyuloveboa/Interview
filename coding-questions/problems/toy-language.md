@@ -56,7 +56,7 @@ children) and the boolean `isTuple`. Constructors: `new Node(String value)` and 
    - Walk each (pattern, concrete) pair with the recursive `match(pattern, concrete, bound)`, where
      `bound` is one `Map<String, Node>` (generic name -> the type it stands for):
      - **pattern is a tuple:** concrete must be a tuple of the same length; match child by child.
-     - **pattern is a generic** (`isGeneric`: `value.matches("T\d+")`): `bound.putIfAbsent(name, concrete)`.
+     - **pattern is a generic** (`isGeneric`: `value.matches("T\\d+")`): `bound.putIfAbsent(name, concrete)`.
        First occurrence -> bound. Later occurrence -> `sameType(prev, concrete)` must hold: a recursive
        **structural equality** (same leaf value, or tuples of the same length with equal children). One map is enough:
        the stored `Node` serves both for the consistency check and for `substitute`.
