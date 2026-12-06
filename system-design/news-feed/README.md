@@ -28,7 +28,8 @@ Below the line: likes and comments, ranking by relevance (ML), ads, privacy sett
 
 **Core**
 
-- POST /posts {content, media_urls} + Idempotency-Key → post_id
+- POST /posts {content, media_urls} + Idempotency-Key → post_id (the Post service picks a Snowflake id, conditionally puts (user_id, key) → that id, then writes the post; a retry finds the key and writes the post if it's still missing)
+- PATCH /posts/{id}, DELETE /posts/{id} (author only): bump the post's version (DD3)
 - PUT /users/{id}/followers (follow), DELETE /users/{id}/followers (unfollow): both idempotent
 - GET /feed?cursor=&limit=20 → [{post_id, author {id, name, avatar}, content, media_urls, created_at}], next_cursor
 - cursor = an opaque (created_at, post_id) of the last post returned (or the last candidate examined, if fewer survived filtering); the next page is the posts strictly older than it, so new posts arriving at the top never shift it
@@ -113,13 +114,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** hybrid fan-out: celebrities are pulled at read time, from a Post cache (Redis) owned by the Post service
 
-- An account with more than \~100k followers is a celebrity. follower_count is updated by the fan-out workers from the Follows DB change stream, which they read directly (DynamoDB Streams; batched, so a celebrity's row isn't a hot write), and the flag flips with a \~10% band either side so it doesn't flap. Fan-out workers skip celebrity posts
+- An account with more than \~100k followers is a celebrity. follower_count is updated in batches by the fan-out workers from the Follows DB change stream (DynamoDB Streams, read directly), and the flag flips with a \~10% band so it doesn't flap. Fan-out workers skip celebrity posts
 - Each celebrity's newest \~50 posts are kept in a recent-posts sorted set in the Post cache, which the Post service adds to right after it writes the post, in every replica copy (DD3), adding only if the set exists (Lua), so a missing set never comes back holding one post. A missing set is rebuilt from the author index with a \~1 min TTL, so a post the index lagged on reappears soon. One write per post, not 100M; members are packed like the feed's
-- The set of celebrity ids (\~500k, \~4 MB) is held in memory by every Feed service instance and refreshed every \~30 s. Each active user also has a followee set follows:{u} in the Feed cache (same slot and TTL as the feed; \~8 B per id as an intset, \~2.4 TB more → \~280 shards in all). A rebuild replaces it in one Lua call from a strongly consistent Follows DB read made after the marker says building; the follow-change worker (DD4) edits it only while the marker exists, and changes that arrive mid-rebuild are re-applied after it, so a load never queries Follows DB. Feed load = my feed + the recent-posts sets of my followees that are in the celebrity set (returned by the Post service, mostly from its in-process cache, DD3), merged by score; a cursor older than a full set's oldest post reads that celebrity's older posts from the author index, so none are skipped. 50 celebrities add \~2 ms; thousands, \~10–20 ms
-- Becoming a celebrity needs no per-follower work: the next load sees the id in the set; posts already pushed stay in feeds and duplicates merge away. Dropping below the band: a one-time job pushes the author's last \~20 posts into followers' feeds, then new posts fan out again
+- The set of celebrity ids (\~500k, \~4 MB) is held in memory by every Feed service instance, refreshed every \~30 s from a Redis set the fan-out workers update when they flip a flag. Each active user also has a followee set follows:{u} in the Feed cache (same slot and TTL as the feed; \~8 B per id, \~2.4 TB more → \~280 shards). While the marker says building, the follow-change worker (DD4) appends changes to pending:{u} instead; the rebuild's Lua replaces the set from its strongly consistent read, then replays pending:{u} in order (a change already in the read replays harmlessly). Otherwise the worker edits the set directly, only while the marker exists. A load never queries Follows DB. Feed load = my feed + the recent-posts sets of my followees that are in the celebrity set (returned by the Post service, mostly from its in-process cache, DD3), merged by score; a cursor older than a full set's oldest post reads that celebrity's older posts from the author index, so none are skipped. \~2 ms for 50 celebrities
+- Becoming a celebrity needs no per-follower work: the next load sees the id in the set; posts already pushed stay in feeds and duplicates merge away. Dropping below the band: the worker that flips the flag hands the splitter (DD1) a job that pushes the author's last \~20 posts into followers' feeds, then new posts fan out again
 - Size: \~500k celebrities × 50 × \~30 B ≈ 750 MB: small, so it is replicated widely (DD3)
 
-**Why \~100k:** below it a push costs < 1 s of worker time; above it the pull is cheaper because the few celebrities' sets are read by everyone and stay hot in cache
+**Why \~100k:** 100k adds ≈ 100 pipelines, < 1 s of worker time; above it the pull wins, and the few celebrities' sets stay hot in cache
 
 **When things fail:** the Post cache loses a recent-posts set → the Post service rebuilds it from Posts DB (one query) on the next read
 
@@ -157,7 +158,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Follow changes come from the Follows DB change stream the workers already read for follower counts (DD2). DynamoDB Streams keeps changes to one item in order, so a follow, unfollow and re-follow of the same pair apply in order. The worker keeps my followee set in step. Unfollow: it removes that author's members from my feed. New follow: it adds the followee's newest \~20 posts
 - Every page is still checked: its authors are checked against my followee set (DD2), because a fan-out already in flight can re-add an unfollowed author's post; the worker's removal just keeps the feed tidy
 - Delete: the post is marked deleted in Posts DB; hydration drops it, and feeds are not touched (the entry ages out of the \~200)
-- Lost Feed cache shard: its replica is promoted first; replication is asynchronous, so the fan-out consumers then rewind a few seconds of Kafka (adds are idempotent) to restore any acknowledged adds the failover lost. If both are lost, its users' feeds are rebuilt on their next load by a capped pull (the newest posts of \~500 followees, in parallel), rate-limited so returning users don't stampede Posts DB; over the limit they briefly get a pull of fewer followees
+- Lost Feed cache shard: its replica is promoted first; replication is asynchronous, so the fan-out consumers then rewind a few seconds of Kafka (adds are idempotent) to restore any acknowledged adds the failover lost. If both are lost, its users' feeds are rebuilt on their next load by a capped pull (the newest posts of \~500 followees, in parallel), rate-limited so returning users don't stampede Posts DB; over the limit they briefly get a pull of fewer followees, with the marker left at partial (treated like building for pushes) so the next load reruns the pull
 
 **Why not exact consistency:** the requirement allows \~1 min; a feed that loads is worth more than one that is perfectly current
 

@@ -33,7 +33,7 @@ Below the line: personalized suggestions (your own history), spelling correction
 
 **Input**
 
-- The search log: every search the Search service runs, as {query, user_id (hashed), locale, ts}, on a Kafka topic
+- The search log: every search the Search service runs, as {query, user_id (hashed), account_age_days, ip_prefix (hashed), locale, ts}, on a Kafka topic
 
 **Below the line**
 
@@ -114,15 +114,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Trending job (Flink) reading the search log; servers apply its deltas on top of the snapshot
 
 - The Trending job counts distinct searchers per query in 5-minute windows (HyperLogLog; a count-min sketch screens out the long tail first) and compares each with the query's usual rate; one far above it gets a boost in the same units: final score = daily score + boost, decaying over hours. A query needs ≥ \~50 distinct searchers and a classifier pass (DD4) before any delta
-- Thousands of queries change enough per minute, each touching up to \~20 prefixes. State is keyed by (locale, prefix), only for prefixes of boosted queries; the first time the job touches a prefix it fetches its \~12 entries with their daily scores through an internal lookup that names the snapshot version, answered only by servers that have loaded it. When a boosted query enters a prefix's top 10, or falls out of it as its boost decays, the job emits (prefix, new \~12, complete, snapshot version) to a deltas topic; once no boosted query is left, it emits "remove" and the trie answers again
-- Each Suggestion server consumes the deltas topic (Kafka; drawn as the direct arrow) and keeps an overlay map, prefix → \~12 entries, checked before the trie. A delta for an older snapshot version is ignored. A new snapshot holds daily scores only, cut hours before it ships, so the job then re-emits every active prefix for the new version. Each server keeps its old overlay until it has loaded the new snapshot, buffering deltas for a version it hasn't loaded
-- A delta carries query strings, not ids, since a brand-new query isn't in the snapshot
-- Freshness: 5-min windows sliding every minute + \~1 min to propagate, plus the CDN's 1 min TTL for short prefixes and the client's \~2 min cache (DD3) ≈ \~10 min worst case from spike to suggestion (usually less)
-- Size: the overlay reaches at most \~1M prefixes × \~500 B ≈ 500 MB by day's end
+- Thousands of queries change enough per minute, each touching up to \~20 prefixes. State is keyed by (locale, prefix), only for prefixes of boosted queries; the first time the job touches a prefix it fetches its \~12 entries with their daily scores through an internal lookup that names the snapshot version (the load balancer routes it to servers reporting that version loaded); the same lookup gives any query's own daily score, so boosted and incumbent scores compare. When a boosted query enters a prefix's top 10, moves within it, or falls out of it as its boost decays, the job emits (prefix, new \~12, complete, snapshot version) to a deltas topic; once no boosted query is left, it emits "remove" and the trie answers again
+- Each Suggestion server consumes the deltas topic (Kafka; drawn as the direct arrow) and keeps an overlay map, prefix → \~12 entries, checked before the trie. A delta for an older snapshot version is ignored. A new snapshot holds daily scores only, cut hours before it ships, so the job then re-emits every active prefix for the new version. After a server loads the new snapshot it keeps each old overlay entry until the new version's delta (or "remove") for that prefix arrives, so trends never vanish in between (the job also sends "remove" for prefixes no longer active, and re-emits every active prefix every \~30 min, so an entry not refreshed for a few hours is stale and expires); deltas for a version it hasn't loaded are buffered
+- A delta carries query strings (a new query isn't in the snapshot)
+- Freshness: 5-min windows sliding each minute + \~1 min to propagate + the CDN's 1 min and the client's \~2 min caches (DD3) ≈ \~10 min at worst
+- Overlay size: ≤ \~1M prefixes × \~500 B ≈ 500 MB a day
 
 **Why an overlay:** a trie rebuild takes hours; a map of changed prefixes applies in seconds
 
-**When things fail:** the Trending job is down → servers keep serving the snapshot and the last overlay; trends are late, suggestions still work. A restarting server replays the deltas topic (kept 2 days)
+**When things fail:** the Trending job is down → servers keep the snapshot and last overlay; trends are late. A restarting server replays the deltas topic (kept 2 days)
 
 ### Step 3 · DD3 1.5M requests/s under 100 ms
 
@@ -155,9 +155,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** filters in the Index builder and the Trending job, a privacy threshold, and a takedown list servers apply within a minute
 
 - Privacy: a query is suggested only if it was searched by at least \~50 distinct users (k-anonymity), so no one's personal search shows up
-- Gaming: scores count distinct searchers (hashed user ids, plus account and IP signals), not raw searches, so one bot repeating a query doesn't move it; sudden spikes from new or similar accounts get no trending boost
+- Gaming: scores count distinct searchers, not raw searches: accounts under \~7 days old don't count, and each hashed ip_prefix counts at most a few times (the same rule applies to the ≥ \~50 threshold), so one bot repeating a query doesn't move it; sudden spikes from new or similar accounts get no trending boost
 - Content: queries go through a blocklist and a classifier (offensive, adult, violent, hateful, defaming a person) both when building the snapshot and before any trending delta is emitted; flagged queries are dropped from every list
-- Takedown: trust and safety can block a query at once (their tool isn't drawn); the block goes out on the deltas topic, exempt from the version check and kept in a blocklist set that survives snapshot swaps; it is also written to the durable blocklist the Index builder applies, which servers load at startup before following the topic, and servers drop it from every list within a minute, without waiting for the next snapshot. Servers check a small blocklist set on each response (lists hold \~12, so a takedown or two still leaves 10; a pattern takedown that leaves a list short makes the Trending job re-emit that prefix from the snapshot). The CDN keys for its 1–3 character prefixes are purged, and client caches expire within \~2 min
+- Takedown: trust and safety can block a query at once (their tool isn't drawn); the block goes out on the deltas topic, exempt from the version check and kept in a blocklist set that survives snapshot swaps; it is also written to the durable blocklist the Index builder applies, which servers load at startup before following the topic, and servers drop it from every list within a minute, without waiting for the next snapshot. Servers check a small blocklist set on each response (lists hold \~12, so a takedown or two still leaves 10; a pattern takedown that leaves lists short triggers an out-of-cycle Index builder run, shipped as a new snapshot within \~1 h; until then those lists show fewer than 10). The CDN keys for its 1–3 character prefixes are purged, and client caches expire within \~2 min
 - Locales: each locale has its own trie, scores and blocklist, because what is popular, and what is offensive, differs by language and country
 
 **Why filter at build time:** the read path stays a lookup plus a cheap check against a small takedown set; running the classifier per request would cost time on every keystroke
