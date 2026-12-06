@@ -182,6 +182,10 @@ public class MonsterBattleTest {
 
     static void fu2() {
         Check.section("Monster battle: FU2 (multiple attacks, best one chosen)");
+        Check.eq("same name on both teams, different attacks: each side uses its own damage", () ->
+                new monsterbattle.fu2.BattleSimulator().simulateBattle(t2("A", m2("X", 100, "Normal", List.of(), at(5, "Normal"))),
+                        t2("B", m2("X", 100, "Normal", List.of(), at(7, "Normal")))).subList(0, 2),
+                L("[ATTACK] A:X -> B:X | DMG=5 | HP:100 -> 95", "[ATTACK] B:X -> A:X | DMG=7 | HP:100 -> 93"));
         f2("ex", t2("A", m2("Chimera", 20, "Normal", List.of(), at(8, "Water", "Electric"), at(40, "Grass", "Fire"))),
                 t2("B", m2("Flare", 18, "Fire", List.of("Water"), at(5, "Fire", "Water"))), L(
                 "[ATTACK] A:Chimera -> B:Flare | DMG=20 | HP:18 -> 0",

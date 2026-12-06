@@ -16,6 +16,7 @@ public class IPv6Iterator {
     public boolean hasNext() { return cur.compareTo(MAX) <= 0; }
 
     public String next() {
+        if (!hasNext()) throw new java.util.NoSuchElementException();   // past the end: don't return a wrapped address
         String hex = String.format("%032x", cur);
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 32; i += 4) sb.append(i > 0 ? "." : "").append(hex, i, i + 4);

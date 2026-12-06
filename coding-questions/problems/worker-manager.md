@@ -135,7 +135,8 @@ Let S = sessions of the worker, D = number of `setDoublePaid` calls, D' <= D = m
 - `calcSalary` re-merges on every call. Better: keep the double-paid periods merged in a `TreeMap<start, end>` on insert;
   sessions are appended in time order, so a two-pointer sweep over sessions and merged periods gives O(S + D') per query,
   and binary search can skip sessions outside the window.
-- Pay is accumulated in `long` but returned as `int` (the required signature); large inputs could overflow.
+- Pay (and total time) is accumulated in `long` but returned as `int` (the required signature) via `Math.toIntExact`,
+  so a total past `int` throws `ArithmeticException` instead of silently wrapping.
 - Storing the compensation **in each session** is what makes promotions retroactively correct for `calcSalary`.
 - Pending promotion semantics: applied on the first *entry* at/after the start, not at the start time itself; a second
   `promote` is rejected while one is pending but allowed once it has been applied.

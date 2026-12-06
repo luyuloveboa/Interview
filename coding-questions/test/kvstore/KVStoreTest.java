@@ -138,7 +138,7 @@ public class KVStoreTest {
             c.restore();
             return (m.partSizes().size() < before) + " " + c.get("x") + " [" + c.get("k0") + "]";
         }, "true y []");
-        Check.eq("an empty store saves zero bytes and restores empty", () -> {
+        Check.eq("an empty store saves just the 4-byte header and restores empty", () -> {
             kvstore.fu1.InMemoryMedium m = new kvstore.fu1.InMemoryMedium(8);
             new kvstore.fu1.KVStore(m).shutdown();
             kvstore.fu1.KVStore t = new kvstore.fu1.KVStore(m);
@@ -147,6 +147,23 @@ public class KVStoreTest {
             return t.get("a");
         }, "");
         Check.eq("closed store still throws", () -> throwsOnClosed(() -> s1.get("user1")), "IllegalStateException");
+        Check.eq("restore reopens a shut-down store", () -> {
+            kvstore.fu1.KVStore s = new kvstore.fu1.KVStore(new kvstore.fu1.InMemoryMedium(8));
+            s.put("a", "1");
+            s.shutdown();
+            s.restore();
+            s.put("b", "2");
+            return s.get("a") + s.get("b");
+        }, "12");
+        Check.eq("base: restore reopens too", () -> {
+            kvstore.base.KVStore s = new kvstore.base.KVStore(new kvstore.base.InMemoryMedium());
+            s.shutdown();
+            s.restore();
+            return s.get("x");
+        }, "");
+        Check.eq("sizeLimit <= 0 is rejected (it would loop forever)", () -> {
+            try { new kvstore.fu1.InMemoryMedium(0); return "accepted"; } catch (IllegalArgumentException e) { return "IllegalArgumentException"; }
+        }, "IllegalArgumentException");
     }
 
     static void randomRoundTrips() {

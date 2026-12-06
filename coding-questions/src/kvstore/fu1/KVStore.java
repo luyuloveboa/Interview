@@ -33,9 +33,10 @@ public class KVStore {
         closed = true;
     }
 
-    /** Replaces the in-memory state with the saved blob (empty if nothing was saved). */
+    /** Replaces the in-memory state with the saved blob (empty if nothing was saved), and reopens the store. */
     public void restore() {
         data.clear();
+        closed = false;                                              // a shut-down store is usable again after restore
         byte[] blob = medium.getBlob();
         if (blob != null && blob.length > 0) data.putAll(deserialize(blob));
     }

@@ -8,7 +8,10 @@ public class IPv4Iterator {
 
     public boolean hasNext() { return cur <= MAX; }
 
-    public String next() { return format(cur++); }
+    public String next() {
+        if (!hasNext()) throw new java.util.NoSuchElementException();   // past the end: don't return a wrapped address
+        return format(cur++);
+    }
 
     /** "A.B.C.D" -> the 32-bit unsigned value. */
     static long parse(String ip) {

@@ -28,7 +28,7 @@ Each version's directory contains all earlier classes unchanged (`src/ipiterator
    - `hasNext()` = `cur <= MAX`; `next()` = `format(cur++)`.
 4. **Edge cases:** input octets with leading zeros (`"010.000.000.009"`) parse fine and are printed as `10.0.0.9`;
    octets ≥ 128 are fine because of the `long`; starting at `255.255.255.255` yields exactly one address.
-   `next()` does not check `hasNext()` (a full `Iterator` would throw `NoSuchElementException`).
+   `next()` checks `hasNext()` first and throws `NoSuchElementException` past the end, like `java.util.Iterator`.
 
 ### Example
 `new IPv4Iterator("1.2.3.255")`:
@@ -133,6 +133,6 @@ Problem example: `ffff.(×7).fffd`, step 1 → `...fffd`, `...fffe`, `...ffff`, 
   failed comparison, never an overflow — critical when `step` is close to `Integer.MAX_VALUE`.
 - Pitfalls: `int` shift by 32 is a no-op (`/0` masks); printing leading zeros (`010.000.000.009` must become
   `10.0.0.9`); signed `int` for octets ≥ 128; `>>>` vs `>>` when formatting.
-- To be a real `java.util.Iterator<String>`, `next()` should throw `NoSuchElementException` when `!hasNext()`; the code
-  here assumes callers check `hasNext()` first.
+- Every `next()` throws `NoSuchElementException` when `!hasNext()` (all four iterator kinds, tested), instead of
+  returning a wrapped or out-of-range address; implementing `java.util.Iterator<String>` is then a one-line change.
 - IPv6 without `BigInteger`: keep `hi`/`lo` longs and use `Long.compareUnsigned` / carry when `lo + step` wraps.

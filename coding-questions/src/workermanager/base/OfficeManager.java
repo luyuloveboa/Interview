@@ -38,6 +38,6 @@ public class OfficeManager {
 
     public int get(String workerId) {
         Worker w = workers.get(workerId);
-        return w == null ? -1 : (int) w.totalTime;
+        return w == null ? -1 : Math.toIntExact(w.totalTime);           // throws instead of wrapping past int
     }
 }

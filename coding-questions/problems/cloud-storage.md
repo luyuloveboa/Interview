@@ -81,7 +81,8 @@ Files `/root/dir/another_dir/file.mp3 (10)`, `/root/file.mp3 (5)`, `/root/music/
      otherwise put and return `remaining()`. Exactly filling the capacity is allowed (remaining 0).
    - `copyFile`: the copy belongs to the **source's owner**, so it must fit in that owner's remaining capacity
      (admin always fits).
-   - `updateCapacity`: −1 for unknown users (including `"admin"`); set the capacity, then
+   - `updateCapacity`: −1 for unknown users (including `"admin"`) and for a negative capacity (nothing changes;
+     otherwise it would delete every file and then crash on `first()`); set the capacity, then
      `while (used > capacity) remove(files.first().name)`; return how many were removed.
 5. `findFile` and `getFileSize` are unchanged and see all files (admin and users).
 
@@ -114,12 +115,15 @@ Test `ex` (user1 capacity 125, user2 capacity 100):
 ### Thought process
 1. `compressFile(userId, name)`: −1 if the user is unknown (so admin files can't be compressed), the file is missing,
    the user doesn't own it, or `name + ".COMPRESSED"` already exists (don't overwrite, e.g. a copy took the name).
-   Otherwise `remove(name)` + `put(name.COMPRESSED, size / 2)` and return `remaining()`. Compression only shrinks, so
+   Otherwise `remove(name)` + `put(name.COMPRESSED, size / 2)` and return `remaining()`. The new `FileInfo` also keeps
+   `originalSize = size`, because `size / 2` loses the low bit for odd sizes. Compression only shrinks, so
    no capacity check is needed.
 2. `decompressFile(userId, name)`: −1 for unknown user / missing file / not the owner / name not ending in
    `.COMPRESSED` (the problem guarantees it does). Strip the suffix to get `original`; −1 if `original` exists or the
-   file wouldn't fit. The file grows from `s` to `2s`, i.e. by `s`, so the check is `f.size > u.remaining()`. Then
-   `remove(name)` + `put(original, 2 * size)`.
+   file wouldn't fit. The file grows back from `size` to `originalSize`, so the check is
+   `f.originalSize - f.size > u.remaining()`. Then
+   `remove(name)` + `put(original, originalSize)`. Odd sizes round-trip exactly: 5 → 2 → 5, not 4.
+   `copyFile` copies `originalSize` too, so a copy of a compressed file decompresses to the right size.
 3. Both reuse `put`/`remove`, so `used` and the TreeSet stay correct automatically.
 
 ### Example
@@ -162,10 +166,10 @@ Test `ex` (user1 capacity 1000, user2 500):
 - **TreeSet with a total order:** the comparator must break ties by name, otherwise two same-size files compare equal
   and the TreeSet silently drops one. Names are unique, so (size desc, name asc) is a total order.
 - **Copy ownership:** the copy counts against the source's owner; that's why the second copy in the FU2 example fails.
-- **Odd sizes don't round-trip:** `size / 2` then `* 2` turns 5 into 2 into 4 (verified). The tests use even sizes;
-  mention it, or store the original size in `FileInfo`.
-- **Negative capacity:** `updateCapacity` with a negative value removes every file and then calls `first()` on an
-  empty set → `NoSuchElementException` (verified). Guard with `!u.files.isEmpty()` if inputs can be negative.
+- **Odd sizes:** a naive `size / 2` then `* 2` turns 5 into 2 into 4. The code stores `originalSize` in `FileInfo` so
+  decompression is exact (tested with 5 → 2 → 5, including a copy of the compressed file).
+- **Negative capacity:** rejected with −1 and nothing changes. Without the guard, the loop would delete every file and
+  then call `first()` on an empty set (`NoSuchElementException`).
 - **Faster findFile:** keep a `TreeMap` of names for prefix ranges (`subMap(prefix, prefix + '￿')`) and filter
   the suffix inside the range; or a trie of names plus a trie of reversed names. Sorting the matches is still needed.
 - Compressing a `.COMPRESSED` file again is allowed (`x.COMPRESSED.COMPRESSED`); the problem doesn't forbid it.

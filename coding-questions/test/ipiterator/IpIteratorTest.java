@@ -31,6 +31,12 @@ public class IpIteratorTest {
         return n + " last=" + last;
     }
 
+    /** Drain the iterator, then call next() once more: must throw NoSuchElementException. */
+    static String pastEnd(Object it) {
+        while ((Boolean) call(it, "hasNext")) call(it, "next");
+        try { return "returned " + call(it, "next"); } catch (NoSuchElementException e) { return "NoSuchElementException"; }
+    }
+
     static Object call(Object t, String name) {
         try {
             Method m = t.getClass().getMethod(name);
@@ -94,6 +100,15 @@ public class IpIteratorTest {
 
     static void fu3() {
         Check.section("IP iterator: FU3 (128-bit hex addresses)");
+        Check.eq("next() past the end throws, every iterator", () -> List.of(
+                pastEnd(new ipiterator.base.IPv4Iterator("255.255.255.250")),
+                pastEnd(new ipiterator.fu1.ReverseIPv4Iterator("0.0.0.3", 2)),
+                pastEnd(new ipiterator.fu2.CIDRIterator("10.0.0.0/30", 1)),
+                pastEnd(new ipiterator.fu3.IPv4Iterator("255.255.255.255")),
+                pastEnd(new ipiterator.fu3.ReverseIPv4Iterator("0.0.0.0", 1)),
+                pastEnd(new ipiterator.fu3.CIDRIterator("10.0.0.0/31", 5)),
+                pastEnd(new ipiterator.fu3.IPv6Iterator("ffff.ffff.ffff.ffff.ffff.ffff.ffff.fff0", 7))).stream().distinct().toList(),
+                List.of("NoSuchElementException"));
         String f7 = "ffff.ffff.ffff.ffff.ffff.ffff.ffff.";
         String z7 = "0000.0000.0000.0000.0000.0000.0000.";
         Check.eq("ex", () -> take(new ipiterator.fu3.IPv6Iterator(f7 + "fffd", 1), 3), "[" + f7 + "fffd, " + f7 + "fffe, " + f7 + "ffff] hasNext=false");

@@ -51,7 +51,7 @@ public class OfficeManager {
 
     public int get(String workerId) {
         Worker w = workers.get(workerId);
-        return w == null ? -1 : (int) w.totalTime;
+        return w == null ? -1 : Math.toIntExact(w.totalTime);           // throws instead of wrapping past int
     }
 
     /** "id1(time1), id2(time2)": time descending, then id; "" if nobody has that position. */
@@ -91,7 +91,7 @@ public class OfficeManager {
             pay += (to - from) * s[2];
             for (int[] b : bonus) pay += Math.max(0, Math.min(to, b[1]) - Math.max(from, b[0])) * s[2];   // [FU3 NEW] paid once more
         }
-        return (int) pay;
+        return Math.toIntExact(pay);                                 // the API returns int: throw, don't wrap, if it overflows
     }
 
     /** [FU3 NEW] Union of the intervals as sorted, non-overlapping intervals (overlaps are still only double). */

@@ -59,7 +59,8 @@ Let `N` = 52 cards, `P` = 4 players (`N / P` = 13 cards per hand).
 3. The first card sets `led`. A card can only win if it is of the led suit and its rank is higher than `best`
    (enum order, so A is lowest). The starter's card is always of the led suit, so a winner always exists.
 4. Emit `"Player X played {..}"` per card and `"Player X wins the round"`; the winner becomes the next `starter`.
-5. Loop `while (!players.get(starter).hand.isEmpty())`: every player holds the same count, so this runs 13 times.
+5. Loop while every player still has a card (`players.stream().noneMatch(p -> p.hand.isEmpty())`): with 4 players
+   that is 13 tricks; with uneven hands (3 players) it stops when the shortest hand runs out.
 6. Validation in tests: an independent checker replays the output against the dealt hands and fails if a player plays
    out of turn, plays a card they don't hold, doesn't follow suit while holding it, or the winner line is wrong
    (200+ random seeds, plus a negative test proving it catches a non-follower).
@@ -125,7 +126,7 @@ Player 3 has the highest points
   card would let you swap random play for a smarter bot.
 - Optimization (not needed for 52 cards): keep each hand as `EnumMap<Suit, List<Card>>` so finding legal cards is
   O(1) and removal is cheap.
-- Edge cases in the code as written: the loop relies on every hand having the same size (true for 4 players and
-  52 cards; with 3 players hands would be 18/17/17 and `play` on an empty hand would throw);
-  `scoreAndPrintResults()` before `playTrickRounds()` throws (`Collections.max` of an empty map's values);
+- Edge cases: tricks continue only while **every** player still has a card, so uneven hands (3 players: 18/17/17)
+  stop after 17 tricks instead of asking an empty hand to play. `scoreAndPrintResults()` before `playTrickRounds()`
+  reports everyone at 0 (all tied) instead of throwing on `Collections.max` of an empty map. Both are tested;
   `playTrickRounds()` before dealing plays zero tricks.

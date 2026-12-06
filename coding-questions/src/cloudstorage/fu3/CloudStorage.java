@@ -10,7 +10,11 @@ public class CloudStorage {
         final String name;
         final int size;
         final String owner;
-        FileInfo(String name, int size, String owner) { this.name = name; this.size = size; this.owner = owner; }
+        final int originalSize;                                      // [FU3 NEW] size before compression (= size if not compressed)
+        FileInfo(String name, int size, String owner) { this(name, size, owner, size); }
+        FileInfo(String name, int size, String owner, int originalSize) {
+            this.name = name; this.size = size; this.owner = owner; this.originalSize = originalSize;
+        }
     }
 
     /** Largest first, then name ascending. */
@@ -48,7 +52,7 @@ public class CloudStorage {
         if (f == null || files.containsKey(nameTo)) return false;
         User u = users.get(f.owner);                                 // null = admin
         if (u != null && f.size > u.remaining()) return false;
-        put(new FileInfo(nameTo, f.size, f.owner));
+        put(new FileInfo(nameTo, f.size, f.owner, f.originalSize));   // [FU3 CHANGED] a copy of a compressed file stays decompressible
         return true;
     }
 
@@ -83,10 +87,10 @@ public class CloudStorage {
         return (int) u.remaining();
     }
 
-    /** Removes the largest files (ties by name) until the rest fit; returns how many. */
+    /** Removes the largest files (ties by name) until the rest fit; returns how many, or -1 (no user / capacity < 0). */
     public int updateCapacity(String userId, int capacity) {
         User u = users.get(userId);
-        if (u == null) return -1;
+        if (u == null || capacity < 0) return -1;                    // negative: invalid, nothing changes
         u.capacity = capacity;
         int removed = 0;
         while (u.used > u.capacity) {
@@ -102,19 +106,19 @@ public class CloudStorage {
         FileInfo f = files.get(name);
         if (u == null || f == null || !f.owner.equals(userId) || files.containsKey(name + COMPRESSED)) return -1;
         remove(name);
-        put(new FileInfo(name + COMPRESSED, f.size / 2, userId));    // only shrinks, so it always fits
+        put(new FileInfo(name + COMPRESSED, f.size / 2, userId, f.size));   // only shrinks, so it always fits
         return (int) u.remaining();
     }
 
-    /** [FU3 NEW] name.COMPRESSED -> name at twice the size. Fails if name exists or it wouldn't fit. */
+    /** [FU3 NEW] name.COMPRESSED -> name at its original size (exact even when it was odd). Fails if name exists or it wouldn't fit. */
     public int decompressFile(String userId, String name) {
         User u = users.get(userId);
         FileInfo f = files.get(name);
         if (u == null || f == null || !f.owner.equals(userId) || !name.endsWith(COMPRESSED)) return -1;
         String original = name.substring(0, name.length() - COMPRESSED.length());
-        if (files.containsKey(original) || f.size > u.remaining()) return -1;   // grows by f.size
+        if (files.containsKey(original) || f.originalSize - f.size > u.remaining()) return -1;   // grows back by this much
         remove(name);
-        put(new FileInfo(original, f.size * 2, userId));
+        put(new FileInfo(original, f.originalSize, userId));
         return (int) u.remaining();
     }
 

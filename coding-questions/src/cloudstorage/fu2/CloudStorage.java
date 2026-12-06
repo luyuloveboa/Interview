@@ -83,10 +83,10 @@ public class CloudStorage {
         return (int) u.remaining();
     }
 
-    /** [FU2 NEW] Removes the largest files (ties by name) until the rest fit; returns how many. */
+    /** [FU2 NEW] Removes the largest files (ties by name) until the rest fit; returns how many, or -1 (no user / capacity < 0). */
     public int updateCapacity(String userId, int capacity) {
         User u = users.get(userId);
-        if (u == null) return -1;
+        if (u == null || capacity < 0) return -1;                    // negative: invalid, nothing changes
         u.capacity = capacity;
         int removed = 0;
         while (u.used > u.capacity) {

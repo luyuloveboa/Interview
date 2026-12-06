@@ -34,7 +34,8 @@ public class Solution {
     /**
      * [FU2 NEW] Number of distinct optimal paths. cnt(i, j, r) = sum of cnt(next) over the moves that achieve
      * f(i, j, r); different moves give different coordinate sequences, so nothing is counted twice.
-     * Returns int, so the count is assumed to fit (an all-tied 200 x 200 grid would have ~3^199 paths).
+     * Returns int, so the count is assumed to fit (an all-tied 200 x 200 grid would have ~3^199 paths);
+     * Math.addExact throws ArithmeticException if it doesn't, instead of silently wrapping.
      * Only rows i+1 and i+2 are needed, so 3 rows are kept.
      */
     public int countMaxPaths(int[][] board, int p, int K) {
@@ -48,8 +49,8 @@ public class Solution {
                     int need = f[i][j][r] - board[i][j];
                     int c = 0;
                     for (int d = -1; d <= 1; d++)
-                        if (j + d >= 0 && j + d < m && f[i + 1][j + d][r] == need) c += cnt[(i + 1) % 3][j + d][r];
-                    if (r > 0 && i + 2 < n && f[i + 2][j][r - 1] == need) c += cnt[(i + 2) % 3][j][r - 1];
+                        if (j + d >= 0 && j + d < m && f[i + 1][j + d][r] == need) c = Math.addExact(c, cnt[(i + 1) % 3][j + d][r]);
+                    if (r > 0 && i + 2 < n && f[i + 2][j][r - 1] == need) c = Math.addExact(c, cnt[(i + 2) % 3][j][r - 1]);
                     cnt[i % 3][j][r] = c;
                 }
         return cnt[0][p][k];

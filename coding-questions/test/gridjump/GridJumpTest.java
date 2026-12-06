@@ -103,6 +103,9 @@ public class GridJumpTest {
 
     static void fu2() {
         Check.section("Grid jump: FU2 (count optimal paths)");
+        Check.eq("count past int range throws instead of wrapping", () -> {
+            try { return "" + new gridjump.fu2.Solution().countMaxPaths(new int[60][3], 1, 0); } catch (ArithmeticException e) { return "ArithmeticException"; }
+        }, "ArithmeticException");
         Check.eq("ex1", () -> new gridjump.fu2.Solution().countMaxPaths(EX1, 1, 1), 1);
         Check.eq("ex2: single column of zeros with one jump", () -> new gridjump.fu2.Solution().countMaxPaths(new int[][]{{0}, {0}, {0}}, 0, 1), 2);
         Check.eq("ex3: 3x3 zeros, no jumps", () -> new gridjump.fu2.Solution().countMaxPaths(new int[][]{{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}, 1, 0), 7);

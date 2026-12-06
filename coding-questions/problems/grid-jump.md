@@ -92,7 +92,8 @@ Result `[[0, 1], [2, 1], [3, 2]]`, score 5 + 50 + 200 = 255. Example 1 gives `[[
 4. `cnt` at row `i` only reads rows `i+1` and `i+2`, so `countMaxPaths` keeps **3 rolling rows**:
    `cnt[i % 3][j][r]`. (`f` is still the full table from `table`.)
 5. Return type `int`: the count is assumed to fit. An all-tied 200 x 200 grid would have about 3^199 paths, which
-   overflows silently; use `long` with a modulus or `BigInteger` if the interviewer requires exact large counts.
+   doesn't fit: the sums use `Math.addExact`, so it throws `ArithmeticException` instead of wrapping (tested). Use
+   `long` with a modulus or `BigInteger` if the interviewer requires exact large counts.
 
 ### Example
 `3 x 3` zeros, `p = 1`, `K = 0` (every path is optimal):
@@ -150,7 +151,8 @@ jump `7 -> 7` gives 7 + 7 + 50 = **64**.
   FU1 keeps the full table to walk it forward (alternative: store parent pointers, same space).
 - **Path reconstruction without parent pointers**: `f[next] == f[cur] - board[cur]`; FU2 sums counts over exactly the
   same set of moves.
-- **Overflow in FU2**: `int` counts wrap silently for large tied grids; say so and offer `long` / mod / `BigInteger`.
+- **Overflow in FU2**: `int` counts can't hold large tied grids; `Math.addExact` makes that throw instead of wrap. Say so
+  and offer `long` / mod / `BigInteger`.
 - **Extra state for history-dependent scoring** (FU3): add the minimum information the future needs (one bit here).
   Bottom-up works because the next value is known at decision time, so "previous < current" is all that is needed.
 - Tests: the problem examples, edge grids (one row, one column, all negative, K too large), 200 x 200 timing, and 1500

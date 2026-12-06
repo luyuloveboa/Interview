@@ -40,6 +40,12 @@ public class ClusterModeTest {
 
     static void fu1() {
         Check.section("Cluster mode: FU1 (findMedian)");
+        Check.eq("empty dataset: no mode, no median (clear error, not a NullPointerException)", () -> {
+            List<String> r = new ArrayList<>();
+            try { new clustermode.base.Cluster(new ArrayList<>(), 3).findMode(); r.add("mode ok"); } catch (NoSuchElementException e) { r.add(e.getMessage()); }
+            try { new clustermode.fu1.Cluster(new ArrayList<>(), 3).findMedian(); r.add("median ok"); } catch (NoSuchElementException e) { r.add(e.getMessage()); }
+            return r;
+        }, List.of("empty dataset: no mode", "empty dataset: no median"));
         Check.eq("findMode still works: ex",
                 () -> new clustermode.fu1.Cluster(list(new int[]{1, 2, 2, 3, 3, 3, 4, 4, 4, 4}), 3).findMode(), 4);
         median("ex", new int[]{1, 3, 5}, 2, 3.0);

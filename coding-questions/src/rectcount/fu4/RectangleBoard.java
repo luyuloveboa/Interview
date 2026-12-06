@@ -4,10 +4,10 @@ import java.util.*;
 
 public class RectangleBoard {
     private final Map<String, int[]> rects = new HashMap<>();         // id -> {x1, y1, x2, y2}, corners normalized
-    private final int[][] count;
-    // one entry per successful modification: its changes {id, before, after} (null = absent)
+    private final int[][] count;                                     // count[x][y] = rectangles covering it
+    // one entry per successful modification: its changes {id, before} (null = absent)
     private final Deque<List<Object[]>> history = new ArrayDeque<>();
-    private List<Object[]> recording;                                // the operation being recorded right now                                     // count[x][y] = rectangles covering it
+    private List<Object[]> recording;                                // the operation being recorded right now
 
     public RectangleBoard(int width, int height) { count = new int[width][height]; }
 
@@ -15,7 +15,7 @@ public class RectangleBoard {
     public void addRectangle(String id, int x1, int y1, int x2, int y2) {
         begin();
         set(id, new int[]{Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)});
-        commit();                                                    // a replace records {id, old, new}
+        commit();                                                    // a replace records {id, old rect}
     }
 
     /** false if the id is unknown. */
@@ -27,7 +27,6 @@ public class RectangleBoard {
         return true;
     }
 
-    /** The only place the set of rectangles changes (rect == null: remove). */
     /** [FU4 NEW] Remove every rectangle covering (x, y) as ONE history entry; returns how many. */
     public int removeAllAt(int x, int y) {
         List<String> ids = new ArrayList<>();
@@ -74,9 +73,9 @@ public class RectangleBoard {
         recording = null;
     }
 
-    /** Every change is recorded as {id, before, after} for undo. */
+    /** The only place the set of rectangles changes (rect == null: remove). Records {id, before} for undo. */
     private void set(String id, int[] rect) {
-        recording.add(new Object[]{id, rects.get(id), rect});
+        recording.add(new Object[]{id, rects.get(id)});
         apply(id, rect);
     }
 

@@ -208,6 +208,15 @@ public class CardGame2Test {
 
     static void fu2() {
         Check.section("Card game II: FU2 (scoring)");
+        Check.eq("scoring before any trick: everyone 0, all tied", () -> quiet(() ->
+                new cardgame2.fu2.Game(players2(), new cardgame2.fu2.Deck(), new Random(1)).scoreAndPrintResults().get(0)), "Player 1: 0");
+        Check.eq("3 players (hands 18/17/17): 17 tricks, then it stops", () -> quiet(() -> {
+            List<cardgame2.fu2.Player> ps = new ArrayList<>(players2().subList(0, 3));
+            cardgame2.fu2.Game g = new cardgame2.fu2.Game(ps, new cardgame2.fu2.Deck(), new Random(5));
+            g.dealAndSortHands();
+            long tricks = g.playTrickRounds().stream().filter(l -> l.endsWith("wins the round")).count();
+            return tricks + " tricks, " + ps.get(0).hand.size() + " card left";
+        }), "17 tricks, 1 card left");
         Check.eq("5 is worth 5", () -> cardgame2.fu2.Game.points(new cardgame2.fu2.Card(cardgame2.fu2.Suit.CLUBS, cardgame2.fu2.Rank.FIVE)), 5);
         Check.eq("10 is worth 10", () -> cardgame2.fu2.Game.points(new cardgame2.fu2.Card(cardgame2.fu2.Suit.CLUBS, cardgame2.fu2.Rank.TEN)), 10);
         Check.eq("K is worth 10", () -> cardgame2.fu2.Game.points(new cardgame2.fu2.Card(cardgame2.fu2.Suit.CLUBS, cardgame2.fu2.Rank.K)), 10);

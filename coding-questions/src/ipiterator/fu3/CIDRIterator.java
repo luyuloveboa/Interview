@@ -17,6 +17,7 @@ public class CIDRIterator {
     public boolean hasNext() { return cur <= last; }
 
     public String next() {
+        if (!hasNext()) throw new java.util.NoSuchElementException();   // past the end: don't return a wrapped address
         String s = IPv4Iterator.format(cur);
         cur += step;                                                 // long: can't overflow past 2^32
         return s;

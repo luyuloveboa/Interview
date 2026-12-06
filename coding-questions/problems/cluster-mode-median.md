@@ -118,6 +118,7 @@ Messages: 3 (`N`) + 31·3 (`Q`) + 31·3 (`C`) = 189.
 - `floorMod` / `floorDiv` instead of `%` and `/`: values can be negative.
 - Use `long` for counts and for `lo1 + lo2`.
 - Phase discipline: `receive()` returning `""` means a phase ran too early → fail fast in `next()`.
-- Not handled: an empty dataset (`gatherGlobal` would dereference `null`); clarify n ≥ 1.
+- Empty dataset: worker 0 throws `NoSuchElementException` ("empty dataset: no mode" in `gatherGlobal`, "no median" in
+  `startSearch` when n = 0) instead of dereferencing `null`. Still worth asking the interviewer whether n ≥ 1.
 - Tests: hand cases (ties, negatives, extremes, more workers than values), 200k values on 200 workers, message
   counts, and 300 random datasets against a direct computation.

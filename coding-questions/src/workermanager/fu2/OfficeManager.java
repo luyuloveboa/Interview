@@ -50,7 +50,7 @@ public class OfficeManager {
 
     public int get(String workerId) {
         Worker w = workers.get(workerId);
-        return w == null ? -1 : (int) w.totalTime;
+        return w == null ? -1 : Math.toIntExact(w.totalTime);           // throws instead of wrapping past int
     }
 
     /** "id1(time1), id2(time2)": time descending, then id; "" if nobody has that position. */
@@ -82,7 +82,7 @@ public class OfficeManager {
             long from = Math.max(s[0], startTimestamp), to = Math.min(s[1], endTimestamp);
             if (from < to) pay += (to - from) * s[2];
         }
-        return (int) pay;
+        return Math.toIntExact(pay);                                 // the API returns int: throw, don't wrap, if it overflows
     }
 
     /** The time topNWorkers ranks by. */

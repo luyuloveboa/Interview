@@ -40,7 +40,7 @@ class Worker {
 
     // ===================== Mode =====================
 
-    /** Phase 1: send each owner ONE batched message "v:c,v:c,..." (possibly empty). No DONE needed. */
+    /** Phase 1: send each owner ONE batched message "F v:c v:c ..." (just "F" if none). No DONE needed. */
     public void scatterFreq() {
         Map<Integer, Integer> localFreq = new HashMap<>();
         for (int value : localData) localFreq.merge(value, 1, Integer::sum);
@@ -80,6 +80,7 @@ class Worker {
             String[] parts = next().split(" ");
             if (parts.length == 3) best = better(best, new long[]{Long.parseLong(parts[1]), Long.parseLong(parts[2])});
         }
+        if (best == null) throw new NoSuchElementException("empty dataset: no mode");   // every report was "B"
         return (int) best[0];
     }
 

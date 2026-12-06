@@ -39,7 +39,8 @@ public class Game {
         List<String> out = new ArrayList<>();
         for (Player p : players) score.put(p.id, 0);                 // [FU2 NEW]
         int starter = 0;                                             // any player may start; we use Player 1
-        while (!players.get(starter).hand.isEmpty()) {
+        // Stop when anyone runs out: with 3 players the 52 cards deal 18/17/17, so hands can differ in size.
+        while (!players.isEmpty() && players.stream().noneMatch(p -> p.hand.isEmpty())) {
             Suit led = null;
             int winner = -1;
             Card best = null;
@@ -73,6 +74,8 @@ public class Game {
     /** [FU2 NEW] Final standings and the winner(s), after playTrickRounds(). */
     public List<String> scoreAndPrintResults() {
         List<String> out = new ArrayList<>();
+        for (Player p : players) score.putIfAbsent(p.id, 0);         // called before playTrickRounds(): everyone has 0
+        if (score.isEmpty()) return print(out);                      // no players
         int max = Collections.max(score.values());
         for (Map.Entry<Integer, Integer> e : score.entrySet()) out.add("Player " + e.getKey() + ": " + e.getValue());
         for (Map.Entry<Integer, Integer> e : score.entrySet())

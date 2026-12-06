@@ -81,7 +81,7 @@ y=0:  1 1 1 0 0
 
 ### Thought process
 1. **Naive:** snapshot the whole map (and grid) before each operation: O(k + W·H) per operation. Too heavy.
-2. **Observation:** every change already flows through `set`, so record a diff there instead: `{id, before, after}`
+2. **Observation:** every change already flows through `set`, so record a diff there instead: `{id, before}`
    (`before = rects.get(id)`, null = absent). Undoing = setting the id back to `before`.
 3. **Design:**
    - `Deque<List<Object[]>> history` (a stack); each entry is one public operation's list of changes.
@@ -92,7 +92,7 @@ y=0:  1 1 1 0 0
    - `undo()`: return false if `history` is empty; pop the entry and replay its changes **in reverse order** with
      `apply(id, before)`. Using `apply` (not `set`) means undo is not itself recorded, so undo is not undoable.
 4. **Edge cases:** a failed `removeRectangle` returns before `begin()` (no history). A replace records
-   `{a, old, new}` so undo restores the old rectangle. `after` is stored but never used (useful for redo).
+   `{a, old}` so undo restores the old rectangle.
 
 ### Example
 Test `ex2`, 5 × 5 board:
@@ -145,9 +145,9 @@ COUNT_AT 4 4, UNDO, COUNT_AT 1 1, REMOVE a, COUNT_AT 0 0, UNDO, COUNT_AT 0 0` �
 ## Talking points
 - **One choke point (`set`)** is the design: Part 3 adds painting inside it, Part 4 adds recording inside it, Part 5
   is three lines. Say this up front; it's what makes the follow-ups cheap.
-- **Diffs vs snapshots for undo:** record `{id, before, after}` per change, revert in reverse order. Keep `apply`
+- **Diffs vs snapshots for undo:** record `{id, before}` per change, revert in reverse order. Keep `apply`
   (mutates, no recording) separate from `set` (records + mutates) so undo doesn't record itself.
-- **Command pattern:** each history entry is a composite command; `after` makes redo easy (a second stack, cleared
+- **Command pattern:** each history entry is a composite command; also storing `after` would make redo easy (a second stack, cleared
   on any new modification).
 - **Count trade-off:** FU2 trades O(area) updates and O(W·H) memory for O(1) queries. With huge boards but few
   rectangles, keep the O(k) scan; with many updates and queries use a 2D Fenwick tree with range-update/point-query

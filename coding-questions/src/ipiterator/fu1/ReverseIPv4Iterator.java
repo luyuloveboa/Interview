@@ -13,6 +13,7 @@ public class ReverseIPv4Iterator {
     public boolean hasNext() { return cur >= 0; }
 
     public String next() {
+        if (!hasNext()) throw new java.util.NoSuchElementException();   // past the end: don't return a wrapped address
         String s = IPv4Iterator.format(cur);
         cur -= step;
         return s;

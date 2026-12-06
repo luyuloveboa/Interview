@@ -110,8 +110,8 @@ Let `P = ceil(blobSize / sizeLimit)` = number of parts.
   manifest last for atomic replacement (a crash mid-save keeps the old snapshot).
 - Robustness extensions: a magic number + version byte at the start of the blob, a CRC per part, validating that
   `count` and lengths do not exceed the remaining bytes before allocating.
-- Behaviour notes: `restore()` does not call `checkOpen()` and does not reopen the store, so restoring on a store that
-  was shut down loads data but `get` still throws; the tests always restore into a fresh `KVStore`.
+- `restore()` also reopens the store (`closed = false`): after `shutdown()` then `restore()`, `get` / `put` work again
+  (tested). `fu1.InMemoryMedium` rejects `sizeLimit <= 0` in its constructor, since a step of 0 would loop forever.
 - Tests: the problem examples for both versions, Unicode / empty strings / separators, restore as a full replace,
   several `sizeLimit` values (1, 3, 7, 64, 10^6), and 500 random maps (alphabet with `:`, `,`, `|`, `\n`, `\0`,
   `é`, `中`, emoji) round-tripped through both versions.

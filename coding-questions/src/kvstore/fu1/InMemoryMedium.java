@@ -12,7 +12,10 @@ public class InMemoryMedium implements Medium {
     private final int sizeLimit;
     private List<byte[]> parts = null;                               // null = nothing saved yet
 
-    public InMemoryMedium(int sizeLimit) { this.sizeLimit = sizeLimit; }
+    public InMemoryMedium(int sizeLimit) {
+        if (sizeLimit <= 0) throw new IllegalArgumentException("sizeLimit must be positive: " + sizeLimit);  // 0 would loop forever
+        this.sizeLimit = sizeLimit;
+    }
 
     public void saveBlob(byte[] data) {
         List<byte[]> p = new ArrayList<>();

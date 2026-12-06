@@ -72,6 +72,14 @@ public class CloudStorageTest {
 
     static void fu2() {
         Check.section("Cloud storage: FU2 (users + capacity)");
+        steps("negative capacity is rejected, nothing removed", new cloudstorage.fu2.CloudStorage(), new Object[][]{
+                {"addUser", "u", 100, true},
+                {"addFileBy", "u", "/a", 60, 40},
+                {"updateCapacity", "u", -1, -1},
+                {"getFileSize", "/a", 60},
+                {"updateCapacity", "u", 0, 1},
+                {"getFileSize", "/a", -1},
+        });
         steps("ex", new cloudstorage.fu2.CloudStorage(), new Object[][]{
                 {"addUser", "user1", 125, true},
                 {"addUser", "user1", 100, false},
@@ -119,6 +127,18 @@ public class CloudStorageTest {
 
     static void fu3() {
         Check.section("Cloud storage: FU3 (compression)");
+        steps("odd size: decompress restores the exact original", new cloudstorage.fu3.CloudStorage(), new Object[][]{
+                {"addUser", "o", 100, true},
+                {"addFileBy", "o", "/odd", 5, 95},
+                {"compressFile", "o", "/odd", 98},
+                {"getFileSize", "/odd.COMPRESSED", 2},
+                {"copyFile", "/odd.COMPRESSED", "/x/odd.COMPRESSED", true},
+                {"decompressFile", "o", "/odd.COMPRESSED", 93},
+                {"getFileSize", "/odd", 5},
+                {"decompressFile", "o", "/x/odd.COMPRESSED", 90},
+                {"getFileSize", "/x/odd", 5},
+                {"updateCapacity", "o", -5, -1},
+        });
         steps("ex", new cloudstorage.fu3.CloudStorage(), new Object[][]{
                 {"addUser", "user1", 1000, true},
                 {"addUser", "user2", 500, true},

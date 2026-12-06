@@ -37,7 +37,8 @@ public class Game {
     public List<String> playTrickRounds() {
         List<String> out = new ArrayList<>();
         int starter = 0;                                             // any player may start; we use Player 1
-        while (!players.get(starter).hand.isEmpty()) {
+        // Stop when anyone runs out: with 3 players the 52 cards deal 18/17/17, so hands can differ in size.
+        while (!players.isEmpty() && players.stream().noneMatch(p -> p.hand.isEmpty())) {
             Suit led = null;
             int winner = -1;
             Card best = null;

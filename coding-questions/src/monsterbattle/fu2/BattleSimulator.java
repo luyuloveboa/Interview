@@ -88,14 +88,16 @@ public class BattleSimulator {
     long damage(Side att, Side def) {                                // [FU2 CHANGED] best attack against this defender
         Monster x = att.current(), y = def.current();
         // It only depends on the (attacker, defender) pair, so compute it once per pair, not once per hit.
-        return best.computeIfAbsent(x.name + "\u0000" + y.name, k -> {
+        return best.computeIfAbsent(x, k -> new IdentityHashMap<>()).computeIfAbsent(y, k -> {
             long max = 0;
             for (Attack at : x.attacks) max = Math.max(max, multiplied(at.damage, at.type, at.weakness, y));
             return max;
         });
     }
 
-    private final Map<String, Long> best = new HashMap<>();          // [FU2 NEW] names are unique
+    // [FU2 NEW] attacker -> defender -> best damage. Keyed by the Monster objects, not names: two different
+    // monsters may share a name (e.g. a mirror match), and a name key would mix up their damage.
+    private final Map<Monster, Map<Monster, Long>> best = new IdentityHashMap<>();
 
     /** x2 if the defender is weak to this type; /2 (floor) if this type is weak against the defender. */
     static long multiplied(long base, String type, Set<String> weakAgainst, Monster defender) {

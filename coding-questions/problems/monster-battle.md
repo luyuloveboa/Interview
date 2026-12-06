@@ -80,8 +80,9 @@ B = [Fire(HP 4, atk 1, type Fire, weak {})].
    set (types this attack is weak against). The monster's own `weakness` now only matters when it is the defender.
 2. Damage for a hit = `max` over the attacker's attacks of `multiplied(at.damage, at.type, at.weakness, defender)`.
 3. **Optimization:** the best attack depends only on the (attacker, defender) pair, not on HP. With up to 10⁴ attacks
-   and a long fight, scanning every hit is wasteful, so `damage()` caches it in `Map<String, Long> best`, keyed by
-   `attackerName + "\u0000" + defenderName`, computed with `computeIfAbsent`; `best` is cleared at the start of each
+   and a long fight, scanning every hit is wasteful, so `damage()` caches it in `best`, a two-level
+   `IdentityHashMap` keyed by the attacker and defender `Monster` objects (not names, which can repeat across teams),
+   filled with `computeIfAbsent`; `best` is cleared at the start of each
    `simulateBattle`.
 4. **Stalemate is now possible:** attacks have their own weakness lists, so both sides can be reduced to 0
    (test "all attacks resisted to 0") → `[RESULT] WINNER=NONE` before any attack.
@@ -115,6 +116,6 @@ forward, the current pair changes at most n times), L = name length.
 - The log must contain every event, so a huge-HP / tiny-attack battle produces a huge log; that is inherent in the
   output and cannot be compressed. (If only the winner were needed, you could compute hits-to-kill per pair with
   `ceil(hp / dmg)` and skip the per-hit loop.)
-- The FU2 cache key uses monster **names** and assumes they are unique across both teams (the comment says "names are
-  unique"); if both teams could contain a monster with the same name but different stats, key by object identity
-  (e.g. an `IdentityHashMap` or `(side, index)` pair) instead.
+- The FU2 cache `best` is keyed by the `Monster` **objects** (`IdentityHashMap<Monster, IdentityHashMap<Monster, Long>>`),
+  not by names: in a mirror match both teams can have a monster called "X" with different attacks, and a name key
+  would hand the second direction the first direction's damage (tested).
