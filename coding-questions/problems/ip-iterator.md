@@ -75,11 +75,10 @@ Problem example: `("10.0.0.5", 2)` → `10.0.0.5`, `10.0.0.3`, `10.0.0.1`, ...
 
 ### Thought process
 1. `"a.b.c.d/n"` means: the first n bits are the network; the block is every address sharing those bits.
-2. **Mask** = n ones followed by 32 − n zeros: `mask = (MAX << (32 - n)) & MAX`, with an explicit `prefix == 0 → 0`
-   guard. (The guard matters if you build the mask with `int`: Java masks shift counts, so `x << 32` on an `int` is
-   `x << 0` — a no-op. On a `long` the shift by 32 already gives 0 after `& MAX`, so here the guard is defensive.)
-3. **Range:** `cur = parse(ip) & mask` (network address — host bits in the input are cleared);
-   `last = cur | (~mask & MAX)` (all host bits set). `hasNext()` = `cur <= last`; `next()` returns `format(cur)` and
+2. **Think in blocks, not bitmasks:** the block has `size = 1L << (32 - n)` addresses and starts at a multiple of
+   `size`. `size` is a `long`, so `/0` (2³² addresses) needs no special case.
+3. **Range:** `cur = parse(ip) / size * size` (round down to the block start = the network address; host bits in
+   the input are dropped); `last = cur + size - 1`. `hasNext()` = `cur <= last`; `next()` returns `format(cur)` and
    `cur += step` (a `long`, so a block at the very top of the space can't overflow).
 4. **Edge cases:** `/32` → one address; `/31` → two; `/0` → whole space from `0.0.0.0`; step larger than the block →
    just the network address.
@@ -89,9 +88,9 @@ Problem example: `("10.0.0.5", 2)` → `10.0.0.5`, `10.0.0.3`, `10.0.0.1`, ...
 
 | Item | Value |
 |---|---|
-| mask | `(MAX << 4) & MAX` = `0xFFFFFFF0` = 255.255.255.240 |
-| network (`cur`) | `192.168.1.0 & mask` = `192.168.1.0` |
-| `last` | `network \| 0x0000000F` = `192.168.1.15` |
+| size | `1L << (32 - 28)` = 16 |
+| network (`cur`) | `192.168.1.0 / 16 * 16` = `192.168.1.0` |
+| `last` | `cur + 15` = `192.168.1.15` |
 | outputs | `.0`, `.3`, `.6`, `.9`, `.12`, `.15`; then `cur = .18 > last` → `hasNext() = false` |
 
 Host bits cleared: `("192.168.1.77/24", 100)` → network `192.168.1.0`, last `.255` → `.0`, `.100`, `.200`, done.
@@ -131,7 +130,9 @@ Problem example: `ffff.(×7).fffd`, step 1 → `...fffd`, `...fffe`, `...ffff`, 
 - Treat addresses as integers; do arithmetic on numbers and convert only at the boundary (parse / format).
 - Use a wider type than the address (`long` for IPv4, `BigInteger` for IPv6) so stepping past either end is just a
   failed comparison, never an overflow — critical when `step` is close to `Integer.MAX_VALUE`.
-- Pitfalls: `int` shift by 32 is a no-op (`/0` masks); printing leading zeros (`010.000.000.009` must become
+- Pitfalls: `int` shift by 32 is a no-op (`1 << 32 == 1`, so compute the `/0` block size in `long`); the bitmask
+  version (`mask = (MAX << (32 - n)) & MAX`, `cur = ip & mask`, `last = cur | ~mask & MAX`) is equivalent but has
+  more places to go wrong; printing leading zeros (`010.000.000.009` must become
   `10.0.0.9`); signed `int` for octets ≥ 128; `>>>` vs `>>` when formatting.
 - Every `next()` throws `NoSuchElementException` when `!hasNext()` (all four iterator kinds, tested), instead of
   returning a wrapped or out-of-range address; implementing `java.util.Iterator<String>` is then a one-line change.

@@ -87,11 +87,11 @@ the off-suit ace cannot win.
 ### Thought process
 1. `points(Card)` (static): `FIVE -> 5`, `TEN -> 10`, `K -> 10`, everything else 0. The whole deck is worth
    4*5 + 4*10 + 4*10 = **100**.
-2. `Map<Integer, Integer> score` (`LinkedHashMap`, player id -> points, so output is in player order). At the start
-   of `playTrickRounds()` every player is set to 0.
+2. Each `Player` gets an `int score` field (no separate map: output walks `players`, so it is in player order).
+   At the start of `playTrickRounds()` every player is set to 0.
 3. Per trick: sum `points(c)` of all four cards into `points`; after `"Player X wins the round"` immediately emit
-   `"Round winner took <points> points"`; `score.merge(winnerId, points, Integer::sum)`.
-4. `scoreAndPrintResults()`: compute `max` of the values; emit `"Player X: <score>"` for every player, then
+   `"Round winner took <points> points"`; `players.get(winner).score += points`.
+4. `scoreAndPrintResults()`: `max` = `players.stream().mapToInt(p -> p.score).max().orElse(0)`; emit `"Player X: <score>"` for every player, then
    `"Player X has the highest points"` for **every** player whose score equals `max` (ties list all).
 5. Tests verify per-trick points, totals summing to 100, the exact standings lines and a real tie (searched over
    seeds), over 300 random games.
@@ -115,7 +115,7 @@ Player 3 has the highest points
 ### Complexity
 - Time: `points` O(1); scoring adds O(1) per card, so `playTrickRounds` stays O(N^2 / P);
   `scoreAndPrintResults` O(P).
-- Space: O(P) for the score map, plus O(N) output lines.
+- Space: O(1) extra (one int per player), plus O(N) output lines.
 
 ## Talking points
 - **Enum declaration order as sort order** removes custom comparators; `Rank.value()` decouples display (1..13) from
@@ -128,5 +128,5 @@ Player 3 has the highest points
   O(1) and removal is cheap.
 - Edge cases: tricks continue only while **every** player still has a card, so uneven hands (3 players: 18/17/17)
   stop after 17 tricks instead of asking an empty hand to play. `scoreAndPrintResults()` before `playTrickRounds()`
-  reports everyone at 0 (all tied) instead of throwing on `Collections.max` of an empty map. Both are tested;
+  reports everyone at 0 (all tied): scores start at 0, and `orElse(0)` covers an empty player list. Both are tested;
   `playTrickRounds()` before dealing plays zero tricks.

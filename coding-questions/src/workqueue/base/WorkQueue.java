@@ -10,7 +10,6 @@ public class WorkQueue {
         State state = State.READY;
         int attempts;                                                // reservations used so far
         int token;                                                   // current reservation (0 = none)
-        long expiresAt;
         Task(int id) { this.id = id; }
     }
 
@@ -40,15 +39,14 @@ public class WorkQueue {
         t.state = State.RESERVED;
         t.attempts++;
         t.token = ++lastToken;
-        t.expiresAt = (long) now + leaseDuration;
-        leases.addLast(new long[]{t.expiresAt, t.token, t.id});
+        leases.addLast(new long[]{(long) now + leaseDuration, t.token, t.id});
         return new int[]{t.id, t.token};
     }
 
     public boolean complete(int taskId, int reservationToken, int now) {
         expire(now);
         Task t = tasks.get(taskId);
-        if (!holds(t, reservationToken, now)) return false;
+        if (!holds(t, reservationToken)) return false;
         t.state = State.DONE;
         t.token = 0;
         return true;
@@ -57,7 +55,7 @@ public class WorkQueue {
     public boolean fail(int taskId, int reservationToken, int now) {
         expire(now);
         Task t = tasks.get(taskId);
-        if (!holds(t, reservationToken, now)) return false;
+        if (!holds(t, reservationToken)) return false;
         retryOrDeadLetter(t);
         return true;
     }
@@ -76,9 +74,12 @@ public class WorkQueue {
         }
     }
 
-    /** Is `token` the task's current reservation, and still valid at `now`? */
-    private boolean holds(Task t, int token, int now) {
-        return t != null && t.state == State.RESERVED && t.token == token && now < t.expiresAt;
+    /**
+     * Is `token` the task's current reservation? No time check needed: every caller ran expire(now) first, and a
+     * lease that ran out by now has already been retried or dead-lettered, which cleared its token.
+     */
+    private boolean holds(Task t, int token) {
+        return t != null && t.state == State.RESERVED && t.token == token;
     }
 
     /** Same rule for an explicit failure and an expired lease. */

@@ -78,7 +78,7 @@ Problem example: deal `2H, 9C, 6H, 9D, JH, AS` -> P1 `[2H, 6H, JH]`, P2 `[9C, 9D
 ## FU2: fold / continue after two cards each
 
 ### Thought process
-1. New state: `List<String> decisions` (events in call order) and `Boolean[] folded` (`null` = not decided yet).
+1. New state: `List<String> decisions` (events in call order) and `boolean[] folded` (not decided yet = `false`).
 2. `setFoldDecision(playerId, fold)` (`[FU2 NEW]`): set `folded[playerId - 1]` and append
    `"Player X folds"` / `"Player X continues"`. The order of these lines is the **call order**, not player order
    (tested: P2 deciding first is printed first).
@@ -88,8 +88,8 @@ Problem example: deal `2H, 9C, 6H, 9D, JH, AS` -> P1 `[2H, 6H, JH]`, P2 `[9C, 9D
    - exactly one folded -> the other wins, **regardless of cards** (folding with the better cards still loses);
    - neither folded -> the third cards were dealt; compare with the FU1 `strength` (flush still counts).
 4. `dealCard` is unchanged: the caller deals the third cards after both continue.
-5. Edge case: `Boolean.TRUE.equals(folded[i])` treats "never decided" (`null`) as continue, so the base-style flow
-   without any decisions still works.
+5. Edge case: "never decided" is `false`, the same as continue, so the base-style flow without any decisions still
+   works. (A `Boolean[]` with `null` for "undecided" would need a null-safe check and changes nothing.)
 
 ### Example
 Problem example: deal `8H, 8C, 8S, 8D`; `setFoldDecision(1, false)`; `setFoldDecision(2, true)`; `checkResult()`.

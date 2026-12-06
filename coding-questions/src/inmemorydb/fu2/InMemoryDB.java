@@ -54,9 +54,7 @@ public class InMemoryDB {
     /** [FU2 NEW] An expired field counts as missing. */
     public boolean deleteDataAt(String key, String field, int timestamp) {
         if (live(key, field, timestamp) == null) return false;
-        TreeMap<String, Entry> rec = records.get(key);
-        rec.remove(field);
-        if (rec.isEmpty()) records.remove(key);
+        records.get(key).remove(field);
         return true;
     }
 
@@ -65,30 +63,22 @@ public class InMemoryDB {
         return scanDataByPrefixAt(key, "", timestamp);
     }
 
-    /** [FU2 NEW] Same walk as FU1, skipping (and dropping) expired fields. */
+    /** [FU2 NEW] Same walk as FU1, skipping expired fields. */
     public List<String> scanDataByPrefixAt(String key, String prefix, int timestamp) {
         List<String> out = new ArrayList<>();
         TreeMap<String, Entry> rec = records.get(key);
         if (rec == null) return out;
-        Iterator<Map.Entry<String, Entry>> it = rec.tailMap(prefix, true).entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<String, Entry> e = it.next();
+        for (Map.Entry<String, Entry> e : rec.tailMap(prefix, true).entrySet()) {
             if (!e.getKey().startsWith(prefix)) break;
             if (e.getValue().aliveAt(timestamp)) out.add(e.getKey() + "(" + e.getValue().value + ")");
-            else it.remove();                                      // lazy expiry
         }
-        if (rec.isEmpty()) records.remove(key);
         return out;
     }
 
-    /** [FU2 NEW] The field if it exists and is alive at t; an expired one is dropped on the way. */
+    /** [FU2 NEW] The field if it exists and is alive at t. Expired fields are never removed: every read checks aliveAt. */
     private Entry live(String key, String field, long t) {
         TreeMap<String, Entry> rec = records.get(key);
         Entry e = rec == null ? null : rec.get(field);
-        if (e == null) return null;
-        if (e.aliveAt(t)) return e;
-        rec.remove(field);
-        if (rec.isEmpty()) records.remove(key);
-        return null;
+        return e != null && e.aliveAt(t) ? e : null;
     }
 }

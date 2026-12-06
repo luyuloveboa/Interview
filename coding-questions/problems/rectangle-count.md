@@ -85,13 +85,14 @@ y=0:  1 1 1 0 0
    (`before = rects.get(id)`, null = absent). Undoing = setting the id back to `before`.
 3. **Design:**
    - `Deque<List<Object[]>> history` (a stack); each entry is one public operation's list of changes.
-   - `begin()` starts a fresh `recording` list; `commit()` pushes it **only if non-empty**. Every public modifier
-     wraps its `set` calls in `begin()/commit()`.
-   - `set` = record `{id, rects.get(id), rect}` + `apply(id, rect)`. `apply` is the old `set` body (paint −old,
-     update map, paint +new) and records nothing.
+   - `set(id, rect)` reads `before = rects.get(id)`, calls `apply(id, rect)` and **returns** the undo record
+     `{id, before}`. `apply` is the old `set` body (paint −old, update map, paint +new) and records nothing.
+   - Each public modifier pushes what its `set` call returned: `history.push(singletonList(set(...)))`. No
+     "current recording" field and no begin/commit pair. (`List.of(array)` would spread the array into its elements,
+     hence `Collections.singletonList`.)
    - `undo()`: return false if `history` is empty; pop the entry and replay its changes **in reverse order** with
      `apply(id, before)`. Using `apply` (not `set`) means undo is not itself recorded, so undo is not undoable.
-4. **Edge cases:** a failed `removeRectangle` returns before `begin()` (no history). A replace records
+4. **Edge cases:** a failed `removeRectangle` returns before calling `set` (no history). A replace records
    `{a, old}` so undo restores the old rectangle.
 
 ### Example
@@ -114,11 +115,11 @@ Test `ex2`, 5 × 5 board:
 ## FU4: removeAllAt as one undo step
 
 ### Thought process
-1. With the begin/record/commit structure, a multi-change operation is just several `set` calls inside one
-   `begin()`/`commit()`: collect the ids covering (x, y) by scanning `rects` (the grid has counts, not ids), then
-   `begin()`, `set(id, null)` for each, `commit()`, return `ids.size()`.
+1. Because `set` returns its undo record, a multi-change operation just collects several: find the ids covering
+   (x, y) by scanning `rects` (the grid has counts, not ids), add `set(id, null)` for each to one `changes` list,
+   push the list, return `ids.size()`.
 2. Undo replays the changes in reverse, restoring every removed rectangle in one step.
-3. If nothing covers the cell, the recording is empty and `commit()` pushes nothing, so the next `undo` reverts the
+3. If nothing covers the cell, `changes` is empty and is not pushed, so the next `undo` reverts the
    previous real operation.
 4. `processRectangleOperations(width, height, operations)`: split each string on whitespace and dispatch
    `ADD id x1 y1 x2 y2`, `REMOVE id`, `REMOVE_ALL_AT x y`, `UNDO`, `COUNT_AT x y`; return the `COUNT_AT` answers as
@@ -143,10 +144,10 @@ COUNT_AT 4 4, UNDO, COUNT_AT 1 1, REMOVE a, COUNT_AT 0 0, UNDO, COUNT_AT 0 0` �
   removed.
 
 ## Talking points
-- **One choke point (`set`)** is the design: Part 3 adds painting inside it, Part 4 adds recording inside it, Part 5
-  is three lines. Say this up front; it's what makes the follow-ups cheap.
+- **One choke point (`set`)** is the design: Part 3 adds painting inside it, Part 4 makes it return the undo record,
+  Part 5 is three lines. Say this up front; it's what makes the follow-ups cheap.
 - **Diffs vs snapshots for undo:** record `{id, before}` per change, revert in reverse order. Keep `apply`
-  (mutates, no recording) separate from `set` (records + mutates) so undo doesn't record itself.
+  (mutates, returns nothing) separate from `set` (mutates + returns the undo record) so undo doesn't record itself.
 - **Command pattern:** each history entry is a composite command; also storing `after` would make redo easy (a second stack, cleared
   on any new modification).
 - **Count trade-off:** FU2 trades O(area) updates and O(W·H) memory for O(1) queries. With huge boards but few

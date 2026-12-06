@@ -8,7 +8,8 @@ public class RecipeManager {
         List<String> ingredients, steps;
     }
 
-    private final Map<String, Recipe> recipes = new HashMap<>();     // recipeId -> recipe
+    // insertion order = id order (ids only grow), so a stable sort breaks ties by id for free
+    private final Map<String, Recipe> recipes = new LinkedHashMap<>();   // recipeId -> recipe
     private final Map<String, String> idByName = new HashMap<>();    // lower-case name -> recipeId
     private int created = 0;                                         // ids are never reused
     private final Set<String> users = new HashSet<>();               // [FU2 NEW] case-sensitive ids
@@ -68,10 +69,8 @@ public class RecipeManager {
         return ids;
     }
 
-    // ids compare by their number, so "recipe2" < "recipe10"
-    private final Comparator<String> BY_ID = Comparator.comparingInt(id -> Integer.parseInt(id.substring("recipe".length())));
-    private final Comparator<String> BY_COUNT = Comparator.<String>comparingInt(id -> recipes.get(id).ingredients.size()).thenComparing(BY_ID);
-    private final Comparator<String> BY_NAME = Comparator.<String, String>comparing(id -> recipes.get(id).name).thenComparing(BY_ID);
+    private final Comparator<String> BY_COUNT = Comparator.<String>comparingInt(id -> recipes.get(id).ingredients.size());
+    private final Comparator<String> BY_NAME = Comparator.<String, String>comparing(id -> recipes.get(id).name);
 
     /** Replace a recipe's contents; the new name may only clash with the recipe itself. */
     private boolean apply(String recipeId, String name, List<String> ingredients, List<String> steps) {

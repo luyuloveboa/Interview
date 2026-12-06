@@ -8,7 +8,7 @@ public class CardGame {
     private final List<List<String>> hands = List.of(new ArrayList<>(), new ArrayList<>());
     private int dealt = 0;
     private final List<String> decisions = new ArrayList<>();        // [FU2 NEW] events, in call order
-    private final Boolean[] folded = new Boolean[2];                 // [FU2 NEW] null = not decided yet
+    private final boolean[] folded = new boolean[2];                 // [FU2 NEW] not decided yet = false (plays on)
 
     public CardGame() {}
 
@@ -28,7 +28,7 @@ public class CardGame {
     public List<String> checkResult() {
         List<String> res = new ArrayList<>(decisions);               // [FU2 CHANGED] decisions first
         for (int p = 0; p < 2; p++) res.add("Player " + (p + 1) + " hand: " + hands.get(p).toString());
-        boolean f1 = Boolean.TRUE.equals(folded[0]), f2 = Boolean.TRUE.equals(folded[1]);
+        boolean f1 = folded[0], f2 = folded[1];
         if (f1 && f2) res.add("No winner");                          // [FU2 NEW]
         else if (f1 || f2) res.add("Winner: Player " + (f1 ? 2 : 1)); // [FU2 NEW] the other one wins, 2 cards each
         else {

@@ -74,9 +74,9 @@ Let F = fields in the record, m = number of matching fields, p = prefix length.
 1. Replace the value with `Entry {value, expireAt}`; the field is alive during `[set time, expireAt)`, i.e.
    `aliveAt(t) = t < expireAt`. Fields without TTL use `expireAt = NEVER = Long.MAX_VALUE`.
    `expireAt = (long) timestamp + ttl` — computed in `long` to avoid `int` overflow.
-2. **Lazy expiry**: no background cleanup. The helper `live(key, field, t)` returns the entry if alive; if it
-   is expired it removes it (and the record if it becomes empty) and returns `null`. Scans skip expired
-   fields and remove them through the iterator. **An expired field is identical to a missing one for every
+2. **Expiry is just a check**: nothing is ever removed for expiring. The helper `live(key, field, t)` returns the
+   entry if `aliveAt(t)`, else `null`, and the scan is FU1's loop plus one `aliveAt` condition. No read can tell
+   an expired field from a removed one, so cleaning up would add code without changing any result. **An expired field is identical to a missing one for every
    operation**, so `deleteDataAt` on an expired field returns `false` (example 2, last step).
 3. **Overwrite replaces the TTL too**: `setDataAt` over a TTL field makes it permanent, and a new TTL may be
    shorter than the old one.
@@ -95,25 +95,24 @@ Test "ex2":
 | `setDataAtWithTtl(A, D, E, 4, 10)` | `A: {B: C@∞, D: E@14}` | – |
 | `scanDataAt(A, 13)` | both alive | `[B(C), D(E)]` |
 | `scanDataAt(X, 16)` | 16 < 17 | `[Y(Z)]` |
-| `scanDataAt(X, 17)` | Y expired → removed, record X removed | `[]` |
-| `deleteDataAt(X, Y, 20)` | missing | `false` |
+| `scanDataAt(X, 17)` | Y expired (still stored, skipped) | `[]` |
+| `deleteDataAt(X, Y, 20)` | expired = missing | `false` |
 
 Test "ex1" shows the TTL overwrite: `BC` set at 1 with ttl 9 (expires 10), then re-set at 5 with ttl 10
 (expires 15); `BD` set at 5 without TTL. Scan at 14 → `[BC(E), BD(F)]`, at 15 → `[BD(F)]`.
 
 ### Complexity
 Let F = fields in the record, m = fields in the prefix block (alive or expired), N = total stored fields.
-- Time: same as FU1 — O(log F) for set / get / delete, O(log F + m) for scans. Removing an expired field is
-  O(log F) and happens at most once per write, so lazy expiry adds amortized O(log F) per write.
-- Space: O(N), but N includes expired fields that have not been touched yet (lazy expiry never visits them).
+- Time: same as FU1 — O(log F) for set / get / delete, O(log F + m) for scans (m counts expired fields too).
+- Space: O(N), and N includes every expired field: they are only overwritten or deleted, never cleaned up.
 
 ## FU3: backup and restore
 
 ### Thought process
 1. Backups are looked up by "latest at or before t" → `TreeMap<Integer, snapshot> backups` with
    `floorEntry(timestampToRestore)`.
-2. **Store the remaining TTL, not the absolute expiry**: `Saved {value, remaining}` where
-   `remaining = expireAt − backupTime`, or `null` for "never expires". On restore,
+2. **Store the remaining TTL, not the absolute expiry**: the backup reuses `Entry`, with `expireAt` holding
+   `remaining = expireAt − backupTime` (`NEVER` stays `NEVER`). On restore,
    `expireAt = restoreTime + remaining`. E.g. a field set at 1 with TTL 10 (expires at 11), backed up at 5
    (6 left), restored at 10 → now expires at 16.
 3. `backup(t)`: for every record, copy only fields alive at `t`; skip records that end up empty; return
@@ -133,9 +132,9 @@ Test "ex":
 | `setDataAtWithTtl(A, B, C, 1, 10)` | `A: {B@11}` | – | – |
 | `backup(3)` | same | `3: A{B rem 8}` | 1 |
 | `setDataAt(A, D, E, 4)` | `A: {B@11, D@∞}` | | – |
-| `backup(5)` | same | `5: A{B rem 6, D rem null}` | 1 |
+| `backup(5)` | same | `5: A{B rem 6, D rem ∞}` | 1 |
 | `deleteDataAt(A, B, 8)` | `A: {D@∞}` | | `true` |
-| `backup(9)` | same | `9: A{D rem null}` | 1 |
+| `backup(9)` | same | `9: A{D rem ∞}` | 1 |
 | `restore(10, 7)` | floor(7) = backup 5 → `A: {B@10+6=16, D@∞}` | | – |
 | `backup(11)` | same | `11: A{B rem 5, D}` | 1 |
 | `scanDataAt(A, 15)` | | | `[B(C), D(E)]` |
@@ -161,8 +160,9 @@ Let N = total stored fields, S = fields in the restored snapshot, F = fields per
 - Remove empty records eagerly: keeps "count non-empty records" O(1) and avoids ghost keys.
 - Sorted map + `tailMap` + early `break` is the standard prefix scan; alternative is a trie per record
   (O(p + m) scans, but more memory and code).
-- Lazy expiry vs active expiry: lazy is simple and O(1) extra per access, but expired data that is never
-  touched leaks memory. Redis does both: lazy on access plus a periodic random-sample sweep. An active option
+- Expiry by check only vs cleanup: checking `aliveAt` on every read is the simplest correct version, but expired
+  data stays in memory. Lazy deletion (remove an expired field when a read meets it) fixes the fields that are
+  touched; Redis does that plus a periodic random-sample sweep. An active option
   here: a min-heap of `(expireAt, key, field)` popped at the start of each call (verify it is not stale).
 - Relative TTL in backups is the key FU3 insight; storing absolute times would make restored fields expire
   too early (or already be dead).

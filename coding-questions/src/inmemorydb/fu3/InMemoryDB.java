@@ -15,16 +15,9 @@ public class InMemoryDB {
         boolean aliveAt(long t) { return t < expireAt; }
     }
 
-    /** [FU3 NEW] What a backup keeps per field: the REMAINING ttl, or null for "never expires". */
-    static class Saved {
-        final String value;
-        final Long remaining;
-
-        Saved(String value, Long remaining) { this.value = value; this.remaining = remaining; }
-    }
-
     private final Map<String, TreeMap<String, Entry>> records = new HashMap<>();
-    private final TreeMap<Integer, Map<String, Map<String, Saved>>> backups = new TreeMap<>();   // [FU3 NEW]
+    private final TreeMap<Integer, Map<String, Map<String, Entry>>> backups = new TreeMap<>();   // [FU3 NEW]
+    // A backed-up Entry stores the REMAINING ttl in expireAt (NEVER stays NEVER).
 
     // A test never mixes the two APIs, and fields written without a timestamp never
     // expire, so the old methods can run as the new ones at any fixed time.
@@ -59,9 +52,7 @@ public class InMemoryDB {
     /** An expired field counts as missing. */
     public boolean deleteDataAt(String key, String field, int timestamp) {
         if (live(key, field, timestamp) == null) return false;
-        TreeMap<String, Entry> rec = records.get(key);
-        rec.remove(field);
-        if (rec.isEmpty()) records.remove(key);
+        records.get(key).remove(field);
         return true;
     }
 
@@ -69,31 +60,27 @@ public class InMemoryDB {
         return scanDataByPrefixAt(key, "", timestamp);
     }
 
-    /** Walk from the prefix onward, skipping (and dropping) expired fields. */
+    /** Walk from the prefix onward, skipping expired fields. */
     public List<String> scanDataByPrefixAt(String key, String prefix, int timestamp) {
         List<String> out = new ArrayList<>();
         TreeMap<String, Entry> rec = records.get(key);
         if (rec == null) return out;
-        Iterator<Map.Entry<String, Entry>> it = rec.tailMap(prefix, true).entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<String, Entry> e = it.next();
+        for (Map.Entry<String, Entry> e : rec.tailMap(prefix, true).entrySet()) {
             if (!e.getKey().startsWith(prefix)) break;
             if (e.getValue().aliveAt(timestamp)) out.add(e.getKey() + "(" + e.getValue().value + ")");
-            else it.remove();                                      // lazy expiry
         }
-        if (rec.isEmpty()) records.remove(key);
         return out;
     }
 
     /** [FU3 NEW] Copies every alive field with its remaining ttl; returns the number of non-empty records. */
     public int backup(int timestamp) {
-        Map<String, Map<String, Saved>> snap = new HashMap<>();
+        Map<String, Map<String, Entry>> snap = new HashMap<>();
         for (Map.Entry<String, TreeMap<String, Entry>> rec : records.entrySet()) {
-            Map<String, Saved> fields = new HashMap<>();
+            Map<String, Entry> fields = new HashMap<>();
             for (Map.Entry<String, Entry> f : rec.getValue().entrySet()) {
                 Entry e = f.getValue();
                 if (!e.aliveAt(timestamp)) continue;
-                fields.put(f.getKey(), new Saved(e.value, e.expireAt == NEVER ? null : e.expireAt - timestamp));
+                fields.put(f.getKey(), new Entry(e.value, e.expireAt == NEVER ? NEVER : e.expireAt - timestamp));
             }
             if (!fields.isEmpty()) snap.put(rec.getKey(), fields);
         }
@@ -103,28 +90,24 @@ public class InMemoryDB {
 
     /** [FU3 NEW] Replaces everything with the latest backup at or before timestampToRestore. */
     public void restore(int timestamp, int timestampToRestore) {
-        Map.Entry<Integer, Map<String, Map<String, Saved>>> b = backups.floorEntry(timestampToRestore);
+        Map.Entry<Integer, Map<String, Map<String, Entry>>> b = backups.floorEntry(timestampToRestore);
         if (b == null) return;                                     // the problem guarantees one exists
         records.clear();
-        for (Map.Entry<String, Map<String, Saved>> rec : b.getValue().entrySet()) {
+        for (Map.Entry<String, Map<String, Entry>> rec : b.getValue().entrySet()) {
             TreeMap<String, Entry> fields = new TreeMap<>();
-            for (Map.Entry<String, Saved> f : rec.getValue().entrySet()) {
-                Saved s = f.getValue();
+            for (Map.Entry<String, Entry> f : rec.getValue().entrySet()) {
+                Entry s = f.getValue();
                 // the remaining ttl starts counting again from the restore time
-                fields.put(f.getKey(), new Entry(s.value, s.remaining == null ? NEVER : timestamp + s.remaining));
+                fields.put(f.getKey(), new Entry(s.value, s.expireAt == NEVER ? NEVER : timestamp + s.expireAt));
             }
             records.put(rec.getKey(), fields);
         }
     }
 
-    /** The field if it exists and is alive at t; an expired one is dropped on the way. */
+    /** The field if it exists and is alive at t. Expired fields are never removed: every read checks aliveAt. */
     private Entry live(String key, String field, long t) {
         TreeMap<String, Entry> rec = records.get(key);
         Entry e = rec == null ? null : rec.get(field);
-        if (e == null) return null;
-        if (e.aliveAt(t)) return e;
-        rec.remove(field);
-        if (rec.isEmpty()) records.remove(key);
-        return null;
+        return e != null && e.aliveAt(t) ? e : null;
     }
 }

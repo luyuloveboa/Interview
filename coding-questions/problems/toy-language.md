@@ -62,8 +62,9 @@ children) and the boolean `isTuple`. Constructors: `new Node(String value)` and 
        the stored `Node` serves both for the consistency check and for `substitute`.
      - **pattern is a primitive:** concrete must be a non-tuple with the same `value`.
    - Any `false` → return `null`.
-   - `substitute(returnType, bound)` rebuilds the return type: a bound generic leaf is replaced by its bound node,
-     other leaves are returned as is, tuples are rebuilt with substituted children.
+   - `substitute(returnType, bound)` rebuilds the return type: a leaf is `bound.getOrDefault(value, leaf)` (only
+     generics are keys, so primitives and unbound generics come back as is), tuples are rebuilt with substituted
+     children.
 4. **Edge cases:**
    - A generic that appears only in the return type (`[int] -> [T9,int]`) is unbound and stays a generic: `[T9,int]`.
    - Tuple vs primitive (either direction) → `null`; tuple arity mismatch → `null`; empty tuple matches empty tuple.

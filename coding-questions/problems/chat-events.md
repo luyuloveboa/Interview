@@ -56,36 +56,40 @@ W = events kept per user ≤ m (unique, increasing timestamps all in `(t - m, t]
 ### Thought process
 1. A chat is active iff its latest event is `INTERACT` and that event lies in the window. Since events arrive in order
    and queries are ≥ the latest event, a chat's latest event *overall* is also its latest event ≤ query time.
-2. **Idea:** keep the same `TreeMap<timestamp, chatId>` but with **at most one entry per chat** — its latest event,
-   and only if that event is `INTERACT`. Then "active chats in the window" = "entries in the window", the same
-   `subMap(...).size()` as base.
-3. To find a chat's current entry, add `latestAt: Map<userId, Map<chatId, timestamp>>`. In `processEvent`:
-   - `old = latest.remove(chatId)`; if present, `e.remove(old)` — the old event no longer decides.
-   - If `INTERACT`: `e.put(timestamp, chatId)` and `latest.put(chatId, timestamp)`. `END_CHAT`: just leave it out.
-   - Evict `headMap(timestamp - m + 1)` as before, and remove those chats from `latestAt` too, so expired chats are
-     forgotten entirely (keeps memory bounded by the window, not by the number of chats ever seen).
+2. **Idea:** keep **one entry per chat**: the time of its latest event, and only if that event is `INTERACT`. Then
+   "active chats" = "entries in the window".
+3. **One structure:** `latest: Map<userId, LinkedHashMap<chatId, timestamp>>`. Removing a chat and putting it back
+   moves it to the end, and events arrive in time order, so each user's map is always **sorted by time, oldest
+   first**. In `processEvent`:
+   - `chats.remove(chatId)`: its previous event no longer decides.
+   - If `INTERACT`: `chats.put(chatId, timestamp)` (goes to the end). `END_CHAT`: just leave it out.
+   - Evict from the front while the oldest timestamp is `< timestamp - m + 1` (an iterator over `values()`), so
+     expired chats are forgotten entirely (memory bounded by the window, not by the number of chats ever seen).
+   - `getActiveChatCount` counts the values in `[timestamp - m + 1, timestamp]`.
+   A `TreeMap<timestamp, chatId>` plus a `chatId -> timestamp` index also works, but that is two structures to keep
+   in sync; the `LinkedHashMap` is both at once.
 4. Edge cases: same chat twice → counted once; `END_CHAT` without a prior `INTERACT` → no-op; a chat re-opened after
    `END_CHAT` counts again; chat ids are per user.
 
 ### Example
 `m = 5`, test `ex`:
 
-| Call | `events[u-1]` after | `latestAt[u-1]` after | Result |
-|---|---|---|---|
-| `(c-101, 10, INTERACT)` | `{10:c-101}` | `{c-101:10}` | |
-| `getActiveChatCount(10)` | | | **1** |
-| `(c-102, 11, INTERACT)` | `{10:c-101, 11:c-102}` | `{c-101:10, c-102:11}` | |
-| `getActiveChatCount(11)` | | | **2** |
-| `(c-101, 12, END_CHAT)` | removes old entry 10 → `{11:c-102}` | `{c-102:11}` | |
-| `getActiveChatCount(12)` | | | **1** |
-| `(c-103, 14, INTERACT)` | `{11:c-102, 14:c-103}` | `{c-102:11, c-103:14}` | |
-| `getActiveChatCount(14)` / `(15)` | windows `[10,14]` / `[11,15]` | | **2** / **2** |
+| Call | `latest[u-1]` after (oldest first) | Result |
+|---|---|---|
+| `(c-101, 10, INTERACT)` | `{c-101:10}` | |
+| `getActiveChatCount(10)` | | **1** |
+| `(c-102, 11, INTERACT)` | `{c-101:10, c-102:11}` | |
+| `getActiveChatCount(11)` | | **2** |
+| `(c-101, 12, END_CHAT)` | c-101 removed → `{c-102:11}` | |
+| `getActiveChatCount(12)` | | **1** |
+| `(c-103, 14, INTERACT)` | `{c-102:11, c-103:14}` | |
+| `getActiveChatCount(14)` / `(15)` | windows `[10,14]` / `[11,15]` | **2** / **2** |
 
 ### Complexity
 W = entries per user ≤ min(m, number of chats) (one entry per chat, all in the last m seconds).
-- Time: `processEvent` O(log W) amortized (one remove + one put + evictions paid for by inserts);
-  `getActiveChatCount` O(log W + W).
-- Space: O(U · m) — `events` and `latestAt` each hold ≤ W entries per user.
+- Time: `processEvent` O(1) amortized (hash remove + put; each eviction is paid for by its insert);
+  `getActiveChatCount` O(W) (scan the user's entries).
+- Space: O(U · W) ⊆ O(U · m): ≤ W entries per user.
 
 ## FU2: out-of-order events with bounded lateness
 
@@ -93,11 +97,12 @@ W = entries per user ≤ min(m, number of chats) (one entry per chat, all in the
 1. **What breaks:** a late event may be *older* than a chat's newest event, so it must not replace it — "one entry per
    chat" is no longer valid. Also, a query's window may end before `maxSeen` (a query is only ≥ the latest *accepted*
    event, which may itself be a late one), so events newer than the window must not count either.
-2. **Store all accepted events** in event-time order: `TreeMap<Integer, String[]{chatId, eventType}>` per user, plus
-   `maxSeen` per user (default 0).
-3. **Reject too-late events:** `timestamp < maxSeen - m + 1` → return. Otherwise update `maxSeen` and insert.
+2. **Store all accepted events** in event-time order: `TreeMap<Integer, String[]{chatId, eventType}>` per user.
+   `maxSeen` (the newest accepted event) needs no field of its own: it is `e.lastKey()`, since eviction never removes
+   the newest entry.
+3. **Reject too-late events:** `!e.isEmpty() && timestamp < e.lastKey() - m + 1` → return. Otherwise insert.
 4. **Eviction bound:** every later accepted event is ≥ `maxSeen - m + 1`, and a query is ≥ some accepted event, so no
-   future window starts before `maxSeen - 2m + 2`: `e.headMap(max - 2*m + 2).clear()`. Per user ≤ ~2m events kept.
+   future window starts before `maxSeen - 2m + 2`: `e.headMap(e.lastKey() - 2*m + 2).clear()`. Per user ≤ ~2m events kept.
 5. **Query:** walk `subMap(t - m + 1, t).descendingMap()` newest → oldest with a `HashSet seen`; the first time a chat
    appears is its latest event in the window, and it counts iff that event is `INTERACT`.
 6. Interpretation choice: "queries are not earlier than the most recently processed event" is read as "not earlier
@@ -106,9 +111,9 @@ W = entries per user ≤ min(m, number of chats) (one entry per chat, all in the
 ### Example
 `m = 5`, test `edge` (one user):
 
-| Call | Accepted? (`>= maxSeen-4`) | `maxSeen` | Stored events after |
+| Call | Accepted? (`>= maxSeen-4`) | `maxSeen` = `lastKey()` | Stored events after |
 |---|---|---|---|
-| `(a, 20, I)` | yes (maxSeen was 0) | 20 | `{20:aI}` |
+| `(a, 20, I)` | yes (nothing stored yet) | 20 | `{20:aI}` |
 | `(b, 15, I)` | 15 < 16 → **ignored** | 20 | `{20:aI}` |
 | `(b, 16, I)` | yes (boundary) | 20 | `{16:bI, 20:aI}` |
 | `(a, 18, END)` | yes | 20 | `{16:bI, 18:aE, 20:aI}` |

@@ -7,20 +7,16 @@ public class ChatEventAggregator {
     // [FU2 CHANGED] A late event can land BEFORE a chat's newest event, so "one entry per chat" no longer works.
     // Keep every accepted event in event-time order: userId -> (timestamp -> {chatId, eventType}).
     private final Map<String, TreeMap<Integer, String[]>> events = new HashMap<>();
-    private final Map<String, Integer> maxSeen = new HashMap<>();    // [FU2 NEW]
 
     public ChatEventAggregator(int m) { this.m = m; }
 
     public void processEvent(String userId, String chatId, int timestamp, String eventType) {
-        int max = maxSeen.getOrDefault(userId, 0);
-        if (timestamp < max - m + 1) return;                         // [FU2 NEW] too late: ignored
-        max = Math.max(max, timestamp);
-        maxSeen.put(userId, max);
         TreeMap<Integer, String[]> e = events.computeIfAbsent(userId, k -> new TreeMap<>());
+        if (!e.isEmpty() && timestamp < e.lastKey() - m + 1) return;   // [FU2 NEW] too late: ignored
         e.put(timestamp, new String[]{chatId, eventType});
         // [FU2 CHANGED] Any later accepted event is >= max - m + 1, and queries are at or after one, so no future
-        // window starts before max - 2m + 2. Older events can never matter again.
-        e.headMap(max - 2 * m + 2).clear();
+        // window starts before max - 2m + 2 (max = the newest event = lastKey). Older events can never matter again.
+        e.headMap(e.lastKey() - 2 * m + 2).clear();
     }
 
     /** [FU2 CHANGED] Walk the window newest-first; each chat's first (= latest) event decides. */

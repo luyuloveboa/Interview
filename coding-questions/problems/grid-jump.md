@@ -89,8 +89,9 @@ Result `[[0, 1], [2, 1], [3, 2]]`, score 5 + 50 + 200 = 255. Example 1 gives `[[
    `f[next] == need` (same test as FU1). Last row: `cnt = 1`.
 3. No double counting: different first moves lead to different next cells, so they produce different coordinate
    sequences.
-4. `cnt` at row `i` only reads rows `i+1` and `i+2`, so `countMaxPaths` keeps **3 rolling rows**:
-   `cnt[i % 3][j][r]`. (`f` is still the full table from `table`.)
+4. `cnt` is a full `[N][M][k+1]` table, the same shape as `f`. Row `i` only reads rows `i+1` and `i+2`, so 3 rolling
+   rows would do, but `f` is already a full table, so rolling `cnt` would not lower the space bound; plain indices
+   are easier to get right.
 5. Return type `int`: the count is assumed to fit. An all-tied 200 x 200 grid would have about 3^199 paths, which
    doesn't fit: the sums use `Math.addExact`, so it throws `ArithmeticException` instead of wrapping (tested). Use
    `long` with a modulus or `BigInteger` if the interviewer requires exact large counts.
@@ -109,7 +110,7 @@ Single column `{0},{0},{0}`, `K = 1` (`k = 1`): from `(0, 0, r=1)`: down to `(1,
 
 ### Complexity
 - Time: O(N * M * (k+1)) for `f` plus the same for `cnt`.
-- Space: O(N * M * (k+1)) for `f` + O(3 * M * (k+1)) for the rolling `cnt` rows.
+- Space: O(N * M * (k+1)) for `f` + the same for `cnt`.
 
 ## FU3: equal-neighbour and increasing-triple bonuses
 

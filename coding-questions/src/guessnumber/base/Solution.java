@@ -50,20 +50,14 @@ public class Solution {
             if (answer == null && lo == hi) answer = (int) lo;
         }
 
-        /** Where to put a pending guess in [a, b]: at most A(j-2) values below it, at most A(j-1) above. */
+        /**
+         * Where to put a pending guess in [a, b]: find the smallest k with A(k) >= size, walking the recurrence
+         * with two variables (A(-1) = A(0) = 1), then leave at most A(k-2) values below the guess, A(k-1) above.
+         */
         static int split(long a, long b) {
-            long size = b - a + 1;
-            if (size == 1) return (int) a;
-            int i = 2;                                               // SIZES[i] = A(i - 1)
-            while (SIZES.get(i) < size) i++;
-            return (int) (a + Math.min(SIZES.get(i - 2), size - 1));
-        }
-
-        /** A(-1), A(0), A(1), ... = 1, 1, 3, 5, 9, 15, 25, ... (Fibonacci-like). */
-        static final List<Long> SIZES = new ArrayList<>(List.of(1L, 1L));
-        static {
-            while (SIZES.get(SIZES.size() - 1) < 4_000_000_000L)
-                SIZES.add(SIZES.get(SIZES.size() - 1) + SIZES.get(SIZES.size() - 2) + 1);
+            long size = b - a + 1, below = 1, above = 1;            // A(k-2), A(k-1); A(k) = below + above + 1
+            while (below + above + 1 < size) { long t = above; above = below + above + 1; below = t; }
+            return (int) (a + Math.min(below, size - 1));
         }
     }
 }

@@ -13,13 +13,8 @@ public class CloudStorage {
     }
 
     /** Largest first, then name ascending. */
-    static final Comparator<FileInfo> BY_SIZE_DESC = new Comparator<FileInfo>() {
-        @Override
-        public int compare(FileInfo a, FileInfo b) {
-            if (a.size != b.size) return Integer.compare(b.size, a.size);
-            return a.name.compareTo(b.name);
-        }
-    };
+    static final Comparator<FileInfo> BY_SIZE_DESC =
+            Comparator.<FileInfo>comparingInt(f -> f.size).reversed().thenComparing(f -> f.name);
 
     /** [FU2 NEW] */
     static class User {

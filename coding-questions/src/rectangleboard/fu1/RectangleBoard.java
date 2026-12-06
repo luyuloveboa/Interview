@@ -27,10 +27,8 @@ public class RectangleBoard {
     //           exactly as that op left it. Overlap order comes back for free: it is just the id order.
     public boolean undo() {
         if (history.isEmpty()) return false;
-        for (int id : history.pop()) {
-            if (active.contains(id)) active.remove(id);  // undo an add
-            else active.add(id);                         // undo a remove
-        }
+        for (int id : history.pop())
+            if (!active.remove(id)) active.add(id);      // toggle: undo an add, or undo a remove
         return true;
     }
 

@@ -70,22 +70,23 @@ Messages: 3·3 + 3 = 12 = k² + k (the test checks exactly this for k = 10).
 1. Shuffling by value does not help for a median (order statistics need ranks, not counts). Sorting globally or
    sending data to worker 0 violates the constraints.
 2. **Key idea — binary search on the value**, not on positions: the r-th smallest value (0-indexed) is the smallest
-   `x` with `count(<= x) >= r + 1`, and `count(<= x)` is a sum of local counts that each worker can answer in
-   O(log nᵢ) on its sorted shard. Values are in [−10⁹, 10⁹], so about 31 rounds; traffic is independent of n.
+   `x` with `count(<= x) >= r + 1`, and `count(<= x)` is a sum of local counts that each worker can answer by
+   scanning its shard, O(nᵢ). Values are in [−10⁹, 10⁹], so about 31 rounds; traffic is independent of n.
 3. Phases (`Cluster.findMedian`):
-   1. `reportSize`: each worker sorts its shard once (`int[] sorted`) and sends `"N size"` to worker 0.
+   1. `reportSize`: each worker sends `"N size"` to worker 0.
    2. `startSearch` (worker 0): `n = Σ sizes`, `rank1 = (n−1)/2`, `rank2 = n/2` (equal when n is odd), and two
       ranges `[lo1, hi1] = [lo2, hi2] = [−10⁹, 10⁹]`. The search state lives in worker 0; `Cluster` only schedules.
    3. While `searching()` (either range not converged), one round:
       - `broadcastQuery` (worker 0): send `"Q m1 m2"` to all, `m = floorDiv(lo + hi, 2)` (floor, correct for negatives).
-      - `answerQuery` (all): reply `"C countLE(m1) countLE(m2)"`; `countLE` is an upper-bound binary search.
+      - `answerQuery` (all): reply `"C countLE(m1) countLE(m2)"`; `countLE(x)` is a plain scan,
+        `localData.stream().filter(v -> v <= x).count()`.
       - `collectCounts` (worker 0): sum the k replies; `c >= rank + 1 → hi = m` else `lo = m + 1`, for both searches.
    4. `median() = (lo1 + lo2) / 2.0` — `lo` are `long`, so `10⁹ + 10⁹` does not overflow.
 4. Both middle ranks are searched **in the same round** (one message carries both guesses), so even n costs no extra rounds.
    A converged range keeps querying `m = lo`, which leaves it unchanged.
 
 ### Example
-`data = [4,1,3,2]`, `k = 3` (test `even count`, answer 2.5). Shards: w0 = [4,1] (sorted [1,4]), w1 = [3], w2 = [2].
+`data = [4,1,3,2]`, `k = 3` (test `even count`, answer 2.5). Shards: w0 = [4,1], w1 = [3], w2 = [2].
 `n = 4`, `rank1 = 1`, `rank2 = 2` → we want the 2nd and 3rd smallest values. Selected rounds (actual run):
 
 | round | m1 | c1 = Σ count(≤ m1) | [lo1, hi1] after | m2 | c2 | [lo2, hi2] after |
@@ -103,9 +104,10 @@ Messages: 3 (`N`) + 31·3 (`Q`) + 31·3 (`C`) = 189.
 ### Complexity
 - Rounds: R = ⌈log₂(2·10⁹ + 1)⌉ = 31. Messages: k + 2kR (≈ 63k), each O(1) size — independent of n
   (the test checks ≤ 2·k·33).
-- Time: worker i sorts once, O(nᵢ log nᵢ), then O(log nᵢ) per round; worker 0 does O(k) per round.
-  Overall O(Σ nᵢ log nᵢ + R·k·log n_max).
-- Space: O(nᵢ) per worker for the sorted copy; O(1) search state on worker 0; mailboxes hold O(kR) messages.
+- Time: worker i does O(nᵢ) per round (two scans); worker 0 does O(k) per round. Overall O(R · Σ nᵢ + R·k) =
+  O(31 · n). Sorting each shard once (O(nᵢ log nᵢ)) and binary-searching makes each round O(log nᵢ): worth it
+  for big shards, at the cost of a sorted copy and a hand-written upper-bound search.
+- Space: O(1) extra per worker (no copy of the shard); O(1) search state on worker 0; mailboxes hold O(kR) messages.
 
 ## Talking points
 - Mode: value-partitioned shuffle gives exact counts with no raw data movement; one batched message per

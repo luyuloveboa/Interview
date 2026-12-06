@@ -73,8 +73,8 @@ being serialized.
    too, otherwise the LRU order after a restart would be wrong.
 4. Restore (`restore()`, called by the constructor): `cache.clear()`, then replay lines oldest → newest.
    For each line: `Json.parse`; skip it unless it is a map with both `"key"` and `"value"`; re-stringify the key
-   (same canonical text as `createCacheKey`); `cache.remove(key)` then `cache.put(key, value)` — moving the key to
-   the most-recently-used position. The last occurrence of a key decides both its value and its position, and
+   (same canonical text as `createCacheKey`); `cache.put(key, value)`. In an access-order map a `put` of an
+   existing key counts as an access, so it also moves the key to the most-recently-used position. The last occurrence of a key decides both its value and its position, and
    the LRU map evicts automatically when the size exceeds the capacity (so replaying with a smaller capacity
    than when written also works).
 5. Corruption: lines that fail to parse (a write torn by a crash) throw `IllegalArgumentException`, which is
@@ -127,5 +127,5 @@ Let C, K, V as in base; N = number of lines in the log; L = total log size in ch
   the LRU order after a crash is approximate (values stay correct).
 - Concurrency: two concurrent misses for the same key both call the function; use a per-key in-flight future
   (single-flight) if the function is expensive. `LinkedHashMap` is not thread-safe.
-- `remove` before `put` during replay is redundant for an access-order `LinkedHashMap` (a `put` of an existing
-  key already counts as an access) but makes the intent explicit and would be required with an insertion-order map.
+- Replay relies on `put` moving an existing key to the end, which only an access-order `LinkedHashMap` does. With an
+  insertion-order map you would need `remove` before `put`.

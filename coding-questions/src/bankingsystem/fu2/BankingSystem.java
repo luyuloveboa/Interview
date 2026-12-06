@@ -14,7 +14,6 @@ public class BankingSystem {
     static class Payment {
         String accountId;
         int cashback, due;
-        boolean received;
     }
 
     private final Map<String, Account> accounts = new HashMap<>();
@@ -28,7 +27,6 @@ public class BankingSystem {
         while (!pending.isEmpty() && pending.peekFirst().due <= timestamp) {
             Payment p = pending.pollFirst();
             add(p.accountId, p.cashback);
-            p.received = true;
         }
     }
 
@@ -90,7 +88,7 @@ public class BankingSystem {
         processCashbacks(timestamp);
         Payment p = payments.get(paymentId);
         if (!accounts.containsKey(accountId) || p == null || !p.accountId.equals(accountId)) return "";
-        return p.received ? "CASHBACK_RECEIVED" : "IN_PROGRESS";
+        return p.due <= timestamp ? "CASHBACK_RECEIVED" : "IN_PROGRESS";   // processCashbacks just credited it
     }
 
     /** The only place a balance changes. Returns the new balance. */

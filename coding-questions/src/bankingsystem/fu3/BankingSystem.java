@@ -8,14 +8,12 @@ public class BankingSystem {
     static class Account {
         int balance;
         int outgoing;                                                // money transferred out or paid
-        List<Payment> payments = new ArrayList<>();                  // [FU3 NEW] so a merge can re-point them
     }
 
     /** One successful pay() call. */
     static class Payment {
         String accountId;                                            // current owner (changes on merge)
         int cashback, due;
-        boolean received;
     }
 
     private final Map<String, Account> accounts = new HashMap<>();
@@ -32,7 +30,6 @@ public class BankingSystem {
         while (!pending.isEmpty() && pending.peekFirst().due <= timestamp) {
             Payment p = pending.pollFirst();
             add(p.due, p.accountId, p.cashback);                     // [FU3 CHANGED] recorded at its due time
-            p.received = true;
         }
     }
 
@@ -87,7 +84,6 @@ public class BankingSystem {
         String id = "payment" + (payments.size() + 1);
         payments.put(id, p);
         pending.addLast(p);
-        a.payments.add(p);                                           // [FU3 NEW]
         return id;
     }
 
@@ -96,7 +92,7 @@ public class BankingSystem {
         processCashbacks(timestamp);
         Payment p = payments.get(paymentId);
         if (!accounts.containsKey(accountId) || p == null || !p.accountId.equals(accountId)) return "";
-        return p.received ? "CASHBACK_RECEIVED" : "IN_PROGRESS";
+        return p.due <= timestamp ? "CASHBACK_RECEIVED" : "IN_PROGRESS";   // processCashbacks just credited it
     }
 
     /** [FU3 NEW] Move balance, outgoing total and payments (incl. pending cashback) of id2 into id1. */
@@ -105,8 +101,8 @@ public class BankingSystem {
         if (accountId1.equals(accountId2) || !accounts.containsKey(accountId1) || !accounts.containsKey(accountId2)) return false;
         Account a = accounts.get(accountId1), b = accounts.remove(accountId2);
         a.outgoing += b.outgoing;
-        for (Payment p : b.payments) p.accountId = accountId1;       // pending cashback now credits id1
-        a.payments.addAll(b.payments);
+        for (Payment p : payments.values())                          // pending cashback now credits id1
+            if (p.accountId.equals(accountId2)) p.accountId = accountId1;   // O(all payments); merges are rare
         add(timestamp, accountId1, b.balance);
         history.get(accountId2).put(timestamp, -1);                   // gone from this moment on
         return true;

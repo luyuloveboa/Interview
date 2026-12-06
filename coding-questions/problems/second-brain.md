@@ -135,11 +135,13 @@ Let m = number of notes in the workspace.
    its aliases no longer resolve, so those titles become free again. Ids are never reused, so a stale alias can never revive.
 
 **History.**
-5. `history: Map<noteId, TreeMap<Integer, Version>>`. `record(t, n)` stores an immutable `Version` snapshot
-   (strings shared, not copied) on create, update, move (including move to `"default"`, because workspace is part of
-   the returned state), merge (for the target) and delete (`put(t, null)`). Same timestamp overwrites: the entry is the
-   state after **all** changes at that time.
-6. `getNoteAt(id, at)` = `floorEntry(at)`; null entry or none -> `""`.
+5. `history: Map<noteId, TreeMap<Integer, String>>`. `record(t, n)` stores the note's **formatted string**
+   (exactly what `getNote` would return then; a Java `String` is immutable, so it is its own snapshot) on create,
+   update, move (including move to `"default"`, because workspace is part of the returned state), merge (for the
+   target) and delete (`put(t, null)`). Same timestamp overwrites: the entry is the state after **all** changes at
+   that time.
+6. `getNoteAt(id, at)` = `floorEntry(at)` and return the stored string as is; null entry or none -> `""`. No
+   snapshot class with five fields and getters is needed, because nothing ever reads a single field of an old state.
 
 ### Example
 Test "edge" (chained merge):
@@ -163,10 +165,11 @@ Test "edge" (chained merge):
 
 ### Complexity
 Let A = number of alias entries, C_t / C_s = target / source content length, V = number of versions of a note.
-- Time: `mergeNotes` O(C_t + C_s + A) (string concat + alias redirect loop); `record` O(log V); `getNoteAt`
-  O(log V + output length); `resolve` O(L). Create/update/move/delete gain an O(log V) `record`.
-- Space: O(total versions) snapshot objects plus every distinct content string ever stored (merges create new
-  concatenated strings that stay referenced by history); O(A) for aliases.
+- Time: `mergeNotes` O(C_t + C_s + A) (string concat + alias redirect loop); `record` O(log V + note
+  length) to format; `getNoteAt` O(log V), it returns the stored string; `resolve` O(L). Create/update/move/merge
+  gain a `record`.
+- Space: O(total versions × note length): each version is a full formatted copy of the note (title, content,
+  times, workspace); O(A) for aliases.
 
 ## Talking points
 - Query-time link resolution trades read cost (`getIncomingLinks` parses every note, O(T)) for zero bookkeeping on
@@ -174,7 +177,8 @@ Let A = number of alias entries, C_t / C_s = target / source content length, V =
   incoming = notes linking to any title that resolves to me (current title + aliases).
 - The alias redirect loop is O(A) per merge; a union-find over note ids (source -> target parent) would make it
   near O(1) amortized, with `resolve` following parents.
-- `Version` is immutable and shares strings, so recording is O(1) besides the `TreeMap` insert; store diffs only if
-  memory matters.
+- Storing the formatted string costs O(note length) per record. A snapshot object that shares the title and
+  content strings would make recording O(1) besides the `TreeMap` insert, at the cost of a 5-field class; store diffs
+  only if memory matters.
 - Ambiguities worth stating: links compared verbatim (no trim), whole-line only; sorting is string order (`note10 < note2`)
   for links but `createdAt` then id for workspaces; moving does not bump `updatedAt`; moving to `"default"` always succeeds.

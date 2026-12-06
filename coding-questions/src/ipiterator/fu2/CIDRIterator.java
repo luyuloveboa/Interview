@@ -7,10 +7,9 @@ public class CIDRIterator {
 
     public CIDRIterator(String cidr, int step) {
         String[] p = cidr.split("/");
-        int prefix = Integer.parseInt(p[1]);
-        long mask = prefix == 0 ? 0 : (IPv4Iterator.MAX << (32 - prefix)) & IPv4Iterator.MAX;   // left-most prefix bits
-        cur = IPv4Iterator.parse(p[0]) & mask;                       // network address: host bits cleared
-        last = cur | (~mask & IPv4Iterator.MAX);                     // all host bits set
+        long size = 1L << (32 - Integer.parseInt(p[1]));             // addresses in the block (/0 -> 2^32, fits a long)
+        cur = IPv4Iterator.parse(p[0]) / size * size;                // network address: round down to the block start
+        last = cur + size - 1;
         this.step = step;
     }
 

@@ -94,12 +94,10 @@ class Worker {
     // Binary search on the value range. Each round: worker 0 broadcasts two guesses, every worker
     // replies how many of its values are <= each guess. ~31 rounds, O(k log range) messages total.
 
-    private int[] sorted;                                          // local data, sorted once
     private long lo1, hi1, lo2, hi2, rank1, rank2;                 // search state (worker 0 only)
 
     public void reportSize() {
-        sorted = localData.stream().mapToInt(Integer::intValue).sorted().toArray();
-        sendAsyncMessage(0, "N " + sorted.length);
+        sendAsyncMessage(0, "N " + localData.size());
     }
 
     /** Worker 0: total size -> the 0-indexed ranks of the middle value(s). */
@@ -139,13 +137,9 @@ class Worker {
 
     public double median() { return (lo1 + lo2) / 2.0; }          // long sum: no overflow
 
-    private int countLE(long x) {                                  // # local values <= x
-        int lo = 0, hi = sorted.length;
-        while (lo < hi) {
-            int mid = (lo + hi) >>> 1;
-            if (sorted[mid] <= x) lo = mid + 1; else hi = mid;
-        }
-        return lo;
+    /** # local values <= x: a plain scan, O(shard) per round (sorting once + binary search would make it O(log shard)). */
+    private long countLE(long x) {
+        return localData.stream().filter(v -> v <= x).count();
     }
 }
 

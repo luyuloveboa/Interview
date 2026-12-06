@@ -14,10 +14,10 @@ users with a concurrency quota and time-bounded assignments.
 ## base: CRUD
 
 ### Thought process
-1. A `Map<String, Task> tasks` keyed by id is all that is needed; there is no uniqueness rule on names.
-2. `Task` stores `num` = the creation counter `n` from `"taskId" + n`. It is not needed in base, but FU1 sorts by
-   creation order and parsing it back out of the string would be wasteful (and string order puts `taskId10` before `taskId2`).
-3. `addTask`: `new Task(++created)`, id `"taskId" + num`. `updateTask`: false if missing, else overwrite both fields
+1. A `Map<String, Task> tasks` keyed by id is all that is needed; there is no uniqueness rule on names. It is a
+   `LinkedHashMap`, so iterating it visits tasks in creation order (FU1 relies on that for ties).
+2. `Task` holds just `name` and `priority`; the id is the map key.
+3. `addTask`: id `"taskId" + (++created)`. `updateTask`: false if missing, else overwrite both fields
    (a no-op update still returns true). `getTask`: formatted string or `""`.
 4. Edge cases: ids are exact strings (`taskid1` != `taskId1`); names may contain any characters (`"a b, c:d"`).
 
@@ -35,17 +35,19 @@ Let n = number of tasks, s = name length.
 ## FU1: search and sorted listing
 
 ### Thought process
-1. Both queries are "filter, sort by (priority desc, num asc), take the first k", so they share `top(ids, limit)`.
+1. Both queries are "filter, sort by priority descending (ties: creation order), take the first k", so they share `top(ids, limit)`.
 2. `searchTasks`: collect ids whose `name.contains(nameFilter)` (case-sensitive; `""` matches everything), then `top`.
 3. `listTasksSorted`: `top` over all ids.
 4. `top`: `limit <= 0` -> empty list; otherwise sort with
-   `comparingInt(-priority).thenComparingInt(num)` and return a copy of the first `min(limit, size)`.
-5. Ties use `num`, not the id string, so `taskId2` comes before `taskId10`.
+   `comparingInt(-priority)` and return a copy of the first `min(limit, size)`.
+5. **Ties need no comparator:** the ids come from the `LinkedHashMap` in creation order and `List.sort` is stable, so
+   equal priorities keep creation order and `taskId2` comes before `taskId10`. (Comparing the id strings would put
+   `taskId10` first.)
 
 ### Example
 Test "edge": 11 tasks `job1..job11`, priority 7 for job2 and job10, 1 otherwise.
 
-| Call | Matches | Sorted (prio, num) | Result |
+| Call | Matches | Sorted (prio, creation n) | Result |
 |---|---|---|---|
 | `listTasksSorted(3)` | all | (7,2), (7,10), (1,1), (1,3), ... | `[taskId2, taskId10, taskId1]` |
 | `searchTasks("", 2)` | all | same | `[taskId2, taskId10]` |
@@ -140,6 +142,6 @@ Let a = number of assignments of the user.
   `getOverdueAssignments` still needs non-completed expired ones — keep them in a separate list.
 - `-priority` in the comparator overflows for `Integer.MIN_VALUE`; `Comparator.comparingInt(p).reversed()` or
   `Integer.compare(b, a)` avoids it.
-- Search/list scan all tasks; for many queries, keep a `TreeSet` ordered by (priority desc, num) and update it on
+- Search/list scan all tasks; for many queries, keep a `TreeSet` ordered by (priority desc, creation number) and update it on
   `updateTask` (remove, change, re-insert).
 - Half-open intervals make "touching" intervals non-overlapping everywhere: pair check, quota and `completeTask` at `finish`.

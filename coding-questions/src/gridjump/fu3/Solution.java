@@ -36,22 +36,22 @@ public class Solution {
      * f(i, j, r); different moves give different coordinate sequences, so nothing is counted twice.
      * Returns int, so the count is assumed to fit (an all-tied 200 x 200 grid would have ~3^199 paths);
      * Math.addExact throws ArithmeticException if it doesn't, instead of silently wrapping.
-     * Only rows i+1 and i+2 are needed, so 3 rows are kept.
+     * cnt is a full table like f: f already takes O(n m k) space, so a 3-row rolling buffer would not lower it.
      */
     public int countMaxPaths(int[][] board, int p, int K) {
         int n = board.length, m = board[0].length, k = Math.min(K, (n - 1) / 2);
         int[][][] f = table(board, K);
-        int[][][] cnt = new int[3][m][k + 1];                       // row i lives in cnt[i % 3]
+        int[][][] cnt = new int[n][m][k + 1];
         for (int i = n - 1; i >= 0; i--)
             for (int j = 0; j < m; j++)
                 for (int r = 0; r <= k; r++) {
-                    if (i == n - 1) { cnt[i % 3][j][r] = 1; continue; }
+                    if (i == n - 1) { cnt[i][j][r] = 1; continue; }
                     int need = f[i][j][r] - board[i][j];
                     int c = 0;
                     for (int d = -1; d <= 1; d++)
-                        if (j + d >= 0 && j + d < m && f[i + 1][j + d][r] == need) c = Math.addExact(c, cnt[(i + 1) % 3][j + d][r]);
-                    if (r > 0 && i + 2 < n && f[i + 2][j][r - 1] == need) c = Math.addExact(c, cnt[(i + 2) % 3][j][r - 1]);
-                    cnt[i % 3][j][r] = c;
+                        if (j + d >= 0 && j + d < m && f[i + 1][j + d][r] == need) c = Math.addExact(c, cnt[i + 1][j + d][r]);
+                    if (r > 0 && i + 2 < n && f[i + 2][j][r - 1] == need) c = Math.addExact(c, cnt[i + 2][j][r - 1]);
+                    cnt[i][j][r] = c;
                 }
         return cnt[0][p][k];
     }

@@ -15,7 +15,7 @@ all leases expiring at or before `now`, in (expiry time, token) order.
 
 ### Thought process
 1. State per task (`Task`): `state` (`READY`, `RESERVED`, `DONE`, `DEAD`), `attempts` (reservations used),
-   current `token` (0 = none) and `expiresAt`. Tokens come from a global counter `lastToken`, so they are unique and increasing.
+   current `token` (0 = none). The expiry time lives only in the lease queue, not on the task. Tokens come from a global counter `lastToken`, so they are unique and increasing.
 2. Expiry without timers: call a private `expire(now)` at the start of every public method.
 3. **Key observation — no heap needed.** Every lease expires at `now + leaseDuration` with the same duration, and `now`
    never decreases, so leases expire in the order they were granted. Grant order is also token order, so a FIFO
@@ -23,9 +23,10 @@ all leases expiring at or before `now`, in (expiry time, token) order.
 4. **Lazy deletion.** Completed/failed leases are not removed from `leases`. When `expire` pops an entry it acts only if
    the task is still `RESERVED` with **that** token; otherwise the entry is stale and skipped.
 5. `reserve`: `expire(now)`, pop the ready head (empty -> `int[0]`), mark `RESERVED`, `attempts++`, new token,
-   `expiresAt = now + leaseDuration` (as `long`), push the lease, return `{taskId, token}`.
-6. `complete` / `fail`: `expire(now)` then `holds(t, token, now)` = task exists, `RESERVED`, token matches and
-   `now < expiresAt`. A token whose lease has expired was already handled by `expire`, so it is stale -> false, task untouched.
+   push the lease `{now + leaseDuration (as long), token, taskId}`, return `{taskId, token}`.
+6. `complete` / `fail`: `expire(now)` then `holds(t, token)` = task exists, `RESERVED`, token matches. No time check:
+   a lease that ran out by `now` was already handled by `expire`, which cleared the token, so the old token is stale
+   -> false, task untouched (this relies on `now` never decreasing).
    `complete` sets `DONE`; `fail` calls `retryOrDeadLetter`.
 7. `retryOrDeadLetter(t)` is shared by explicit failure and expiry: clear the token; if `attempts < maxAttempts` go back
    to the tail of `ready`, else `DEAD` and append to `deadLetters`.
@@ -96,8 +97,8 @@ Let n = number of tasks, E = number of dependency edges, r = tasks released by o
 - Why FIFO instead of a min-heap for leases: constant lease duration + non-decreasing `now` => grant order = expiry order.
   If lease durations varied per task (or `extendLease` existed), switch to a `PriorityQueue` ordered by (expiresAt, token) — O(log R) per op — still with lazy deletion.
 - Lazy deletion avoids O(R) removal from the middle of the queue; the token check (`t.token == l[1]`) is what makes it safe.
-- The expiry boundary: a lease is invalid **at** `expiresAt` (`now < expiresAt`), and since `expire(now)` runs first with
-  `<= now`, a `complete` exactly at the expiry time returns false and the task has already been retried.
+- The expiry boundary: a lease is invalid **at** its expiry time, because `expire(now)` runs first and pops leases with
+  expiry `<= now`, so a `complete` exactly at the expiry time returns false and the task has already been retried.
 - Fencing tokens: a slow worker holding an old token cannot complete a task that was re-leased — this is the standard
   idea from distributed locks.
 - FU1 assumes a DAG; with a cycle those tasks just stay blocked forever. Validating the input with Kahn's algorithm at

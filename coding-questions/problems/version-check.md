@@ -56,10 +56,10 @@ Result: `103.3.2` in **3 calls** (= ⌈log₂ 6⌉). Index 5 (`103.3.3`) was nev
    - `groups(versions, 0, n, 1)` splits the list into runs that share the first 1 number (MAJOR groups). Each group is
      an `int[]{start, end}` (end exclusive). The list is sorted, so each MAJOR is one contiguous run.
    - `firstTrue` over the group indices with predicate "last version of group g is supported"
-     (`versions.get(majors.get(g)[1] - 1)`) finds the first MAJOR group with support.
-   - Inside that group, `groups(..., major[0], major[1], 2)` makes the MINOR groups, and the same `firstTrue` finds
-     the first MINOR group with support.
-   - Inside that MINOR group, a plain `firstTrue(minor[0], minor[1] - 1, ...)` on the versions finds the first
+     (`versions.get(gs.get(g)[1] - 1)`) finds the first MAJOR group with support; narrow `[from, to)` to it.
+   - The MINOR level is the same step with `parts = 2` inside `[from, to)`, so both levels are one loop:
+     `for (parts = 1; parts <= 2; parts++) { gs = groups(versions, from, to, parts); pick g; from = g[0]; to = g[1]; }`.
+   - Inside the final MINOR group, a plain `firstTrue(from, to - 1, ...)` on the versions finds the first
      supported patch.
 4. **The last group at every level is never queried:** support carries forward, so the last MAJOR group has support,
    the chosen MAJOR's own last MINOR group has support, and the chosen MINOR group's last version is supported. Each

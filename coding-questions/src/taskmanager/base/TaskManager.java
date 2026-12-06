@@ -4,22 +4,20 @@ import java.util.*;
 
 public class TaskManager {
     static class Task {
-        final int num;                                               // n in "taskId<n>": creation order
         String name;
         int priority;
-        Task(int num) { this.num = num; }
     }
 
-    private final Map<String, Task> tasks = new HashMap<>();
+    private final Map<String, Task> tasks = new LinkedHashMap<>();    // insertion order = creation order
     private int created = 0;
 
     public TaskManager() {}
 
     public String addTask(int timestamp, String name, int priority) {
-        Task t = new Task(++created);
+        Task t = new Task();
         t.name = name;
         t.priority = priority;
-        String id = "taskId" + t.num;
+        String id = "taskId" + (++created);
         tasks.put(id, t);
         return id;
     }

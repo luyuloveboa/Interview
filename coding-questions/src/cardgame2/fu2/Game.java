@@ -6,7 +6,6 @@ public class Game {
     final List<Player> players;
     final Deck deck;
     final Random random;
-    final Map<Integer, Integer> score = new LinkedHashMap<>();       // [FU2 NEW] player id -> points
 
     public Game(List<Player> players, Deck deck) { this(players, deck, new Random()); }
 
@@ -37,7 +36,7 @@ public class Game {
      */
     public List<String> playTrickRounds() {
         List<String> out = new ArrayList<>();
-        for (Player p : players) score.put(p.id, 0);                 // [FU2 NEW]
+        for (Player p : players) p.score = 0;                        // [FU2 NEW]
         int starter = 0;                                             // any player may start; we use Player 1
         // Stop when anyone runs out: with 3 players the 52 cards deal 18/17/17, so hands can differ in size.
         while (!players.isEmpty() && players.stream().noneMatch(p -> p.hand.isEmpty())) {
@@ -55,7 +54,7 @@ public class Game {
             }
             out.add("Player " + players.get(winner).id + " wins the round");
             out.add("Round winner took " + points + " points");     // [FU2 NEW] right after each trick
-            score.merge(players.get(winner).id, points, Integer::sum);
+            players.get(winner).score += points;
             starter = winner;
         }
         return print(out);
@@ -74,12 +73,10 @@ public class Game {
     /** [FU2 NEW] Final standings and the winner(s), after playTrickRounds(). */
     public List<String> scoreAndPrintResults() {
         List<String> out = new ArrayList<>();
-        for (Player p : players) score.putIfAbsent(p.id, 0);         // called before playTrickRounds(): everyone has 0
-        if (score.isEmpty()) return print(out);                      // no players
-        int max = Collections.max(score.values());
-        for (Map.Entry<Integer, Integer> e : score.entrySet()) out.add("Player " + e.getKey() + ": " + e.getValue());
-        for (Map.Entry<Integer, Integer> e : score.entrySet())
-            if (e.getValue() == max) out.add("Player " + e.getKey() + " has the highest points");   // ties: all of them
+        int max = players.stream().mapToInt(p -> p.score).max().orElse(0);   // before playTrickRounds(): all 0
+        for (Player p : players) out.add("Player " + p.id + ": " + p.score);
+        for (Player p : players)
+            if (p.score == max) out.add("Player " + p.id + " has the highest points");   // ties: all of them
         return print(out);
     }
 

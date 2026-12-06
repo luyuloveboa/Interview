@@ -23,28 +23,8 @@ public class SecondBrainSystem {
     private final Map<String, Workspace> workspaces = new HashMap<>();
     // [FU3 NEW] after a merge, the source's old title still resolves, to the target
     private final Map<String, String> mergedTitleTo = new HashMap<>();     // lower-case title -> noteId
-    // [FU3 NEW] noteId -> (time -> state after all changes at that time); null = gone
-    private final Map<String, TreeMap<Integer, Version>> history = new HashMap<>();
-
-    /** [FU3 NEW] Immutable snapshot of a note (the strings are shared, not copied). */
-    static final class Version {
-        private final String title, content, workspace;
-        private final int createdAt, updatedAt;
-
-        Version(String title, String content, int createdAt, int updatedAt, String workspace) {
-            this.title = title;
-            this.content = content;
-            this.createdAt = createdAt;
-            this.updatedAt = updatedAt;
-            this.workspace = workspace;
-        }
-
-        String getTitle() { return title; }
-        String getContent() { return content; }
-        int getCreatedAt() { return createdAt; }
-        int getUpdatedAt() { return updatedAt; }
-        String getWorkspace() { return workspace; }
-    }
+    // [FU3 NEW] noteId -> (time -> the formatted note after all changes at that time); null = gone
+    private final Map<String, TreeMap<Integer, String>> history = new HashMap<>();
 
     public SecondBrainSystem() {}
 
@@ -158,17 +138,15 @@ public class SecondBrainSystem {
 
     /** [FU3 NEW] State after all operations with timestamp <= atTimestamp; "" if it didn't exist then. */
     public String getNoteAt(int timestamp, String noteId, int atTimestamp) {
-        TreeMap<Integer, Version> h = history.get(noteId);
-        Map.Entry<Integer, Version> e = h == null ? null : h.floorEntry(atTimestamp);
-        if (e == null || e.getValue() == null) return "";
-        Version v = e.getValue();
-        return noteId + "|" + v.getTitle() + "|" + v.getContent() + "|" + v.getCreatedAt() + "|" + v.getUpdatedAt() + "|" + v.getWorkspace();
+        TreeMap<Integer, String> h = history.get(noteId);
+        Map.Entry<Integer, String> e = h == null ? null : h.floorEntry(atTimestamp);
+        return e == null || e.getValue() == null ? "" : e.getValue();
     }
 
-    /** [FU3 NEW] */
+    /** [FU3 NEW] Strings are immutable, so the formatted note is itself the snapshot. */
     private void record(int timestamp, Note n) {
         history.computeIfAbsent(n.id, k -> new TreeMap<>())
-                .put(timestamp, new Version(n.title, n.content, n.createdAt, n.updatedAt, n.workspace));
+                .put(timestamp, format(n));
     }
 
     /** Resolved, de-duplicated targets of n's "[[title]]" lines, without n itself. */

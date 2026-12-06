@@ -17,11 +17,14 @@ public class Solution {
      * have support (one version is supported, and support carries forward), so it is never queried.
      */
     public String findEarliestSupported(List<String> versions) {
-        List<int[]> majors = groups(versions, 0, versions.size(), 1);
-        int[] major = majors.get(firstTrue(0, majors.size() - 1, g -> checker.isSupported(versions.get(majors.get(g)[1] - 1))));
-        List<int[]> minors = groups(versions, major[0], major[1], 2);
-        int[] minor = minors.get(firstTrue(0, minors.size() - 1, g -> checker.isSupported(versions.get(minors.get(g)[1] - 1))));
-        return versions.get(firstTrue(minor[0], minor[1] - 1, i -> checker.isSupported(versions.get(i))));
+        int from = 0, to = versions.size();
+        for (int parts = 1; parts <= 2; parts++) {                   // narrow to one major group, then one minor group
+            List<int[]> gs = groups(versions, from, to, parts);
+            int[] g = gs.get(firstTrue(0, gs.size() - 1, x -> checker.isSupported(versions.get(gs.get(x)[1] - 1))));
+            from = g[0];
+            to = g[1];
+        }
+        return versions.get(firstTrue(from, to - 1, i -> checker.isSupported(versions.get(i))));
     }
 
     /** [FU1 NEW] Split [from, to) into runs of versions sharing their first `parts` numbers: {start, end}. */

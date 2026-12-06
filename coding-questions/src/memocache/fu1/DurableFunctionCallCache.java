@@ -65,8 +65,7 @@ public class DurableFunctionCallCache {
                 if (!(rec instanceof Map) || !((Map<?, ?>) rec).containsKey("key") || !((Map<?, ?>) rec).containsKey("value")) continue;
                 Map<?, ?> r = (Map<?, ?>) rec;
                 String key = Json.stringify(r.get("key"));          // same canonical text as createCacheKey
-                cache.remove(key);                                  // re-insert = move to most recently used
-                cache.put(key, r.get("value"));
+                cache.put(key, r.get("value"));                     // access order: a re-put moves it to most recently used
             } catch (IllegalArgumentException corrupted) {
                 // ignore the line and keep going
             }

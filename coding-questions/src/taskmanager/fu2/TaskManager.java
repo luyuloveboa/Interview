@@ -4,10 +4,8 @@ import java.util.*;
 
 public class TaskManager {
     static class Task {
-        final int num;                                               // n in "taskId<n>": creation order
         String name;
         int priority;
-        Task(int num) { this.num = num; }
     }
 
     /** [FU2 NEW] One assignment of a task to a user, active during [start, end()). */
@@ -26,17 +24,17 @@ public class TaskManager {
         User(int quota) { this.quota = quota; }
     }
 
-    private final Map<String, Task> tasks = new HashMap<>();
+    private final Map<String, Task> tasks = new LinkedHashMap<>();    // insertion order = creation order
     private int created = 0;
     private final Map<String, User> users = new HashMap<>();        // [FU2 NEW]
 
     public TaskManager() {}
 
     public String addTask(int timestamp, String name, int priority) {
-        Task t = new Task(++created);
+        Task t = new Task();
         t.name = name;
         t.priority = priority;
-        String id = "taskId" + t.num;
+        String id = "taskId" + (++created);
         tasks.put(id, t);
         return id;
     }
@@ -99,10 +97,10 @@ public class TaskManager {
         return res;
     }
 
-    /** Priority descending, then creation order (taskId2 before taskId10); first `limit`. */
+    /** Priority descending; ties keep creation order (ids come from the LinkedHashMap, and the sort is stable). */
     private List<String> top(List<String> ids, int limit) {
         if (limit <= 0) return new ArrayList<>();
-        ids.sort(Comparator.<String>comparingInt(id -> -tasks.get(id).priority).thenComparingInt(id -> tasks.get(id).num));
+        ids.sort(Comparator.<String>comparingInt(id -> -tasks.get(id).priority));
         return new ArrayList<>(ids.subList(0, Math.min(limit, ids.size())));
     }
 }

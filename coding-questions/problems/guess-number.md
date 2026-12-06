@@ -24,10 +24,9 @@ determined. Minimize the number of calls (worst case).
    Initially nothing is pending, so n values need the smallest K with `A(K-1) ≥ n` calls. For n = 10⁹, K = 43 —
    more than plain binary search's 30; that is the price of the delay.
 4. **Algorithm** (`Solution.Game`, fields `lo`, `hi`, `pending`, `answer`):
-   - `SIZES` = `[A(-1), A(0), A(1), ...]` precomputed (static) up to > 4·10⁹.
-   - `split(a, b)`: for an interval of `size = b - a + 1`, find the smallest i ≥ 2 with `SIZES[i] = A(i-1) ≥ size`
-     and return `a + min(SIZES[i-2], size - 1)`, i.e. at most `A(j-2)` values below the guess and at most `A(j-1)`
-     above (j = i - 1).
+   - `split(a, b)`: for an interval of `size = b - a + 1`, walk the recurrence with two variables,
+     `below = A(k-2)` and `above = A(k-1)`, both starting at 1, until `A(k) = below + above + 1 ≥ size`; return
+     `a + min(below, size - 1)`, i.e. at most `A(k-2)` values below the guess and at most `A(k-1)` above. No table.
    - `nextGuess()`: if `pending` is still inside `[lo, hi]` (still useful), guess in its **bigger side**:
      `split(pending + 1, hi)` or `split(lo, pending - 1)`. Otherwise (nothing pending, or pending already excluded)
      `split(lo, hi)`.
@@ -41,14 +40,14 @@ determined. Minimize the number of calls (worst case).
 
 ### Example
 `upperBound = 10`, secret = 10 (a worst-case path; optimum for n = 10 is 5 calls since `A(3) = 9 < 10 ≤ A(4) = 15`).
-`SIZES = [1, 1, 3, 5, 9, 15, ...]`.
+A = 1, 1, 3, 5, 9, 15, ...; `split` stops at the first (below, above) with below + above + 1 ≥ size.
 
 | Call | `[lo,hi]`, pending before | Choice | Guess | Server reply (about old pending) | After |
 |---|---|---|---|---|---|
-| 1 | [1,10], none | `split(1,10)`: size 10 → i = 5, offset `SIZES[3]` = 5 | 6 | PENDING | [1,10], pending 6 |
-| 2 | [1,10], 6 | below side (5) > above (4) → `split(1,5)`: i = 3, offset `SIZES[1]` = 1 | 2 | 6 is TOO_LOW | [7,10], pending 2 |
-| 3 | [7,10], 2 (excluded) | `split(7,10)`: size 4 → i = 3, offset 1 | 8 | 2 is TOO_LOW | [7,10], pending 8 (guess 2 was wasted) |
-| 4 | [7,10], 8 | above side (2) ≥ below (1) → `split(9,10)`: offset `min(1, 1)` | 10 | 8 is TOO_LOW | [9,10], pending 10 |
+| 1 | [1,10], none | `split(1,10)`: size 10 → (1,1) (1,3) (3,5) (5,9): 15 ≥ 10, offset 5 | 6 | PENDING | [1,10], pending 6 |
+| 2 | [1,10], 6 | below side (5) > above (4) → `split(1,5)`: (1,1) (1,3): 5 ≥ 5, offset 1 | 2 | 6 is TOO_LOW | [7,10], pending 2 |
+| 3 | [7,10], 2 (excluded) | `split(7,10)`: size 4 → (1,1) (1,3), offset 1 | 8 | 2 is TOO_LOW | [7,10], pending 8 (guess 2 was wasted) |
+| 4 | [7,10], 8 | above side (2) ≥ below (1) → `split(9,10)`: (1,1), offset `min(1, 1)` | 10 | 8 is TOO_LOW | [9,10], pending 10 |
 | 5 | [9,10], 10 | below side bigger → `split(9,9)` | 9 | 10 is CORRECT | answer **10** |
 
 Same n with secret 6: call 1 sends 6, call 2's reply is `CORRECT` → answer 6 in 2 calls. (Example 1 in the prompt,
@@ -56,9 +55,9 @@ Same n with secret 6: call 1 sends 6, call 2's reply is `CORRECT` → answer 6 i
 
 ### Complexity
 n = `upperBound`, K = number of calls = smallest K with A(K-1) ≥ n = O(log_φ n) ≈ 1.44·log₂ n (43 for n = 10⁹).
-- Time: O(K²) — K calls, each `split` scans `SIZES` linearly from index 2 (≤ ~47 entries); effectively O(log n)
-  with tiny constants. (A binary search or moving pointer into `SIZES` would make it O(K log K) / O(K).)
-- Space: O(1) per game; `SIZES` is a shared static table of O(log n) ≈ 47 longs.
+- Time: O(K²) — K calls, each `split` walks the recurrence up to the interval size (at most K steps); with
+  K = 43 for n = 10⁹ that is effectively O(log n) with tiny constants.
+- Space: O(1): a few longs per game, no table.
 
 ## FU1: many games in parallel, batched calls
 

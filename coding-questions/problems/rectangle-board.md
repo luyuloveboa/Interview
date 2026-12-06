@@ -65,7 +65,8 @@ y\x  0 1 2 3
    `addRectangle` pushes `List.of(id)`; `removeRectangle` pushes `List.of(id)` **only if** `active.remove` succeeded
    (a failed remove is not an op).
 3. `undo()`: if `history` is empty return false; otherwise pop the latest list and **flip** each id
-   (`active.contains(id)` → remove it (undo an add), else add it (undo a remove)).
+   in one line: `if (!active.remove(id)) active.add(id);` (removed → that undoes an add; not there → add it back,
+   undoing a remove).
 4. **Why flipping is safe**: history is a stack, so when an op is undone, every later op has already been undone;
    each of its ids is therefore in exactly the state the op left it in, and flipping restores the previous state.
 5. Overlap order needs no extra work: it is just the id order, so a restored rectangle goes back to its layer.

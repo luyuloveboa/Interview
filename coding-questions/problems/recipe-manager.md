@@ -59,10 +59,11 @@ Let L = name length, I = number of ingredients, S = number of steps of the recip
    (whole string, so `"salt"` does not match `"sea salt"`); `break` after the first hit so a recipe is added once.
    Sort with `BY_COUNT`.
 3. `listRecipes(sortBy)`: all ids, sorted by `BY_COUNT` if `sortBy` is `"ingredient_count"`, otherwise (`"name"` or anything else) `BY_NAME`.
-4. Comparators:
-   - `BY_ID` compares the **numeric** suffix (`Integer.parseInt(id.substring(6))`), so `recipe2 < recipe10`.
-   - `BY_COUNT` = ingredient count ascending, then `BY_ID`.
-   - `BY_NAME` = the original (case-sensitive) name in `String.compareTo` order, so `'Z' < 'a'`; ties by `BY_ID`.
+4. Ties go by id, i.e. creation order (`recipe2` before `recipe10`). `recipes` is a `LinkedHashMap`, and ids are
+   only ever created in increasing order, so iteration order already is id order. `List.sort` is stable, so the
+   comparators need no id tie-break:
+   - `BY_COUNT` = ingredient count ascending.
+   - `BY_NAME` = the original (case-sensitive) name in `String.compareTo` order, so `'Z' < 'a'`.
 5. Queries always read the current state, so updates and deletes are reflected automatically.
 
 ### Example
@@ -162,8 +163,9 @@ Let H = number of versions of a recipe, I/S = ingredient/step counts.
 - Every search/list scans all recipes. With many queries, maintain an inverted index `Map<lower ingredient, Set<id>>`
   and two `TreeSet`s ordered by the two sort keys (search becomes O(m log m), list O(R)); the cost is keeping them
   in sync on every add/update/delete/rollback.
-- Numeric id tie-break: comparing ids as strings would put `recipe10` before `recipe2`. Alternatively store the
-  creation number in `Recipe`.
+- Id tie-break for free: a `LinkedHashMap` plus a stable sort keeps creation order. Comparing ids as strings would
+  put `recipe10` before `recipe2`; if ids could be reused or imported, parse the number (or store a creation
+  counter in `Recipe`) and add it as an explicit `thenComparing`.
 - Failed update/edit/rollback create no version; `addRecipe` is not version 1 (matches the spec's example).
 - Sharing immutable-by-convention lists between `Recipe` and `Version` avoids copying; if lists could be mutated
   in place you would need defensive copies or `List.copyOf`.

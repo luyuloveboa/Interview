@@ -80,11 +80,13 @@ Let A = number of accounts.
 2. **Key observation:** `due = timestamp + constant` and timestamps strictly increase, so payments are created
    in due order. A plain FIFO `Deque<Payment> pending` is already sorted by due time; no heap is needed.
 3. **Every operation calls `processCashbacks(timestamp)` first**: pop all payments with `due <= timestamp`,
-   credit `cashback` via `add`, set `received = true`. This gives the required order "at the same timestamp,
+   credit `cashback` via `add`. This gives the required order "at the same timestamp,
    cashback is applied before the operation".
 4. `getPaymentStatus(id, paymentId)`: `""` if the account doesn't exist, the payment ID is unknown, or the
-   payment belongs to another account; else `CASHBACK_RECEIVED` / `IN_PROGRESS`.
-5. Data: `Payment {accountId, cashback, due, received}`, `Map<String, Payment> payments`, `Deque<Payment> pending`.
+   payment belongs to another account; else `CASHBACK_RECEIVED` if `p.due <= timestamp`, otherwise `IN_PROGRESS`.
+   No `received` flag: `processCashbacks(timestamp)` has just credited every payment due by now, so "due by now" and
+   "received" are the same thing (this relies on timestamps never decreasing, which the problem guarantees).
+5. Data: `Payment {accountId, cashback, due}`, `Map<String, Payment> payments`, `Deque<Payment> pending`.
    Cashback is not outgoing.
 
 ### Example
@@ -118,8 +120,8 @@ Let A = accounts, P = successful payments.
 1. **Merge** `mergeAccounts(id1, id2)`: fails if `id1 == id2` or either is missing. Otherwise remove `id2`,
    add its `balance` (via `add`) and `outgoing` into `id1`, and move its payments. Pending cashback of id2
    must go to id1, and `getPaymentStatus(id2, …)` must now return `""`.
-   - Each `Payment` stores its **current owner** `accountId`; each `Account` keeps `List<Payment> payments`.
-     Merge re-points every payment of id2 to id1 (`p.accountId = accountId1`) and appends the list.
+   - Each `Payment` stores its **current owner** `accountId`. Merge scans all payments and re-points those owned by
+     id2 (`p.accountId = accountId1`). No per-account payment list to keep in sync; the cost is O(P) per merge.
      `processCashbacks` credits `p.accountId`, so the money lands in id1 automatically.
 2. **History** `getBalance(id, timeAt)` = the balance after all operations with timestamp ≤ `timeAt`, or `-1`
    if the account did not exist then.
@@ -158,10 +160,10 @@ Test "edge" adds: re-creating `b` at t=13 → `getBalance(b, 12) = -1` (gap afte
 b's cashback (due 6+DAY) goes to `a` and `getBalance(a, 6+DAY) = 502`, `getBalance(a, 6+DAY−1) = 500`.
 
 ### Complexity
-Let A = accounts, P = payments, Pᵦ = payments owned by the merged-away account, Hᵢ = history entries of one
+Let A = accounts, P = payments, Hᵢ = history entries of one
 ID, U = total balance changes.
 - Time: every balance change now costs O(log Hᵢ) (`TreeMap.put`), so `createAccount`, `deposit`, `transfer`,
-  `pay` are O(log U). `mergeAccounts` O(Pᵦ + log U). `getBalance` O(log Hᵢ). `processCashbacks` amortized
+  `pay` are O(log U). `mergeAccounts` O(P + log U). `getBalance` O(log Hᵢ). `processCashbacks` amortized
   O(log U) per payment. `topSpenders` O(A log A).
 - Space: O(A + P + U) — the history keeps one entry per (ID, timestamp) with a change, forever.
 
@@ -182,7 +184,8 @@ ID, U = total balance changes.
 - `topSpenders` sorts everything per call. If it is called often: a min-heap of size n gives O(A log n), or
   maintain a `TreeSet` ordered by (−outgoing, id) and update it on each outgoing change (remove + re-insert,
   O(log A)), making the query O(n).
-- Merge re-points payments eagerly (O(Pᵦ)). Alternative: union-find over account IDs and resolve the owner
+- Merge re-points payments eagerly by scanning all of them (O(P)). With many merges, keep a
+  `List<Payment>` per account so a merge costs O(payments of id2) instead. Alternative: union-find over account IDs and resolve the owner
   at cashback time — but re-creating a merged ID makes union-find awkward; eager re-pointing is simpler.
 - History alternatives: store snapshots of all balances (huge), or store per-account events and replay
   (slow queries). Per-ID `TreeMap` + `floorEntry` is O(log) for both writes and reads.

@@ -50,29 +50,32 @@ public class BattleSimulator {
     }
 
     public List<String> simulateBattle(Team teamA, Team teamB) {
-        best.clear();                                                // [FU2 NEW]
         List<String> log = new ArrayList<>();
         Side a = new Side(teamA), b = new Side(teamB);
         if (a.defeated() || b.defeated()) {                          // nothing to fight with
             log.add("[RESULT] WINNER=" + (a.defeated() ? teamB.label : teamA.label));
             return log;
         }
+        // [FU2 CHANGED] The best attack depends only on the two current monsters, so compute it when they change
+        // (at the start and after a death), not on every hit.
+        long ab = damage(a, b), ba = damage(b, a);
         while (true) {
-            if (damage(a, b) == 0 && damage(b, a) == 0) {            // not in the problem: would loop forever
+            if (ab == 0 && ba == 0) {                                // not in the problem: would loop forever
                 log.add("[RESULT] WINNER=NONE");
                 return log;
             }
-            if (hit(a, b, log)) {                                    // defender died
-                if (b.defeated()) return log;
-                continue;                                            // no counterattack; next round
+            // || skips the counterattack when the first hit kills
+            if (hit(a, b, ab, log) || hit(b, a, ba, log)) {          // someone died
+                if (a.defeated() || b.defeated()) return log;
+                ab = damage(a, b);                                   // [FU2 NEW] a new monster is in
+                ba = damage(b, a);
             }
-            if (hit(b, a, log) && a.defeated()) return log;          // counterattack
         }
     }
 
     /** One attack; logs it (and a death / the result). Returns true if the defender died. */
-    private boolean hit(Side att, Side def, List<String> log) {
-        long dmg = damage(att, def), before = def.hp[def.active], after = Math.max(0, before - dmg);
+    private boolean hit(Side att, Side def, long dmg, List<String> log) {   // [FU2 CHANGED] dmg passed in
+        long before = def.hp[def.active], after = Math.max(0, before - dmg);
         log.add("[ATTACK] " + att.team.label + ":" + att.current().name + " -> " + def.team.label + ":" + def.current().name
                 + " | DMG=" + dmg + " | HP:" + before + " -> " + after);
         def.hp[def.active] = after;
@@ -87,17 +90,10 @@ public class BattleSimulator {
     /** Damage the attacker's active monster deals to the defender's active monster. */
     long damage(Side att, Side def) {                                // [FU2 CHANGED] best attack against this defender
         Monster x = att.current(), y = def.current();
-        // It only depends on the (attacker, defender) pair, so compute it once per pair, not once per hit.
-        return best.computeIfAbsent(x, k -> new IdentityHashMap<>()).computeIfAbsent(y, k -> {
-            long max = 0;
-            for (Attack at : x.attacks) max = Math.max(max, multiplied(at.damage, at.type, at.weakness, y));
-            return max;
-        });
+        long max = 0;
+        for (Attack at : x.attacks) max = Math.max(max, multiplied(at.damage, at.type, at.weakness, y));
+        return max;
     }
-
-    // [FU2 NEW] attacker -> defender -> best damage. Keyed by the Monster objects, not names: two different
-    // monsters may share a name (e.g. a mirror match), and a name key would mix up their damage.
-    private final Map<Monster, Map<Monster, Long>> best = new IdentityHashMap<>();
 
     /** x2 if the defender is weak to this type; /2 (floor) if this type is weak against the defender. */
     static long multiplied(long base, String type, Set<String> weakAgainst, Monster defender) {

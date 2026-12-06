@@ -39,7 +39,7 @@ public class TypeInference {
 
     /** The return type with every bound generic replaced (an unbound one is left as it is). */
     static Node substitute(Node t, Map<String, Node> bound) {
-        if (!t.isTuple) return isGeneric(t.value) && bound.containsKey(t.value) ? bound.get(t.value) : t;
+        if (!t.isTuple) return bound.getOrDefault(t.value, t);          // only generics are keys in bound
         List<Node> kids = new ArrayList<>();
         for (Node c : t.tuple) kids.add(substitute(c, bound));
         return new Node(kids);

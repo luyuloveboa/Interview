@@ -23,7 +23,8 @@ next living monster of its team steps in; when a team has no monsters left, the 
    wiped out log `[RESULT] WINNER=<attacker>`. Returns whether the defender died.
 4. **Main loop** (`simulateBattle`): A hits B; if B's monster died, there is **no counterattack** — end if B is
    defeated, otherwise start the next round (A again attacks first). Otherwise B counterattacks; end if that wiped A.
-5. **Only `damage()` changes between versions**: base returns `att.current().attack`.
+5. **`damage()` is where the versions differ**: base returns `att.current().attack`. (FU2 also passes the damage into
+   `hit` instead of recomputing it, see below.)
 6. **Edge cases:** HP and damage are `long` (FU1 doubling 10⁹ overflows `int`); a team with no living monsters at the
    start → immediate `[RESULT]` for the other team; if both current monsters would deal 0 damage the loop would never
    end, so the code logs `[RESULT] WINNER=NONE` (not in the problem — ask the interviewer).
@@ -79,11 +80,13 @@ B = [Fire(HP 4, atk 1, type Fire, weak {})].
 1. `Monster.attack` is replaced by `List<Attack> attacks`; each `Attack` has `damage`, `type`, and its own `weakness`
    set (types this attack is weak against). The monster's own `weakness` now only matters when it is the defender.
 2. Damage for a hit = `max` over the attacker's attacks of `multiplied(at.damage, at.type, at.weakness, defender)`.
-3. **Optimization:** the best attack depends only on the (attacker, defender) pair, not on HP. With up to 10⁴ attacks
-   and a long fight, scanning every hit is wasteful, so `damage()` caches it in `best`, a two-level
-   `IdentityHashMap` keyed by the attacker and defender `Monster` objects (not names, which can repeat across teams),
-   filled with `computeIfAbsent`; `best` is cleared at the start of each
-   `simulateBattle`.
+3. **Optimization:** the best attack depends only on the two **current** monsters, not on HP, and those change only
+   when one dies. With up to 10⁴ attacks and a long fight, rescanning on every hit is wasteful, so `simulateBattle`
+   keeps `ab` / `ba` (A's damage to B, B's to A), computes them at the start, and recomputes them only after a
+   death. `hit(att, def, dmg, log)` takes the damage as a parameter. The loop body becomes
+   `if (hit(a, b, ab, log) || hit(b, a, ba, log)) { if (a.defeated() || b.defeated()) return log; recompute; }`:
+   `||` skips the counterattack when A's hit kills, which is exactly the turn rule. No cache structure, so no
+   question of what to key it by.
 4. **Stalemate is now possible:** attacks have their own weakness lists, so both sides can be reduced to 0
    (test "all attacks resisted to 0") → `[RESULT] WINNER=NONE` before any attack.
 
@@ -99,14 +102,14 @@ B = [Flare(HP 18, Fire, weak {Water}), attack (5, Fire, weak {Water})].
 Best = 20 → `[ATTACK] A:Chimera -> B:Flare | DMG=20 | HP:18 -> 0`, `[DEATH] B:Flare defeated | NEXT=NONE`,
 `[RESULT] WINNER=A`. The choice depends on the defender: in test "choice changes with the defender", Mage's
 (10 Fire, 10 Water) picks Fire (20) against Grass-type Leaf (weak Fire) and Water (20) against Fire-type Ember
-(weak Water); each pair is computed once and then read from `best`.
+(weak Water); each pair is computed once, when it first meets, and reused until a monster dies.
 
 ### Complexity
 a = max attacks per monster, P = distinct (attacker, defender) pairs met (≤ 2n, since each side's `active` only moves
-forward, the current pair changes at most n times), L = name length.
-- Time: O(P · a + E · L) — each pair's best attack is computed once (O(a)), then each hit is a hash lookup on a
-  concatenated key (O(L)). Without the cache it would be O(E · a).
-- Space: O(n · a) for the input + O(P) cache + O(E) log.
+forward, the current pair changes at most n times).
+- Time: O(P · a + E) — each pair's best attack is computed once per meeting (O(a), both directions), then each
+  hit uses the stored value, O(1). Recomputing on every hit would be O(E · a).
+- Space: O(n · a) for the input + O(1) extra (two longs) + O(E) log.
 
 ## Talking points
 - Keep the version-specific logic in one `damage()` method; turn order, death handling and logging are shared.
@@ -116,6 +119,7 @@ forward, the current pair changes at most n times), L = name length.
 - The log must contain every event, so a huge-HP / tiny-attack battle produces a huge log; that is inherent in the
   output and cannot be compressed. (If only the winner were needed, you could compute hits-to-kill per pair with
   `ceil(hp / dmg)` and skip the per-hit loop.)
-- The FU2 cache `best` is keyed by the `Monster` **objects** (`IdentityHashMap<Monster, IdentityHashMap<Monster, Long>>`),
-  not by names: in a mirror match both teams can have a monster called "X" with different attacks, and a name key
-  would hand the second direction the first direction's damage (tested).
+- FU2 alternative: cache the best damage per pair in a map. Then the key matters: key by the `Monster` **objects**
+  (`IdentityHashMap`), not names. In a mirror match both teams can have a monster called "X" with different attacks,
+  and a name key would hand the second direction the first direction's damage (tested). Recomputing on death needs
+  no key at all.
