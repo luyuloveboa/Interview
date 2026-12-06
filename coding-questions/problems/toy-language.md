@@ -53,15 +53,16 @@ children) and the boolean `isTuple`. Constructors: `new Node(String value)` and 
    only change to `Node`/`Function`).
 3. **Algorithm** (`TypeInference.inferReturnType`):
    - If the argument count differs from `function.params.size()`, return `null`.
-   - Walk each (pattern, concrete) pair with the recursive `match(pattern, concrete, bound, boundNode)`:
+   - Walk each (pattern, concrete) pair with the recursive `match(pattern, concrete, bound)`, where
+     `bound` is one `Map<String, Node>` (generic name -> the type it stands for):
      - **pattern is a tuple:** concrete must be a tuple of the same length; match child by child.
-     - **pattern is a generic** (`isGeneric`: `value.matches("T\\d+")`): `bound.putIfAbsent(name, concrete.toString())`.
-       First occurrence → also store the `Node` in `boundNode`. Later occurrence → the stored text must equal
-       `concrete.toString()`. Comparing the canonical printed form gives **structural equality** without writing an
-       `equals`.
+     - **pattern is a generic** (`isGeneric`: `value.matches("T\d+")`): `bound.putIfAbsent(name, concrete)`.
+       First occurrence -> bound. Later occurrence -> `sameType(prev, concrete)` must hold: a recursive
+       **structural equality** (same leaf value, or tuples of the same length with equal children). One map is enough:
+       the stored `Node` serves both for the consistency check and for `substitute`.
      - **pattern is a primitive:** concrete must be a non-tuple with the same `value`.
    - Any `false` → return `null`.
-   - `substitute(returnType, boundNode)` rebuilds the return type: a bound generic leaf is replaced by its bound node,
+   - `substitute(returnType, bound)` rebuilds the return type: a bound generic leaf is replaced by its bound node,
      other leaves are returned as is, tuples are rebuilt with substituted children.
 4. **Edge cases:**
    - A generic that appears only in the return type (`[int] -> [T9,int]`) is unbound and stays a generic: `[T9,int]`.
@@ -76,28 +77,29 @@ Signature `[int, T1, [T2, int]] -> T1`, arguments `int, [int,str], [float,int]` 
 | Step | pattern | concrete | Action | `bound` after |
 |---|---|---|---|---|
 | 1 | `int` | `int` | primitive, equal | {} |
-| 2 | `T1` | `[int,str]` | first T1: bind | {T1: "[int,str]"} |
+| 2 | `T1` | `[int,str]` | first T1: bind | {T1: [int,str]} |
 | 3 | `[T2,int]` | `[float,int]` | tuple, both size 2: recurse | |
-| 3a | `T2` | `float` | first T2: bind | {T1: "[int,str]", T2: "float"} |
+| 3a | `T2` | `float` | first T2: bind | {T1: [int,str], T2: float} |
 | 3b | `int` | `int` | primitive, equal | same |
 
-`substitute(T1)` → `boundNode[T1]` → result `[int,str]`.
+`substitute(T1)` → `bound[T1]` → result `[int,str]`.
 
-Mismatch case (test `ex3`): `[T1, T2, int, T1] -> [T1,T2]` with `int, int, int, char`: T1 binds `"int"`, T2 binds
-`"int"`, `int = int`, then T1 again: `"int" ≠ "char"` → `null`.
+Mismatch case (test `ex3`): `[T1, T2, int, T1] -> [T1,T2]` with `int, int, int, char`: T1 binds `int`, T2 binds
+`int`, `int = int`, then T1 again: `sameType(int, char)` is false → `null`.
 
 ### Complexity
-- Time: O(P + A · d + R), P = nodes in the parameter patterns, A = nodes in the arguments, d = nesting depth of the
-  arguments, R = nodes in the return type. Each pattern node is visited once; each generic occurrence calls
-  `concrete.toString()` on its matched subtree (O(size · depth)), and the subtrees matched by different pattern
-  positions are disjoint. `isGeneric` runs a regex per leaf, O(name length).
-- Space: O(A · d) for the binding strings in the worst case (O(A) for shallow types), O(R) for the new return tree,
-  O(d) recursion stack.
+- Time: O(P + A + R), P = nodes in the parameter patterns, A = nodes in the arguments, R = nodes in the return
+  type. Each pattern node is visited once; a repeated generic runs `sameType` over its matched argument subtree (it
+  stops at the smaller tree), and the subtrees matched by different pattern positions are disjoint. `isGeneric` runs
+  a regex per leaf, O(name length).
+- Space: O(G) for `bound`, G = distinct generics (it stores references to argument nodes, no copies), O(R) for the
+  new return tree, O(d) recursion stack, d = nesting depth.
 
 ## Talking points
-- **toString as structural equality:** simple and correct because the printed form is canonical (no spaces, fixed
-  order). The cost is re-printing subtrees; an alternative is a recursive `equals`/`hashCode` on `Node`, or caching
-  each node's string.
+- **One map, structural equality:** an earlier version kept two maps, the binding as text (`toString()`) for the
+  consistency check and as a `Node` for `substitute`. Comparing with a recursive `sameType` makes the text map
+  unnecessary and avoids re-printing subtrees (O(size · depth) each). Comparing `toString()` also works, because the
+  printed form is canonical; implementing `equals`/`hashCode` on `Node` is the OO version of `sameType`.
 - **Faster printing:** pass one `StringBuilder` down the recursion to make `toString` O(n) instead of O(n · d).
 - **This is one-way unification (pattern matching):** generics appear only in the signature. If arguments could also
   contain generics, you'd need full unification with a union-find of type variables and an occurs check.
