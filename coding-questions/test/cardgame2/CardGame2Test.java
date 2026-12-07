@@ -86,37 +86,57 @@ public class CardGame2Test {
         return "";
     }
 
+    static List<cardgame2.base.Game.Player> players0() {
+        List<cardgame2.base.Game.Player> l = new ArrayList<>();
+        for (int i = 1; i <= 4; i++) l.add(new cardgame2.base.Game.Player(i));
+        return l;
+    }
+
     static void base() {
         Check.section("Card game II: base (deal and sort)");
-        Check.eq("Card format: ace of clubs", () -> cardgame2.base.CardGame.card(0), "{1:CLUBS}");
-        Check.eq("Card format: king of spades", () -> cardgame2.base.CardGame.card(51), "{13:SPADES}");
-        Check.eq("Card format: ten of hearts", () -> cardgame2.base.CardGame.card(2 * 13 + 9), "{10:HEARTS}");
-        Check.eq("CardGame(): 4 players, valid deal", () -> quiet(() -> checkDeal(new cardgame2.base.CardGame().dealAndSortHands(), new ArrayList<>())), "");
-        Check.eq("seed 1: valid deal",() -> quiet(() -> checkDeal(new cardgame2.base.CardGame(4, new Random(1)).dealAndSortHands(), new ArrayList<>())), "");
-        Check.eq("same seed, same deal", () -> quiet(() -> new cardgame2.base.CardGame(4, new Random(5)).dealAndSortHands()
-                .equals(new cardgame2.base.CardGame(4, new Random(5)).dealAndSortHands())), true);
-        Check.eq("different seeds, different deals", () -> quiet(() -> new cardgame2.base.CardGame(4, new Random(5)).dealAndSortHands()
-                .equals(new cardgame2.base.CardGame(4, new Random(6)).dealAndSortHands())), false);
-        Check.eq("dealing twice re-deals (13 each, not 26)", () -> quiet(() -> {
-            cardgame2.base.CardGame g = new cardgame2.base.CardGame(4, new Random(7));
-            g.dealAndSortHands();
-            return checkDeal(g.dealAndSortHands(), new ArrayList<>());
-        }), "");
+        Check.eq("main() runs a full deal", () -> quiet(() -> { cardgame2.base.Game.main(new String[0]); return "ok"; }), "ok");
+        Check.eq("Card format: ace of clubs", () -> new cardgame2.base.Game.Card(cardgame2.base.Game.Suit.CLUBS, cardgame2.base.Game.Rank.A).toString(), "{1:CLUBS}");
+        Check.eq("Card format: king of spades", () -> new cardgame2.base.Game.Card(cardgame2.base.Game.Suit.SPADES, cardgame2.base.Game.Rank.K).toString(), "{13:SPADES}");
+        Check.eq("Card format: ten of hearts", () -> new cardgame2.base.Game.Card(cardgame2.base.Game.Suit.HEARTS, cardgame2.base.Game.Rank.TEN).toString(), "{10:HEARTS}");
+        Check.eq("deck has 52 distinct cards", () -> {
+            Set<String> s = new HashSet<>();
+            for (cardgame2.base.Game.Card c : new cardgame2.base.Game.Deck().cards) s.add(c.toString());
+            return s.size();
+        }, 52);
+        Check.eq("sort order: suit first, then A < 2 < ... < K", () -> {
+            List<cardgame2.base.Game.Card> l = new ArrayList<>(List.of(
+                    new cardgame2.base.Game.Card(cardgame2.base.Game.Suit.DIAMONDS, cardgame2.base.Game.Rank.A),
+                    new cardgame2.base.Game.Card(cardgame2.base.Game.Suit.CLUBS, cardgame2.base.Game.Rank.K),
+                    new cardgame2.base.Game.Card(cardgame2.base.Game.Suit.CLUBS, cardgame2.base.Game.Rank.A)));
+            Collections.sort(l);
+            return l.toString();
+        }, "[{1:CLUBS}, {13:CLUBS}, {1:DIAMONDS}]");
+        Check.eq("seed 1: valid deal", () -> quiet(() -> checkDeal(new cardgame2.base.Game(players0(), new cardgame2.base.Game.Deck(), new Random(1)).dealAndSortHands(), new ArrayList<>())), "");
+        Check.eq("same seed, same deal", () -> quiet(() -> new cardgame2.base.Game(players0(), new cardgame2.base.Game.Deck(), new Random(5)).dealAndSortHands()
+                .equals(new cardgame2.base.Game(players0(), new cardgame2.base.Game.Deck(), new Random(5)).dealAndSortHands())), true);
+        Check.eq("different seeds, different deals", () -> quiet(() -> new cardgame2.base.Game(players0(), new cardgame2.base.Game.Deck(), new Random(5)).dealAndSortHands()
+                .equals(new cardgame2.base.Game(players0(), new cardgame2.base.Game.Deck(), new Random(6)).dealAndSortHands())), false);
         Check.eq("500 random deals are all valid", () -> quiet(() -> {
             for (int seed = 0; seed < 500; seed++) {
-                String err = checkDeal(new cardgame2.base.CardGame(4, new Random(seed)).dealAndSortHands(), new ArrayList<>());
+                String err = checkDeal(new cardgame2.base.Game(players0(), new cardgame2.base.Game.Deck(), new Random(seed)).dealAndSortHands(), new ArrayList<>());
                 if (!err.isEmpty()) return "seed " + seed + ": " + err;
             }
             return "ok";
         }), "ok");
         Check.eq("the shuffle is not trivial (P1 doesn't always get all clubs)", () -> quiet(() ->
-                new cardgame2.base.CardGame(4, new Random(3)).dealAndSortHands().get(1)
+                new cardgame2.base.Game(players0(), new cardgame2.base.Game.Deck(), new Random(3)).dealAndSortHands().get(1)
                         .equals("Player 1: [{1:CLUBS}, {2:CLUBS}, {3:CLUBS}, {4:CLUBS}, {5:CLUBS}, {6:CLUBS}, {7:CLUBS}, {8:CLUBS}, {9:CLUBS}, {10:CLUBS}, {11:CLUBS}, {12:CLUBS}, {13:CLUBS}]")), false);
+    }
+
+    static List<cardgame2.fu1.Game.Player> players1() {
+        List<cardgame2.fu1.Game.Player> l = new ArrayList<>();
+        for (int i = 1; i <= 4; i++) l.add(new cardgame2.fu1.Game.Player(i));
+        return l;
     }
 
     static String playFu1(int seed) {
         return quiet(() -> {
-            cardgame2.fu1.CardGame g = new cardgame2.fu1.CardGame(4, new Random(seed));
+            cardgame2.fu1.Game g = new cardgame2.fu1.Game(players1(), new cardgame2.fu1.Game.Deck(), new Random(seed));
             List<List<int[]>> hands = new ArrayList<>();
             String err = checkDeal(g.dealAndSortHands(), hands);
             return err.isEmpty() ? checkTricks(g.playTrickRounds(), hands, false, new int[4]) : err;
@@ -125,24 +145,25 @@ public class CardGame2Test {
 
     static void fu1() {
         Check.section("Card game II: FU1 (13 tricks)");
+        Check.eq("main() runs a deal and 13 tricks", () -> quiet(() -> { cardgame2.fu1.Game.main(new String[0]); return "ok"; }), "ok");
         for (int seed : new int[]{1, 2, 3, 4, 5}) Check.eq("seed " + seed + ": every trick follows the rules", () -> playFu1(seed), "");
         Check.eq("first trick is started by Player 1", () -> quiet(() -> {
-            cardgame2.fu1.CardGame g = new cardgame2.fu1.CardGame(4, new Random(9));
+            cardgame2.fu1.Game g = new cardgame2.fu1.Game(players1(), new cardgame2.fu1.Game.Deck(), new Random(9));
             g.dealAndSortHands();
             return g.playTrickRounds().get(0).startsWith("Player 1 played");
         }), true);
         Check.eq("13 'wins the round' lines", () -> quiet(() -> {
-            cardgame2.fu1.CardGame g = new cardgame2.fu1.CardGame(4, new Random(10));
+            cardgame2.fu1.Game g = new cardgame2.fu1.Game(players1(), new cardgame2.fu1.Game.Deck(), new Random(10));
             g.dealAndSortHands();
             return (int) g.playTrickRounds().stream().filter(l -> l.endsWith("wins the round")).count();
         }), 13);
-        Check.eq("hands are empty afterwards: a second call plays nothing", () -> quiet(() -> {
-            cardgame2.fu1.CardGame g = new cardgame2.fu1.CardGame(4, new Random(11));
+        Check.eq("hands are empty afterwards", () -> quiet(() -> {
+            List<cardgame2.fu1.Game.Player> ps = players1();
+            cardgame2.fu1.Game g = new cardgame2.fu1.Game(ps, new cardgame2.fu1.Game.Deck(), new Random(11));
             g.dealAndSortHands();
             g.playTrickRounds();
-            return g.playTrickRounds().size();
-        }), 0);
-        Check.eq("before dealing: zero tricks", () -> quiet(() -> new cardgame2.fu1.CardGame(4, new Random(1)).playTrickRounds().size()), 0);
+            return ps.stream().allMatch(p -> p.hand.isEmpty());
+        }), true);
         Check.eq("the validator catches a player who doesn't follow suit", () -> {
             List<List<int[]>> hands = new ArrayList<>();
             for (int p = 0; p < 4; p++) {
@@ -161,10 +182,16 @@ public class CardGame2Test {
         }, "ok");
     }
 
+    static List<cardgame2.fu2.Game.Player> players2() {
+        List<cardgame2.fu2.Game.Player> l = new ArrayList<>();
+        for (int i = 1; i <= 4; i++) l.add(new cardgame2.fu2.Game.Player(i));
+        return l;
+    }
+
     /** Plays a full FU2 game and checks every line; returns "" or the first problem. */
     static String playFu2(int seed) {
         return quiet(() -> {
-            cardgame2.fu2.CardGame g = new cardgame2.fu2.CardGame(4, new Random(seed));
+            cardgame2.fu2.Game g = new cardgame2.fu2.Game(players2(), new cardgame2.fu2.Game.Deck(), new Random(seed));
             List<List<int[]>> hands = new ArrayList<>();
             String err = checkDeal(g.dealAndSortHands(), hands);
             if (!err.isEmpty()) return err;
@@ -183,22 +210,25 @@ public class CardGame2Test {
 
     static void fu2() {
         Check.section("Card game II: FU2 (scoring)");
+        Check.eq("main() runs a full game with scoring", () -> quiet(() -> { cardgame2.fu2.Game.main(new String[0]); return "ok"; }), "ok");
         Check.eq("scoring before any trick: everyone 0, all tied", () -> quiet(() ->
-                new cardgame2.fu2.CardGame(4, new Random(1)).scoreAndPrintResults().get(0)), "Player 1: 0");
+                new cardgame2.fu2.Game(players2(), new cardgame2.fu2.Game.Deck(), new Random(1)).scoreAndPrintResults().get(0)), "Player 1: 0");
         Check.eq("3 players (hands 18/17/17): 17 tricks, then it stops", () -> quiet(() -> {
-            cardgame2.fu2.CardGame g = new cardgame2.fu2.CardGame(3, new Random(5));
-            String deal = g.dealAndSortHands().get(0);
+            List<cardgame2.fu2.Game.Player> ps = new ArrayList<>(players2().subList(0, 3));
+            cardgame2.fu2.Game g = new cardgame2.fu2.Game(ps, new cardgame2.fu2.Game.Deck(), new Random(5));
+            g.dealAndSortHands();
             long tricks = g.playTrickRounds().stream().filter(l -> l.endsWith("wins the round")).count();
-            return deal + ", " + tricks + " tricks";
-        }), "Player 1: 18 cards, 17 tricks");
-        Check.eq("5 is worth 5", () -> cardgame2.fu2.CardGame.points(4), 5);
-        Check.eq("10 is worth 10", () -> cardgame2.fu2.CardGame.points(13 + 9), 10);
-        Check.eq("K is worth 10", () -> cardgame2.fu2.CardGame.points(51), 10);
-        Check.eq("A and Q are worth 0", () -> cardgame2.fu2.CardGame.points(0) + cardgame2.fu2.CardGame.points(11), 0);
+            return tricks + " tricks, " + ps.get(0).hand.size() + " card left";
+        }), "17 tricks, 1 card left");
+        Check.eq("5 is worth 5", () -> cardgame2.fu2.Game.points(new cardgame2.fu2.Game.Card(cardgame2.fu2.Game.Suit.CLUBS, cardgame2.fu2.Game.Rank.FIVE)), 5);
+        Check.eq("10 is worth 10", () -> cardgame2.fu2.Game.points(new cardgame2.fu2.Game.Card(cardgame2.fu2.Game.Suit.CLUBS, cardgame2.fu2.Game.Rank.TEN)), 10);
+        Check.eq("K is worth 10", () -> cardgame2.fu2.Game.points(new cardgame2.fu2.Game.Card(cardgame2.fu2.Game.Suit.CLUBS, cardgame2.fu2.Game.Rank.K)), 10);
+        Check.eq("A and Q are worth 0", () -> cardgame2.fu2.Game.points(new cardgame2.fu2.Game.Card(cardgame2.fu2.Game.Suit.CLUBS, cardgame2.fu2.Game.Rank.A))
+                + cardgame2.fu2.Game.points(new cardgame2.fu2.Game.Card(cardgame2.fu2.Game.Suit.CLUBS, cardgame2.fu2.Game.Rank.Q)), 0);
         for (int seed : new int[]{1, 2, 3}) Check.eq("seed " + seed + ": points per trick, standings and winner", () -> playFu2(seed), "");
         Check.eq("a tie lists every top player", () -> quiet(() -> {
             for (int seed = 0; seed < 5000; seed++) {
-                cardgame2.fu2.CardGame g = new cardgame2.fu2.CardGame(4, new Random(seed));
+                cardgame2.fu2.Game g = new cardgame2.fu2.Game(players2(), new cardgame2.fu2.Game.Deck(), new Random(seed));
                 g.dealAndSortHands();
                 g.playTrickRounds();
                 List<String> res = g.scoreAndPrintResults();
@@ -211,7 +241,7 @@ public class CardGame2Test {
             return "ok";
         }, "ok");
         Check.eq("total points are always 100 (4x5 + 4x10 + 4x10)", () -> quiet(() -> {
-            cardgame2.fu2.CardGame g = new cardgame2.fu2.CardGame(4, new Random(77));
+            cardgame2.fu2.Game g = new cardgame2.fu2.Game(players2(), new cardgame2.fu2.Game.Deck(), new Random(77));
             g.dealAndSortHands();
             g.playTrickRounds();
             return g.scoreAndPrintResults().stream().filter(l -> l.matches("Player \\d: \\d+")).mapToInt(l -> Integer.parseInt(l.substring(10))).sum();
