@@ -3,29 +3,37 @@ package cardgame2.fu2;
 import java.util.*;
 
 public class Game {
-    final List<Player> players;
-    final Deck deck;
-    final Random random;
+    static final String[] SUITS = {"CLUBS", "DIAMONDS", "HEARTS", "SPADES"};   // index order = sort order
 
-    public Game(List<Player> players, Deck deck) { this(players, deck, new Random()); }
+    // A card is an int 0..51: suit = c / 13, rank = c % 13 (0 = A ... 12 = K). Int order = suit, then rank.
+    private final List<List<Integer>> hands = new ArrayList<>();     // hands.get(p) = Player p+1's cards
+    private final int[] scores;                                      // [FU2 NEW] points won so far
+    private final Random random;
+
+    public Game(int numPlayers) { this(numPlayers, new Random()); }
 
     /** A seeded Random makes a game reproducible (tests use this). */
-    public Game(List<Player> players, Deck deck, Random random) {
-        this.players = players;
-        this.deck = deck;
+    public Game(int numPlayers, Random random) {
+        for (int p = 0; p < numPlayers; p++) hands.add(new ArrayList<>());
+        scores = new int[numPlayers];
         this.random = random;
     }
 
     /** Shuffle, deal round-robin (13 each), sort every hand by suit then rank, print. Returns the printed lines. */
     public List<String> dealAndSortHands() {
-        deck.shuffle(random);
-        for (Player p : players) p.hand.clear();
-        for (int i = 0; i < deck.cards.size(); i++) players.get(i % players.size()).hand.add(deck.cards.get(i));
+        List<Integer> deck = new ArrayList<>();
+        for (int c = 0; c < 52; c++) deck.add(c);
+        Collections.shuffle(deck, random);
+        for (List<Integer> h : hands) h.clear();
+        for (int i = 0; i < deck.size(); i++) hands.get(i % hands.size()).add(deck.get(i));
         List<String> out = new ArrayList<>();
-        for (Player p : players) {
-            Collections.sort(p.hand);
-            out.add("Player " + p.id + ": " + p.hand.size() + " cards");
-            out.add("Player " + p.id + ": " + p.hand);
+        for (int p = 0; p < hands.size(); p++) {
+            List<Integer> h = hands.get(p);
+            Collections.sort(h);
+            List<String> shown = new ArrayList<>();
+            for (int c : h) shown.add(card(c));
+            out.add("Player " + (p + 1) + ": " + h.size() + " cards");
+            out.add("Player " + (p + 1) + ": " + shown);
         }
         return print(out);
     }
@@ -36,54 +44,56 @@ public class Game {
      */
     public List<String> playTrickRounds() {
         List<String> out = new ArrayList<>();
-        for (Player p : players) p.score = 0;                        // [FU2 NEW]
-        int starter = 0;                                             // any player may start; we use Player 1
+        Arrays.fill(scores, 0);                                      // [FU2 NEW]
+        int n = hands.size(), starter = 0;                           // any player may start; we use Player 1
         // Stop when anyone runs out: with 3 players the 52 cards deal 18/17/17, so hands can differ in size.
-        while (!players.isEmpty() && players.stream().noneMatch(p -> p.hand.isEmpty())) {
-            Suit led = null;
-            int winner = -1;
-            Card best = null;
+        while (n > 0 && hands.stream().noneMatch(List::isEmpty)) {
+            int led = -1, best = -1, winner = -1;                    // led = suit of the starter's card
             int points = 0;                                          // [FU2 NEW]
-            for (int k = 0; k < players.size(); k++) {
-                int p = (starter + k) % players.size();
-                Card c = play(players.get(p), led);
+            for (int k = 0; k < n; k++) {
+                int p = (starter + k) % n;
+                int c = play(hands.get(p), led);
                 points += points(c);                                 // [FU2 NEW]
-                if (led == null) led = c.suit;
-                out.add("Player " + players.get(p).id + " played " + c);
-                if (c.suit == led && (best == null || c.rank.compareTo(best.rank) > 0)) { best = c; winner = p; }
+                if (led == -1) led = c / 13;
+                out.add("Player " + (p + 1) + " played " + card(c));
+                if (c / 13 == led && c > best) { best = c; winner = p; }   // same suit: int order = rank order
             }
-            out.add("Player " + players.get(winner).id + " wins the round");
+            out.add("Player " + (winner + 1) + " wins the round");
             out.add("Round winner took " + points + " points");     // [FU2 NEW] right after each trick
-            players.get(winner).score += points;
+            scores[winner] += points;
             starter = winner;
         }
         return print(out);
     }
 
-    /** A random legal card: of the led suit if the player has one (led == null: the starter, anything). */
-    private Card play(Player p, Suit led) {
-        List<Card> legal = new ArrayList<>();
-        for (Card c : p.hand) if (c.suit == led) legal.add(c);
-        if (legal.isEmpty()) legal = p.hand;
-        Card c = legal.get(random.nextInt(legal.size()));
-        p.hand.remove(c);
+    /** A random legal card: of the led suit if the player has one (led == -1: the starter, anything). */
+    private int play(List<Integer> hand, int led) {
+        List<Integer> legal = new ArrayList<>();
+        for (int c : hand) if (c / 13 == led) legal.add(c);
+        if (legal.isEmpty()) legal = hand;
+        Integer c = legal.get(random.nextInt(legal.size()));
+        hand.remove(c);                                              // Integer: removes by value, not by index
         return c;
     }
 
     /** [FU2 NEW] Final standings and the winner(s), after playTrickRounds(). */
     public List<String> scoreAndPrintResults() {
         List<String> out = new ArrayList<>();
-        int max = players.stream().mapToInt(p -> p.score).max().orElse(0);   // before playTrickRounds(): all 0
-        for (Player p : players) out.add("Player " + p.id + ": " + p.score);
-        for (Player p : players)
-            if (p.score == max) out.add("Player " + p.id + " has the highest points");   // ties: all of them
+        int max = Arrays.stream(scores).max().orElse(0);            // before playTrickRounds(): all 0
+        for (int p = 0; p < scores.length; p++) out.add("Player " + (p + 1) + ": " + scores[p]);
+        for (int p = 0; p < scores.length; p++)
+            if (scores[p] == max) out.add("Player " + (p + 1) + " has the highest points");   // ties: all of them
         return print(out);
     }
 
     /** [FU2 NEW] 5 -> 5, 10 -> 10, K -> 10, others 0. */
-    public static int points(Card c) {
-        return c.rank == Rank.FIVE ? 5 : c.rank == Rank.TEN || c.rank == Rank.K ? 10 : 0;
+    public static int points(int c) {
+        int rank = c % 13 + 1;                                       // 1..13
+        return rank == 5 ? 5 : rank == 10 || rank == 13 ? 10 : 0;
     }
+
+    /** 0 -> "{1:CLUBS}" (ace of clubs); 51 -> "{13:SPADES}" (king of spades). */
+    public static String card(int c) { return "{" + (c % 13 + 1) + ":" + SUITS[c / 13] + "}"; }
 
     static List<String> print(List<String> lines) {
         for (String l : lines) System.out.println(l);

@@ -1,6 +1,6 @@
 # Design Card Game II
 
-A standard 52-card deck and four players. Design `Card` / `Suit` / `Rank` / `Deck` / `Player` / `Game` and implement
+A standard 52-card deck and four players. Write a single `Game` class and implement
 dealing, trick play and scoring. Cards print as `{rank value:SUIT}`, e.g. `{1:CLUBS}` = ace of clubs,
 `{13:SPADES}` = king of spades.
 
@@ -13,24 +13,24 @@ dealing, trick play and scoring. Cards print as `{rank value:SUIT}`, e.g. `{1:CL
 ## base: shuffle, deal, sort, print
 
 ### Thought process
-1. Model the domain with **enums** so ordering comes for free:
-   - `Suit { CLUBS, DIAMONDS, HEARTS, SPADES }`: declaration order = sort order.
-   - `Rank { A, TWO, ..., TEN, J, Q, K }`: `A < 2 < ... < K`; `value()` = `ordinal() + 1` (1..13), used for printing.
-2. `Card implements Comparable<Card>`: `compareTo` compares suit first, then rank (both via enum `compareTo`), so a
-   hand sorts with plain `Collections.sort`. `toString()` = `"{" + rank.value() + ":" + suit + "}"`.
-3. `Deck`: constructor builds all 52 cards (`for Suit, for Rank`) in an `ArrayList`; `shuffle(Random)` calls
-   `Collections.shuffle(cards, random)`.
-4. `Player`: `id` and `List<Card> hand`.
-5. `Game.dealAndSortHands()`:
-   - `deck.shuffle(random)`, clear every hand (so calling it twice re-deals instead of appending);
-   - deal round-robin: card `i` goes to `players.get(i % players.size())`;
+1. Everything lives in one `Game` class (same style as Card Game III). A card is a plain **int 0..51**:
+   `suit = c / 13` (index into `SUITS = {CLUBS, DIAMONDS, HEARTS, SPADES}`), `rank = c % 13` (0 = A ... 12 = K).
+   Because the suit is the high "digit", **int order = suit first, then rank**, so a hand sorts with plain
+   `Collections.sort` and no comparator.
+2. `card(c)` (static) formats it: `"{" + (c % 13 + 1) + ":" + SUITS[c / 13] + "}"`, so `0` -> `{1:CLUBS}`,
+   `51` -> `{13:SPADES}`.
+3. State: `List<List<Integer>> hands` (`hands.get(p)` = Player `p+1`) and a `Random`.
+   Constructors: `Game(numPlayers)` and `Game(numPlayers, Random)`.
+4. `dealAndSortHands()`:
+   - build the deck `0..51` in an `ArrayList`, `Collections.shuffle(deck, random)`, clear every hand (so calling it
+     twice re-deals instead of appending);
+   - deal round-robin: card `i` goes to `hands.get(i % hands.size())`;
    - sort each hand and emit two lines per player: `"Player X: 13 cards"` and `"Player X: [..]"`;
    - `print(out)` writes the lines to stdout **and returns them**.
-6. Testability: the constructor `Game(players, deck, Random)` takes a `Random`; a fixed seed reproduces the same game.
-   The default constructor uses `new Random()`.
+5. Testability: `Game(numPlayers, Random)` takes a `Random`; a fixed seed reproduces the same game.
 
 ### Example
-`new Game(players 1..4, new Deck(), new Random(1)).dealAndSortHands()` (run output, first player):
+`new Game(4, new Random(1)).dealAndSortHands()` (run output, first player):
 
 ```
 Player 1: 13 cards
@@ -50,16 +50,17 @@ Let `N` = 52 cards, `P` = 4 players (`N / P` = 13 cards per hand).
 ## FU1: play 13 tricks
 
 ### Thought process
-1. State per trick (in `playTrickRounds()`): `starter` (index, starts at 0 = Player 1), `led` suit (`null` until the
+1. State per trick (in `playTrickRounds()`): `starter` (index, starts at 0 = Player 1), `led` suit (`-1` until the
    first card), current `best` card and `winner` index.
-2. Each trick: for `k = 0..P-1`, player `p = (starter + k) % P` (clockwise) calls `play(player, led)`:
-   - collect `legal` = cards in hand of the `led` suit; if empty (or `led == null` for the starter, since no card has
-     suit `null`), `legal` = the whole hand;
-   - pick `legal.get(random.nextInt(legal.size()))`, remove it from the hand, return it.
-3. The first card sets `led`. A card can only win if it is of the led suit and its rank is higher than `best`
-   (enum order, so A is lowest). The starter's card is always of the led suit, so a winner always exists.
+2. Each trick: for `k = 0..P-1`, player `p = (starter + k) % P` (clockwise) calls `play(hands.get(p), led)`:
+   - collect `legal` = cards in hand with `c / 13 == led`; if empty (or `led == -1` for the starter, since no card
+     has suit `-1`), `legal` = the whole hand;
+   - pick `legal.get(random.nextInt(legal.size()))` as an `Integer`, remove it from the hand **by value**
+     (`hand.remove(Integer)`, not `remove(int index)`), return it.
+3. The first card sets `led`. A card can only win if it is of the led suit and `c > best`: within one suit the int
+   order is the rank order (A lowest). The starter's card is always of the led suit, so a winner always exists.
 4. Emit `"Player X played {..}"` per card and `"Player X wins the round"`; the winner becomes the next `starter`.
-5. Loop while every player still has a card (`players.stream().noneMatch(p -> p.hand.isEmpty())`): with 4 players
+5. Loop while every player still has a card (`hands.stream().noneMatch(List::isEmpty)`): with 4 players
    that is 13 tricks; with uneven hands (3 players) it stops when the shortest hand runs out.
 6. Validation in tests: an independent checker replays the output against the dealt hands and fails if a player plays
    out of turn, plays a card they don't hold, doesn't follow suit while holding it, or the winner line is wrong
@@ -85,13 +86,13 @@ the off-suit ace cannot win.
 ## FU2: scoring
 
 ### Thought process
-1. `points(Card)` (static): `FIVE -> 5`, `TEN -> 10`, `K -> 10`, everything else 0. The whole deck is worth
+1. `points(c)` (static): with `rank = c % 13 + 1`, `5 -> 5`, `10 -> 10`, `13 (K) -> 10`, everything else 0. The whole deck is worth
    4*5 + 4*10 + 4*10 = **100**.
-2. Each `Player` gets an `int score` field (no separate map: output walks `players`, so it is in player order).
-   At the start of `playTrickRounds()` every player is set to 0.
+2. One `int[] scores` (index = player), so output walks it in player order.
+   At the start of `playTrickRounds()` it is reset to 0 (`Arrays.fill`).
 3. Per trick: sum `points(c)` of all four cards into `points`; after `"Player X wins the round"` immediately emit
-   `"Round winner took <points> points"`; `players.get(winner).score += points`.
-4. `scoreAndPrintResults()`: `max` = `players.stream().mapToInt(p -> p.score).max().orElse(0)`; emit `"Player X: <score>"` for every player, then
+   `"Round winner took <points> points"`; `scores[winner] += points`.
+4. `scoreAndPrintResults()`: `max` = `Arrays.stream(scores).max().orElse(0)`; emit `"Player X: <score>"` for every player, then
    `"Player X has the highest points"` for **every** player whose score equals `max` (ties list all).
 5. Tests verify per-trick points, totals summing to 100, the exact standings lines and a real tie (searched over
    seeds), over 300 random games.
@@ -118,15 +119,16 @@ Player 3 has the highest points
 - Space: O(1) extra (one int per player), plus O(N) output lines.
 
 ## Talking points
-- **Enum declaration order as sort order** removes custom comparators; `Rank.value()` decouples display (1..13) from
-  ordering.
+- **Int encoding `suit * 13 + rank`** makes the natural int order equal the sort order (suit, then rank), so no
+  comparator is needed; `card(c)` decouples display (1..13) from storage (0..12).
 - **Inject `Random`** and **return the printed lines** instead of only printing: both make a randomized game
   deterministic and testable. The tests validate rules (follow suit, winner, points) rather than exact outputs.
-- Separation of concerns: `Card`/`Deck`/`Player` hold data, `Game` holds rules; a `Strategy` interface for choosing a
+- One class keeps the interview answer short. If asked to "design" it, split out `Card` (with `Suit`/`Rank` enums),
+  `Deck` and `Player` for data and keep the rules in `Game`; a `Strategy` interface for choosing a
   card would let you swap random play for a smarter bot.
-- Optimization (not needed for 52 cards): keep each hand as `EnumMap<Suit, List<Card>>` so finding legal cards is
+- Optimization (not needed for 52 cards): keep each hand as one list per suit (`List<Integer>[4]`) so finding legal cards is
   O(1) and removal is cheap.
 - Edge cases: tricks continue only while **every** player still has a card, so uneven hands (3 players: 18/17/17)
   stop after 17 tricks instead of asking an empty hand to play. `scoreAndPrintResults()` before `playTrickRounds()`
-  reports everyone at 0 (all tied): scores start at 0, and `orElse(0)` covers an empty player list. Both are tested;
+  reports everyone at 0 (all tied): scores start at 0, and `orElse(0)` covers zero players. Both are tested;
   `playTrickRounds()` before dealing plays zero tricks.
