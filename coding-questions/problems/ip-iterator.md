@@ -103,33 +103,38 @@ Host bits cleared: `("192.168.1.77/24", 100)` → network `192.168.1.0`, last `.
 ## FU3: IPv6 (128-bit) with a step
 
 ### Thought process
-1. 128 bits do not fit in a `long`, so use `BigInteger` (`MAX = BigInteger.TWO.pow(128) - 1`). (Alternative: two `long`s, high/low, with
-   manual unsigned carry — faster but more error-prone.)
-2. **Parse:** the format is 8 segments × 4 hex digits, so `startIp.replace(".", "")` is a 32-hex-digit number →
-   `new BigInteger(hex, 16)`.
-3. **Format:** `String.format("%032x", cur)` pads to 32 lowercase hex digits; insert a `.` every 4 characters.
-4. `hasNext()` = `cur.compareTo(MAX) <= 0`; `next()` formats, then `cur = cur.add(step)`.
-5. **Assumption:** each input segment has exactly 4 hex digits (zero-padded), as in the problem. A compressed form
-   (`0.0.1` or `::`) would need per-segment parsing.
+1. 128 bits do not fit in a `long`. Instead of one big number, keep the address as **8 numbers**: `int[] seg`,
+   one per segment, each 0..65535. That is an 8-digit number in **base 65536**, the same idea as IPv4 being base 256,
+   just kept as separate digits. (Alternatives: `BigInteger`, or two `long`s with unsigned compare and manual carry.)
+2. **Parse:** split on `.`, `seg[i] = Integer.parseInt(part, 16)` (`"00ff"` -> 255).
+3. **Format:** `String.format("%04x", seg[i])` pads each segment to 4 lowercase hex digits; join with `.`.
+4. **Step = column addition on paper:** start at the rightmost segment with `carry = step`;
+   `sum = seg[i] + carry`, keep `sum % 65536` in the segment, move `sum / 65536` one segment left; stop when the
+   carry is 0. `carry` and `sum` are `long`s, so `65535 + Integer.MAX_VALUE` can't overflow.
+5. **End:** a carry left over after the leftmost segment means the next address is past `ffff.(×8)`, so set
+   `done = true`. `hasNext()` = `!done`. No `MAX` constant needed.
+6. **Assumption:** each input segment has exactly 4 hex digits (zero-padded), as in the problem. A compressed form
+   (`::`) would need extra parsing.
 
 ### Example
 `new IPv6Iterator("0000.0000.0000.0000.0000.0000.0000.ffff", 1)`:
 
-| `next()` # | `cur` (hex) | Output |
+| `next()` # | Output | Addition after it |
 |---|---|---|
-| 1 | `0x...0000ffff` | `0000.0000.0000.0000.0000.0000.0000.ffff` |
-| 2 | `0x...00010000` (carry by `add`) | `0000.0000.0000.0000.0000.0000.0001.0000` |
+| 1 | `0000.0000.0000.0000.0000.0000.0000.ffff` | seg[7]: 65535 + 1 = 65536 -> keep 0, carry 1; seg[6]: 0 + 1 = 1, carry 0 |
+| 2 | `0000.0000.0000.0000.0000.0000.0001.0000` | seg[7]: 0 + 1 = 1, carry 0 |
 
-Problem example: `ffff.(×7).fffd`, step 1 → `...fffd`, `...fffe`, `...ffff`, then `cur = 2¹²⁸ > MAX` → done.
+Problem example: `ffff.(×7).fffd`, step 1 → `...fffd`, `...fffe`, `...ffff`; adding 1 to `ffff.(×8)` carries
+through all 8 segments and out of the leftmost one → `done`.
 
 ### Complexity
-- Time: constructor O(L) (L ≤ 39 chars); `hasNext` O(1); `next` O(1) — fixed 128-bit `BigInteger` add and
-  32-character formatting.
-- Space: O(1).
+- Time: constructor O(L) (L ≤ 39 chars); `hasNext` O(1); `next` O(1): at most 8 segments to add, 8 to format.
+- Space: O(1) (8 ints).
 
 ## Talking points
 - Treat addresses as integers; do arithmetic on numbers and convert only at the boundary (parse / format).
-- Use a wider type than the address (`long` for IPv4, `BigInteger` for IPv6) so stepping past either end is just a
+- Never let the address overflow: IPv4 uses a wider type (`long`), IPv6 detects a carry out of the top segment, so
+  stepping past either end is just
   failed comparison, never an overflow — critical when `step` is close to `Integer.MAX_VALUE`.
 - Pitfalls: compute the `/0` block size (2³² addresses) in a `long`, not an `int`; the bitmask
   version (`mask = (MAX << (32 - n)) & MAX`, `cur = ip & mask`, `last = cur | ~mask & MAX`) is equivalent but has
@@ -138,4 +143,6 @@ Problem example: `ffff.(×7).fffd`, step 1 → `...fffd`, `...fffe`, `...ffff`, 
   pitfalls entirely (`1 << 32 == 1` for an `int`, `>>>` vs `>>`).
 - Every `next()` throws `NoSuchElementException` when `!hasNext()` (all four iterator kinds, tested), instead of
   returning a wrapped or out-of-range address; implementing `java.util.Iterator<String>` is then a one-line change.
-- IPv6 without `BigInteger`: keep `hi`/`lo` longs and use `Long.compareUnsigned` / carry when `lo + step` wraps.
+- IPv6 alternatives: `BigInteger` (`new BigInteger(hex, 16)`, `add`, `compareTo(MAX)`) is shortest if you know the API;
+  two `long`s (`hi`/`lo`) need `Long.compareUnsigned` and a carry when `lo + step` wraps. The 8-segment array needs
+  neither: just `%` and `/`.
