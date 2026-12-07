@@ -43,6 +43,7 @@ public class AllTests {
         SUITES.put("Rectangle count", rectcount.RectCountTest::run);
         SUITES.put("Cloud storage", cloudstorage.CloudStorageTest::run);
         SUITES.put("Cluster aggregation", clusteraggregation.ClusterAggregationTest::run);
+        SUITES.put("In-memory SQL", inmemorysql.InMemorySQLTest::run);
     }
 
     public static void main(String[] args) throws Exception {
