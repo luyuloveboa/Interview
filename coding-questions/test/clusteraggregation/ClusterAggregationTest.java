@@ -136,9 +136,13 @@ public class ClusterAggregationTest {
             }
             return "ok";
         }, "ok");
-        Check.eq("1000-deep chain (the given harness recurses once per hop)", () -> {
-            Tree t = randomTree(new Random(2), 1000, true);
-            return syncRun(t, "count", "topology").equals(List.of("1000", t.topology()));
+        Check.eq("n = 10^4, one long chain, given synchronous harness (no StackOverflowError)", () -> {
+            Tree t = randomTree(new Random(2), 10_000, true);
+            return syncRun(t, "count", "topology").equals(List.of("10000", t.topology()));
+        }, true);
+        Check.eq("n = 10^4, random tree, given synchronous harness", () -> {
+            Tree t = randomTree(new Random(3), 10_000, false);
+            return syncRun(t, "count", "topology").equals(List.of("10000", t.topology()));
         }, true);
     }
 

@@ -3,7 +3,7 @@ package clusteraggregation.base;
 import java.util.*;
 
 /**
- * Protocol (all messages go through cluster.sendAsyncMessage):
+ * Protocol (all messages go through cluster.sendAsyncMessage, via send() below):
  *   "count"        parent -> child   request: count your subtree
  *   "count:N"      child  -> parent  reply: my subtree has N nodes
  *   "topology"     parent -> child   request: describe your subtree
@@ -21,6 +21,12 @@ class Node {
     private int countTotal;                                          // 1 (me) + child replies so far
     private final Map<Integer, String> topologyParts = new HashMap<>();   // child id -> its subtree string
 
+    // The given sendAsyncMessage delivers synchronously (it calls receiveMessage right away), so sending from inside
+    // receiveMessage nests one call per hop: a 10^4-deep chain overflows the stack. Instead, queue every send here;
+    // only the outermost send delivers, in a loop, so the stack depth stays constant. (Single-threaded harness.)
+    private static final Deque<Runnable> outbox = new ArrayDeque<>();
+    private static boolean delivering = false;
+
     public Node(int id, int parentId, List<Integer> childIds, Cluster cluster) {
         this.id = id;
         this.parentId = parentId;
@@ -34,14 +40,14 @@ class Node {
             // Set the state BEFORE sending: delivery may be immediate, so replies can arrive inside the loop.
             countTotal = 1;
             countPending = childIds.size();
-            for (int c : childIds) cluster.sendAsyncMessage(c, "count", id);
+            for (int c : childIds) send(c, "count");
             if (childIds.isEmpty()) finishCount();                   // not "countPending == 0": that would finish twice
         } else if (message.startsWith("count:")) {                   // a child's subtree size
             countTotal += Integer.parseInt(message.substring("count:".length()));
             if (--countPending == 0) finishCount();
         } else if (message.equals("topology")) {
             topologyParts.clear();
-            for (int c : childIds) cluster.sendAsyncMessage(c, "topology", id);
+            for (int c : childIds) send(c, "topology");
             if (childIds.isEmpty()) finishTopology();
         } else if (message.startsWith("topology:")) {                // a child's subtree string
             topologyParts.put(fromId, message.substring("topology:".length()));
@@ -51,7 +57,7 @@ class Node {
 
     private void finishCount() {
         if (parentId == -1) System.out.println(countTotal);
-        else cluster.sendAsyncMessage(parentId, "count:" + countTotal, id);
+        else send(parentId, "count:" + countTotal);
     }
 
     /** Replies can arrive in any order, so build the string in childIds order from the map. */
@@ -63,7 +69,19 @@ class Node {
             sb.append(')');
         }
         if (parentId == -1) System.out.println(sb);
-        else cluster.sendAsyncMessage(parentId, "topology:" + sb, id);
+        else send(parentId, "topology:" + sb);
+    }
+
+    /** Queue the message; if no delivery loop is running yet, run one until the queue is empty. */
+    private void send(int targetId, String message) {
+        outbox.add(() -> cluster.sendAsyncMessage(targetId, message, id));
+        if (delivering) return;                                      // the outer loop will deliver it
+        delivering = true;
+        try {
+            while (!outbox.isEmpty()) outbox.poll().run();
+        } finally {
+            delivering = false;
+        }
     }
 }
 
