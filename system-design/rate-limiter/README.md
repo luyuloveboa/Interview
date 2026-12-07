@@ -1,6 +1,6 @@
 # Rate Limiter · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/7QA1mrtexgPLAe8X65s832 · PDF: [rate-limiter.pdf](rate-limiter.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/EvnmkJJkZxF9RGitMok2Lb · PDF: [rate-limiter.pdf](rate-limiter.pdf)
 
 > Part 2 · Design: token buckets in a sharded Redis, checked at the API gateway
 
@@ -32,7 +32,7 @@ Out of scope: complex querying or analytics on rate limit data, long-term persis
 
 **Below the line**
 
-- PUT /rules/{id} {scope, limit, window, burst, fail_mode, overrides [{client key, limit}]} (ops only, DD4)
+- Admin CLI: ratelimit rules publish rules.yaml (scope, limit, window, burst, fail_mode, overrides per client key) (ops only, DD4)
 
 Auth: clients send an API key or a user token; the IP comes from our load balancer
 
@@ -46,6 +46,7 @@ Auth: clients send an API key or a user token; the IP comes from our load balanc
 **Used by the deep dives**
 
 - **bucket** (Redis): key = {client key}:rule_id, braces = Redis hash tag → tokens, last_refill; expires when idle
+- **rule set** (Redis, DD4): rules:v{n} = the whole rule set as one blob; rules:current = n
 
 ## Part 2 · Design, step by step
 
@@ -83,43 +84,44 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** a limit must hold across all gateway instances, and bursts at window edges must be bounded
 
-**Options:**
-
-- Fixed window counter: simplest, but 2× bursts at the boundary
-- Sliding window log (a timestamp per request): exact, but stores every request
-- Sliding window counter (weighted current + previous window): close to exact, two numbers per client
-- Token bucket (chosen): capacity = the rule's burst (e.g. 20), refilled at limit / window. A client gets at most burst at once and burst + limit in any window (120 for 100/min). Where "never more than 100 in any 60 s" is required, the sliding window log is used instead (the counter is only approximate)
+**Options:** fixed window (2× bursts at the boundary); sliding window log (exact, stores every request); sliding window counter (weighted current + previous window, close to exact); token bucket (chosen): capacity = the rule's burst (e.g. 20), refilled at limit / window, so at most burst + limit in any window
 
 **Added:** Redis, holding one bucket per (rule, client key)
 
-- Keys are hash-tagged by client ({user:123}:r7), so all of one client's buckets sit on one shard and one Lua script checks them together: refill by elapsed time, take a token from each only if all allow. The script is atomic, so two gateways can't both take the last token
-- A request touches one shard per key it's limited on (user, API key and IP): up to three, called in parallel; a token taken by one before the other says no isn't refunded (slightly strict, acceptable)
+- Keys are hash-tagged by client ({user:123}:r7), so one client's buckets sit on one shard and one Lua script checks them together: refill by elapsed time, take a token from each only if all allow. Atomic, so two gateways can't both take the last token
+- A request touches one shard per key it's limited on (user, API key, IP): up to three, called in parallel; a token taken before another says no isn't refunded (slightly strict, fine)
 - Time comes from Redis (TIME) inside the script, so gateway clock skew doesn't matter
-- Idle buckets expire (TTL = time to refill completely). \~300M active keys (users, IPs, API keys × rules) × \~200 B ≈ 60 GB
+- Idle buckets expire (TTL = time to refill completely)
 
-**Why Redis:** in memory, sub-millisecond, atomic scripts; a database round trip per request would break the 10 ms budget
+**Size:** \~300M active keys (users, IPs, API keys × rules) × \~200 B ≈ 60 GB
+
+**Trade-off:** I chose a token bucket in Redis because it's two numbers per key, allows natural bursts and one Lua script keeps it atomic. A sliding window log is better when a contract says "never more than 100 in any 60 s"; I'd use it for those few rules only.
 
 **When things fail:** a slow Redis call → time out after \~5 ms and apply the rule's failure mode (DD3)
 
-### Step 2 · DD2 1M requests/s: shard Redis, handle hot keys
+**In the interview:** "I keep a token bucket per rule and client in Redis, hash-tagged by client so one atomic Lua script checks all of a client's rules on one shard, using Redis time to avoid clock skew."
 
-![Step 2 · DD2 1M requests/s: shard Redis, handle hot keys](diagrams/step-2.png)
+### Step 2 · DD2 1M requests/s: shard Redis, deny cache
+
+![Step 2 · DD2 1M requests/s: shard Redis, deny cache](diagrams/step-2.png)
 
 #### DD2 · Scale to 1M requests/s
 
-**Problem:** \~1M requests/s, each touching 1–2 shards → \~2M scripted calls/s; one Redis node handles \~50k scripted calls/s
+**Problem:** \~1M requests/s, each touching 1–3 shards (\~2 on average) → \~2M scripted calls/s; one Redis node handles \~50k scripted calls/s
 
-**Changed:** Redis Cluster, sharded by client hash tag; gateways keep a local deny cache; hot keys take tokens in batches
+**Changed:** Redis Cluster, sharded by client hash tag; gateways keep a local deny cache
 
-- Keys spread over 16,384 hash slots on \~60 primaries (\~35k calls/s each, \~65% load, room for hot keys and failovers); adding shards moves slots, not data by hand
+- Keys spread over 16,384 hash slots on \~60 primaries (\~35k calls/s each, \~65% load, headroom for busy keys and failovers); adding shards moves slots
 - Gateways keep pooled connections to every shard: one parallel call per shard, < 1 ms inside the region
-- Abusive keys: after a 429, the gateway caches "blocked until Retry-After" for that (rule, client key) and rejects requests matching that rule locally, without calling Redis
-- Busy legitimate keys (a partner API key, a large office behind one IP): the Lua reply flags a key as hot once its shard sees it above \~1k calls/s, so detection works however many gateways share the traffic. Gateways then batch per (rule, client key): each call takes up to b tokens, b = min(10, \~1 s of that rule's refill ÷ active gateways); rules where b < 2 (10 posts/min) stay one token per call. Unused batch tokens expire after \~1 s, so the cost is slight under-admission (at most N × b tokens parked on gateways), never more than the limit. A request skips Redis only when every matching rule has local batch tokens (or a deny-cache entry); otherwise one script takes b tokens for hot rules and 1 for the rest, all or nothing
-- Regions: each region has its own gateways and Redis Cluster. Users are routed to a home region, so their buckets live in one place; API keys get a home region the same way (stored on the key record). IP limits are enforced per region: an IP is local to a region anyway, so the NFR's "across all gateways" means within its region for IPs
+- Deny cache: after a 429, the gateway caches "blocked until Retry-After" for that (rule, client key) and rejects matching requests locally, so abusive hot keys never reach Redis
+- Busy legitimate keys (a partner API key) are one key among \~35k calls/s per shard; if one ever dominates a shard, gateways could take tokens in small batches (only if asked)
+- Regions: each region has its own gateways and Redis Cluster; users and API keys have a home region, so their buckets live in one place; IP limits are per region
 
-**Why Redis Cluster:** it routes keys to slots and rebalances itself; the client library knows the slot map
+**Trade-off:** I chose Redis Cluster plus a deny cache because sharding by client spreads load evenly and the abusers who create hot keys are exactly the ones the deny cache absorbs. Local token batches are better when legitimate single keys reach \~10k+ checks/s; I'd add them then.
 
-**When things fail:** one shard overloaded → only its keys slow down; the deny cache and token batches shed load first
+**When things fail:** one shard overloaded → only its keys slow down; the deny cache sheds abusive load first
+
+**In the interview:** "Two million checks a second is about 60 Redis Cluster shards, keyed by client. After a 429 the gateway caches the block until Retry-After, so the noisiest clients stop hitting Redis at all."
 
 ### Step 3 · DD3 High availability: replicas, fail open or closed
 
@@ -129,16 +131,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** the limiter sits in front of every request; if Redis is down, the API must not go down with it
 
-**Changed:** each shard gets a replica with automatic failover; each rule has a failure mode; the load balancer sends each client key to a preferred pair of gateways
+**Changed:** each shard gets a replica with automatic failover; each rule has a failure mode
 
-- Each primary has a replica in another zone. Redis Cluster promotes it after its node timeout plus an election (\~10–20 s unless tuned); the circuit breaker and local limiter below cover that gap. Asynchronous replication may lose a few seconds of counts, which is fine
-- Fail open (most rules): if Redis doesn't answer within \~5 ms, use a local in-memory bucket per gateway. For this, the L7 load balancer (in front of the gateways, not drawn) now hashes each request on its primary client key (user_id or API key from the token; the IP for anonymous traffic) to a preferred pair of gateways, spilling elsewhere only on overload. The pair splits the key's traffic evenly, and each runs half of each rule on that key: refill limit / 2 per window, capacity burst / 2 rounded up to at least 1 token (so limit = 1 still admits a request), so a client stays at about its limit, at most 2× for tiny limits, however many gateways there are; rules on other keys (an IP rule for logged-in traffic) fall back to their full limit per gateway (loose: one IP's logged-in traffic lands only on its users' gateway pairs, so limit / N would reject shared NATs; during an outage that IP can reach its limit × the number of gateway pairs its users hash to, usually a few, accepted for minutes; many accounts behind one IP stay bounded by each account's own rules), while per-user rules still hold a botnet with valid tokens; hot keys that spill can exceed their limit during an outage
-- Fail closed (sensitive endpoints such as login and password reset): reject with 503, because a brute-force attack costs more than a short outage there
+- Each primary has a replica in another zone; Redis Cluster promotes it in \~10–20 s. Async replication may lose a few seconds of counts, which is fine
+- Fail open (most rules): if Redis doesn't answer within \~5 ms, allow the request and count it in a "limiter_fail_open" metric that alerts; the deny cache still blocks known abusers
+- Fail closed (login, password reset, other sensitive endpoints): reject with 503, because brute force costs more than a short outage there
 - A circuit breaker stops calling a dead shard for a few seconds, so timeouts don't pile up
 
-**Why this split:** for a social API, staying up matters more than exact counts, except where abuse is expensive
+**Trade-off:** I chose fail open with a metric because outages last seconds, the backends have their own capacity limits, and a social API must stay up. Local per-gateway buckets during outages are better when backends can't absorb even a minute of unlimited traffic; I'd add them if fail-open incidents hurt them.
 
-**When things fail:** a whole region's Redis down → that region's gateways run on local buckets until it recovers
+**When things fail:** a whole region's Redis down → that region fails open (closed for sensitive endpoints) until it recovers, with an alert
+
+**In the interview:** "Each shard has a replica with auto failover. If Redis times out at 5 ms I fail open and emit a metric, except login and password reset, which fail closed because brute force costs more."
 
 ### Step 4 · DD4 Change rules without a redeploy
 
@@ -148,14 +152,16 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** limits change often (new endpoints, abuse responses, paid tiers); a redeploy per change is too slow
 
-**Added:** Rules service and Rules DB; gateways keep the rules in memory
+**Added:** a versioned rule set in the existing Redis, published by an admin CLI; gateways keep the rules in memory
 
-- Ops edit rules through the Rules service, which validates them and stores versioned rules in the Rules DB (Postgres)
-- Each gateway holds a long poll to the Rules service with the rule-set version it has; the call returns as soon as a newer version exists, and gateways also re-fetch every \~30 s as a backup. New rules apply within seconds
+- Rule files live in git; the admin CLI validates them and writes the whole set as rules:v{n}, then sets rules:current = n
+- Every gateway reads rules:current every \~30 s and loads the blob when it changes; a few thousand tiny reads per minute cost Redis nothing
 - All matching rules apply, each with its own bucket: an endpoint rule (10 posts/min) stacks with the global per-user rule (100 requests/min)
-- A changed rule keeps existing buckets, clamped to the new capacity; the new refill rate applies from the next check
-- Tiers come from the API-key record or the user's token, cached for a few minutes, so an upgrade takes effect within that window
+- A changed rule keeps existing buckets, clamped to the new capacity; rollback = set rules:current back
+- Tiers come from the API-key record or the user's token, cached for a few minutes
 
-**Why push and cache:** rules are read on every request but change rarely; a lookup per request would add latency
+**Trade-off:** I chose a polled blob in Redis because rules are small, change a few times a day and \~30 s to apply is fine. A Rules service with a DB and push (long poll) is better when many teams edit rules through a UI with audit and approvals; I'd add it then.
 
-**When things fail:** Rules service down → gateways keep the last rules they have; only changes wait
+**When things fail:** Redis unreachable → gateways keep the last rules they loaded; only changes wait
+
+**In the interview:** "Rules are one versioned blob in the Redis we already have. Ops publish with a CLI from git, gateways re-read the version every 30 seconds and keep the rules in memory."
