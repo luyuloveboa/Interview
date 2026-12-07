@@ -4,7 +4,7 @@ import java.math.BigInteger;
 
 /** [FU3 NEW] 128-bit addresses "hhhh.hhhh.(x8)", upward by `step`; 128 bits needs BigInteger. */
 public class IPv6Iterator {
-    static final BigInteger MAX = BigInteger.ONE.shiftLeft(128).subtract(BigInteger.ONE);
+    static final BigInteger MAX = BigInteger.TWO.pow(128).subtract(BigInteger.ONE);   // ffff.ffff. ... .ffff
     private final BigInteger step;
     private BigInteger cur;
 

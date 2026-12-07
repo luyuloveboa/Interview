@@ -18,13 +18,14 @@ Each version's directory contains all earlier classes unchanged (`src/ipiterator
 ### Thought process
 1. **Naive:** keep four octets and increment the last one with manual carry (255 → 0, carry left). It works but the
    carry logic is fiddly and gets worse with steps and blocks.
-2. **Key observation:** an IPv4 address *is* a 32-bit unsigned integer. Convert once, iterate on the integer, format
+2. **Key observation:** an IPv4 address *is* a number: a 4-digit number in **base 256** (each octet is one digit). Convert once, iterate on the integer, format
    on output. Java `int` is signed, so store it in a `long` — then going past `2³² − 1` is just a bigger number, not an
    overflow, and `hasNext()` becomes a simple comparison.
 3. **Design** (`IPv4Iterator`):
-   - `MAX = (1L << 32) - 1` (= 255.255.255.255), field `long cur`.
-   - `parse(ip)`: for each octet `v = (v << 8) | Integer.parseInt(part)`.
-   - `format(v)`: `(v >>> 24 & 255) + "." + (v >>> 16 & 255) + "." + (v >>> 8 & 255) + "." + (v & 255)`.
+   - `MAX = 256L * 256 * 256 * 256 - 1` (= 4294967295 = 255.255.255.255), field `long cur`.
+   - `parse(ip)`: like reading decimal digits (`"123"` = `(1*10 + 2)*10 + 3`): for each octet `v = v * 256 + octet`.
+   - `format(v)`: the reverse, peeling digits off the right: `v % 256` is the last octet, `v /= 256` drops it;
+     repeat 4 times and join with `.`. No bit operations needed (they would be `<< 8`, `>>> 8`, `& 255`).
    - `hasNext()` = `cur <= MAX`; `next()` = `format(cur++)`.
 4. **Edge cases:** input octets with leading zeros (`"010.000.000.009"`) parse fine and are printed as `10.0.0.9`;
    octets ≥ 128 are fine because of the `long`; starting at `255.255.255.255` yields exactly one address.
@@ -75,8 +76,8 @@ Problem example: `("10.0.0.5", 2)` → `10.0.0.5`, `10.0.0.3`, `10.0.0.1`, ...
 
 ### Thought process
 1. `"a.b.c.d/n"` means: the first n bits are the network; the block is every address sharing those bits.
-2. **Think in blocks, not bitmasks:** the block has `size = 1L << (32 - n)` addresses and starts at a multiple of
-   `size`. `size` is a `long`, so `/0` (2³² addresses) needs no special case.
+2. **Think in blocks, not bitmasks:** the block has `size = 2^(32 - n)` addresses (a loop: `size *= 2`, `32 - n` times)
+   and starts at a multiple of `size`. `size` is a `long`, so `/0` (2³² addresses) needs no special case.
 3. **Range:** `cur = parse(ip) / size * size` (round down to the block start = the network address; host bits in
    the input are dropped); `last = cur + size - 1`. `hasNext()` = `cur <= last`; `next()` returns `format(cur)` and
    `cur += step` (a `long`, so a block at the very top of the space can't overflow).
@@ -88,7 +89,7 @@ Problem example: `("10.0.0.5", 2)` → `10.0.0.5`, `10.0.0.3`, `10.0.0.1`, ...
 
 | Item | Value |
 |---|---|
-| size | `1L << (32 - 28)` = 16 |
+| size | `2^(32 - 28)` = 16 |
 | network (`cur`) | `192.168.1.0 / 16 * 16` = `192.168.1.0` |
 | `last` | `cur + 15` = `192.168.1.15` |
 | outputs | `.0`, `.3`, `.6`, `.9`, `.12`, `.15`; then `cur = .18 > last` → `hasNext() = false` |
@@ -102,7 +103,7 @@ Host bits cleared: `("192.168.1.77/24", 100)` → network `192.168.1.0`, last `.
 ## FU3: IPv6 (128-bit) with a step
 
 ### Thought process
-1. 128 bits do not fit in a `long`, so use `BigInteger` (`MAX = 2¹²⁸ − 1`). (Alternative: two `long`s, high/low, with
+1. 128 bits do not fit in a `long`, so use `BigInteger` (`MAX = BigInteger.TWO.pow(128) - 1`). (Alternative: two `long`s, high/low, with
    manual unsigned carry — faster but more error-prone.)
 2. **Parse:** the format is 8 segments × 4 hex digits, so `startIp.replace(".", "")` is a 32-hex-digit number →
    `new BigInteger(hex, 16)`.
@@ -130,10 +131,11 @@ Problem example: `ffff.(×7).fffd`, step 1 → `...fffd`, `...fffe`, `...ffff`, 
 - Treat addresses as integers; do arithmetic on numbers and convert only at the boundary (parse / format).
 - Use a wider type than the address (`long` for IPv4, `BigInteger` for IPv6) so stepping past either end is just a
   failed comparison, never an overflow — critical when `step` is close to `Integer.MAX_VALUE`.
-- Pitfalls: `int` shift by 32 is a no-op (`1 << 32 == 1`, so compute the `/0` block size in `long`); the bitmask
+- Pitfalls: compute the `/0` block size (2³² addresses) in a `long`, not an `int`; the bitmask
   version (`mask = (MAX << (32 - n)) & MAX`, `cur = ip & mask`, `last = cur | ~mask & MAX`) is equivalent but has
   more places to go wrong; printing leading zeros (`010.000.000.009` must become
-  `10.0.0.9`); signed `int` for octets ≥ 128; `>>>` vs `>>` when formatting.
+  `10.0.0.9`); signed `int` for octets ≥ 128. Plain `* 256`, `/ 256`, `% 256` on a `long` avoids the shift
+  pitfalls entirely (`1 << 32 == 1` for an `int`, `>>>` vs `>>`).
 - Every `next()` throws `NoSuchElementException` when `!hasNext()` (all four iterator kinds, tested), instead of
   returning a wrapped or out-of-range address; implementing `java.util.Iterator<String>` is then a one-line change.
 - IPv6 without `BigInteger`: keep `hi`/`lo` longs and use `Long.compareUnsigned` / carry when `lo + step` wraps.
