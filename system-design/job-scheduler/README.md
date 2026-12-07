@@ -22,7 +22,7 @@ Out of scope: cancelling or rescheduling jobs
 - **On time:** a job starts within \~2 s of its scheduled time
 - **At least once:** every job runs even if a worker or the scheduler dies; tasks are written to be idempotent
 - **Highly available:** scheduling and execution keep working through node and zone failures
-- **Scale:** up to 10k job executions/s at peak; most run for seconds, some for minutes
+- **Scale:** up to 10k job executions/s sustained, \~40k/s for the first \~3 s of an hour and \~23k/s for the next \~30 s (cron bursts); most run for seconds, some for minutes
 
 ### API
 
@@ -150,9 +150,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** buckets split into shards, one Scheduler lease per shard range; worker pools pre-scaled from the schedule
 
 - One hour bucket would be a hot partition, so the key becomes hour#shard (0–199): each execution's shard = hash(execution_id) mod 200, so a retried insert hits the same key, and each Scheduler instance holds the lease for a range of shards. A pass reads its shards in parallel
-- Writes: \~4 per execution (insert, queued, running, done) ≈ 40k/s across \~200 hot partitions (\~200/s each, \~400/s at a 2× spike); each also hits up to three GSIs (\~160k), plus heartbeats: provision \~200k+ write units/s
+- Writes: \~4 per execution (insert, queued, running, done) ≈ 40k/s across \~200 hot partitions (\~200/s each, \~800/s during the \~3 s top-of-hour burst); each also hits up to three GSIs (\~160k), plus heartbeats: provision \~200k+ write units/s
 - Workers are long-lived processes with many slots and the task code already loaded, grouped in pools per task family: 10k/s × \~5 s average ≈ 50k busy slots across a few hundred hosts
-- Pre-scaling: the Scheduler knows how many executions are due in the next 5 minutes. Cron jobs bunch at :00 (and hh:00): recurring jobs created with jitter_ok get their scheduled_time offset by a fixed 0–30 s (the 2 s start target applies to that time), so the :00 burst stays within \~2× the NFR's 10k/s (\~20k/s, \~2k SendMessageBatch calls/s). It sends the due counts per pool to the autoscaler (not drawn), which scales pools to \~2× (\~100k slots) just before as headroom; SQS absorbs the rest, and table capacity is provisioned for 2× (\~400k write units/s); starts stay within \~2 s; the age of the oldest message is only a backstop alarm
+- Pre-scaling: the Scheduler knows how many executions are due in the next 5 minutes. Cron jobs bunch at :00 (and hh:00): recurring jobs created with jitter_ok get their scheduled_time offset by a fixed 0–30 s (the 2 s start target applies to that time). Assumed: \~10M cron jobs, mostly hourly or daily (sub-hourly ones get the same jitter within their period), \~5% due at a given hh:00 → \~500k executions, on top of the \~8k/s of one-off and immediate jobs that make up most of the sustained 10k/s. \~90% are jitter_ok (the default), spread over 30 s → \~15k/s; the \~50k strict ones all land at hh:00:00 on top of that, so the first \~3 s carry \~95k ≈ 32k/s of cron + \~8k/s baseline ≈ 40k/s (sent ahead with DelaySeconds, so SendMessageBatch stays smooth) and strict starts can run up to \~1 s past the 2 s target. The Scheduler sends the due counts per pool to the autoscaler (not drawn), which pre-scales pools to \~45k/s (\~225k slots) just before the hour; SQS absorbs the rest, and table capacity is provisioned for \~4× (\~800k write units/s) during the burst, scheduled just before the hour; other starts stay within \~2 s; the age of the oldest message is only a backstop alarm
 - Long jobs (minutes) get their own queue and pool (not drawn), so they don't hold slots short jobs need
 
 **Why shard the time bucket:** time-ordered keys put all current writes on one partition; shards spread the load while keeping each read a cheap range

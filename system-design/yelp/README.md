@@ -121,7 +121,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Contention is low: \~12 reviews/s overall, a few a minute even for popular businesses, and the row lock lasts milliseconds
 - Editing a review adjusts the sum by (new − old); deleting subtracts
 - UNIQUE (business_id, user_id): a second insert fails → 409 "you already reviewed this; edit it instead". A check-then-insert in code alone would race; the database makes it safe
-- Retries are safe: the Idempotency-Key is stored with the review, so a retry with the same key returns that review instead of a 409; the unique constraint still guards against two different requests
+- Retries are safe: the Idempotency-Key is stored with the review, so a retry with the same key returns that review instead of a 409. Two concurrent requests with the same key can both miss that lookup, so on a UNIQUE violation the server re-reads the row and returns it when its stored key matches; only a different key gets the 409
 - If reviews are ever sharded, shard by business_id so both the constraint and the rating update stay on one shard
 
 **Why one transaction:** count, sum and review can never disagree
