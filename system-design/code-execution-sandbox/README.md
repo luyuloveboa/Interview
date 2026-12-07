@@ -1,6 +1,6 @@
 # Code Execution Sandbox · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/J4S2buHJGXNTinkKtKPQUz · PDF: [code-execution-sandbox.pdf](code-execution-sandbox.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/B5EfuGQkisSsdjK8719qVY · PDF: [code-execution-sandbox.pdf](code-execution-sandbox.pdf)
 
 > Part 2 · Design: Firecracker microVMs from a warm pool, sticky sessions, hard limits on everything
 
@@ -28,7 +28,7 @@ Below the line: GPUs, GUI or browser sandboxes, persistent workspaces beyond a d
 **Core**
 
 - POST /sessions {image: "python-3.12", size: small | medium | large, egress?: false} → session_id
-- POST /sessions/{id}/exec {exec_id, code | command, timeout_s} → {stdout, stderr, exit_code, duration} (streamed for long runs); a repeated exec_id returns the first result (or status `unknown` if an agent restart lost it), never runs twice
+- POST /sessions/{id}/exec {exec_id, code | command, timeout_s} → {stdout, stderr, exit_code, duration} (streamed for long runs); a repeated exec_id returns the first result (or its running status), never runs twice
 - GET /sessions/{id}/executions/{exec_id} → status and result (after a dropped connection)
 - PUT / GET /sessions/{id}/files/{path} (upload inputs, fetch outputs) · DELETE /sessions/{id}
 
@@ -43,13 +43,13 @@ Auth: API key or the agent platform's service token; each session belongs to one
 **Core**
 
 - **session**: session_id PK, tenant_id, image, size class (vCPU, memory, disk), egress on/off, host_id, vm_id, state (starting / ready / busy / idle / gone), last_used_at
-- **execution**: (session_id, exec_id) PK (exec_id from the client), code hash, status (queued / running / done / failed / unknown), exit_code, stdout / stderr (capped, large output to S3), started_at, finished_at
+- **execution**: (session_id, exec_id) PK (exec_id from the client), code hash, status (queued / running / done / failed), exit_code, stdout / stderr (capped, large output to S3), started_at, finished_at
 
 **Used by the deep dives**
 
 - **image** (DD2): image_id, size class, root filesystem + memory snapshot location, version
-- **host** (DD3): host_id, zone, free vCPU and memory, warm VMs per image, health
-- **tenant quota** (DD4): max concurrent sessions, CPU-seconds per day, egress allowed
+- **host** (DD3): host_id, zone, free vCPU and memory, warm VMs per image, last heartbeat
+- **tenant quota** (DD4): max concurrent sessions, CPU-seconds used today, egress allowed
 
 ## Part 2 · Design, step by step
 
@@ -88,16 +88,17 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** each session runs in its own Firecracker microVM; the host agent manages VMs
 
-- Firecracker (KVM): each session gets its own guest kernel; the host exposes only a few virtual devices (virtio block, vsock, optionally net). An escape needs a hypervisor or KVM bug, a much smaller surface than the kernel's syscalls
-- The VM process runs under a jailer (unprivileged user, chroot, seccomp, cgroups), so a bug in Firecracker's own code lands in an empty jail; a KVM bug in the host kernel is the residual risk, hence the dedicated hosts below
-- Inside the VM a persistent interpreter (kernel) runs as an unprivileged user; root filesystem read-only, writes to a per-session overlay disk with a size cap
-- Network: none by default (no NIC). Sessions created with egress get a tap device in an isolated network namespace whose only route is the egress proxy (allowlist, rate limits); metadata endpoints and our internal ranges are never reachable
-- The host agent talks to the guest over vsock (run this, stream output), never over a network
-- Hosts are bare-metal (Firecracker needs KVM), dedicated to sandboxes, with no credentials, in separate accounts and networks from production
+- Firecracker (KVM): each session gets its own guest kernel; the host exposes only a few virtual devices (virtio block, vsock). An escape needs a hypervisor or KVM bug, a far smaller surface than the kernel's syscalls
+- The VM process runs under a jailer (unprivileged user, chroot, seccomp, cgroups), so a Firecracker bug lands in an empty jail
+- Inside the VM the interpreter runs as an unprivileged user; root filesystem read-only, writes go to a capped per-session overlay disk
+- Network: no NIC by default. Egress sessions get a tap device whose only route is the egress proxy; metadata endpoints and internal ranges are never reachable
+- The host agent talks to the guest over vsock, never over a network; hosts are bare-metal, dedicated, credential-free, in separate accounts from production
 
-**Why microVMs, not containers or gVisor:** VM-level isolation at near-container speed (\~125 ms boot, \~5 MB overhead); gVisor is a good middle ground but still shares more with the host
+**Trade-off:** I chose Firecracker microVMs because they give VM-level isolation at near-container speed (\~125 ms boot, \~5 MB overhead) and a tiny device surface. gVisor also works and is better when hosts can't expose KVM (most cloud VMs) or density matters more; I'd switch if we had to run on nested-virt-less cloud instances.
 
 **When things fail:** a VM crashes or hangs → the agent kills it; the call returns an error and the session is marked gone
+
+**In the interview:** "Containers share the host kernel, so for hostile code I give every session its own Firecracker microVM under a jailer, no NIC by default, talking to the agent over vsock."
 
 ### Step 2 · DD2 Fast start: warm pool and snapshots
 
@@ -109,15 +110,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** warm pool per (image, size class, egress) on every host; images as root filesystem + memory snapshot
 
-- Each image is built ahead of time per size class: boot, start the interpreter, import common packages, then take a Firecracker snapshot (memory + device state). Restoring takes \~20–50 ms
-- Every host keeps a pool of restored VMs per popular (image, size, egress) waiting; a new session claims one (\~10 ms) and the agent restores a replacement in the background. Memory and vCPU are fixed per size class, which is why sizes, not arbitrary limits, are offered
-- Restored VMs must differ: Firecracker's VM generation id tells the guest it was restored; the guest agent then reseeds the kernel RNG, Python's random and OpenSSL, and refreshes the clock before running any user code. Python's hash seed is fixed at interpreter start, so clones of one snapshot share it: acceptable, since it only guards against hash flooding and each VM serves one tenant
-- Restored memory is paged in lazily from the host's NVMe; the agent pre-touches the interpreter's hot pages so the first call meets the < 50 ms overhead
-- Pool size follows the recent arrival rate: assuming \~100k sessions living \~15 min ≈ \~110 starts/s on average, \~300/s at peak ≈ \~3/s per host, so \~30 s of peak starts is \~90 warm VMs per host (\~3% of its memory, as they share snapshot pages), \~15 for each of the few popular keys; restores take \~20–50 ms, so the pool mainly absorbs bursts; a rare image restores on demand from NVMe (\~100 ms), or from S3 if not cached (seconds); new image versions are pre-warmed on hosts before switching
+- Each image is built ahead per size class: boot, start the interpreter, import common packages, then take a Firecracker snapshot (memory + device state); restoring takes \~20–50 ms
+- Every host keeps restored VMs waiting per popular key; a new session claims one (\~10 ms) and the agent restores a replacement in the background
+- Restored clones must differ: on the VM generation id change the guest agent reseeds the kernel RNG, Python's random and OpenSSL, and fixes the clock before any user code
+- Restored memory pages in lazily from host NVMe; the agent pre-touches the interpreter's hot pages so the first call stays under 50 ms
 
-**Why snapshots:** the expensive part is interpreter start and imports, not the VM; a snapshot skips both
+**Size:** \~300 session starts/s at peak ≈ \~1.5/s per host (\~200 hosts, DD3); \~30 s of starts ≈ \~45 warm VMs per host (\~5% of memory, snapshot pages shared); a rare image restores on demand from NVMe (\~100 ms) or S3 (seconds)
 
-**When things fail:** a host's pool runs dry → restore on demand (slower start); the placement (DD3) prefers hosts with warm VMs
+**Trade-off:** I chose snapshot restore plus a small warm pool because the cost is interpreter start and imports, not the VM, and a snapshot skips both. A large pool of fully booted VMs also works and is better with few images and flat traffic; I'd grow the pool if restore p95 exceeded \~100 ms.
+
+**When things fail:** a host's pool runs dry → restore on demand (slower start); placement (DD3) prefers hosts with warm VMs
+
+**In the interview:** "The slow part is starting Python and imports, so I snapshot a warmed-up VM per image and size and restore it in \~30 ms, with a small warm pool per host for bursts."
 
 ### Step 3 · DD3 Sessions: sticky routing and placement
 
@@ -125,21 +129,22 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD3 · Send each call to its session's VM
 
-**Problem:** a session lives on one VM on one host; every call must reach it, hosts must fill evenly, retries must not run code twice, and a host failure must be handled cleanly
+**Problem:** a session lives on one VM on one host; every call must reach it, hosts must fill evenly, retries must not run code twice, and a lost host must be handled cleanly
 
-**Added:** Scheduler (placement), Session store (Postgres, cached in Redis), routing through the host agent
+**Added:** Session store (Postgres); placement and routing as functions inside the Execution API
 
-- Placement: on create, the API asks the Scheduler, which picks a host in the tenant's region with a warm VM of that key and free memory (least-loaded of a few random candidates); the host agent claims the VM atomically, so two Schedulers can't take the same one, and releases a claim not confirmed within \~10 s. The API writes session_id → (host, vm) to Postgres (source of truth), cached in Redis
-- Calls: the API looks up the session (Redis, then Postgres) and forwards to the host's agent, which runs the code over vsock
-- Idempotent exec: before running, the agent records the exec_id on local disk (fsync) and reloads those records after a restart; an exec that was started but has no result asks the guest (which keeps its own record) and, if the guest can't tell, becomes `unknown`: returned to the caller as such and never re-run (a still-queued one is failed as not run); it keeps recent results and writes execution rows to Postgres asynchronously (partitioned by day, kept \~2 days; output over 64 KB in S3), off the exec path; a repeated exec_id returns the stored or running result, and GET /sessions/{id}/executions/{exec_id} reads the agent's local record first, then Postgres, so it works before the async row lands; on a lost host it returns the Postgres row if present, else "session lost"
-- One exec at a time per session: a second is queued (or 409 if asked not to queue)
-- Capacity: \~100k sessions at 1–2 GB is 100–200 TB if fully touched; snapshot pages are shared copy-on-write and idle VMs ballooned down, so a 1.5 TB host holds \~2–3k sessions → \~35–50 hosts by memory. CPU is the real limit: 5k execs/s × \~2 s ≈ 10k busy vCPUs, \~1 per core without cross-tenant SMT sharing → ≥ 100 hosts of \~96 cores. Placement uses both
-- Idle sessions (\~10 min without an exec) are destroyed; a 24 h cap ends any session
-- Host lost (no heartbeats) → its sessions are marked gone; the next call returns "session lost" and the client recreates it
+- Placement: hosts heartbeat capacity and warm VMs into the host table (cached by the API). On create, pick two random hosts with a warm VM of that key, take the less loaded; the agent claims a VM atomically (a failed claim tries another pair)
+- Routing: session_id → (host, vm) is written to Postgres once and never changes, so API servers cache it in memory
+- Idempotent exec: before running, INSERT (session_id, exec_id) ON CONFLICT DO NOTHING; if the row existed, return its result or status instead. The agent writes the result into the row (> 64 KB to S3)
+- One exec at a time per session (a second is queued, or 409); sessions idle \~10 min are destroyed, 24 h cap
 
-**Why sticky:** the session's state is the VM's memory and disk; moving it per call costs far more than routing to it
+**Size:** CPU: 5k execs/s × \~2 s ≈ 10k busy vCPUs ≈ \~100 hosts of 96 cores; memory: 100k mostly idle sessions × \~0.5–1 GB ≈ 50–100 TB ≈ \~100–200 hosts of 512 GB; memory decides, so \~200 hosts; Postgres \~10k exec writes/s, partitioned by day: one primary + standby
 
-**When things fail:** Redis down → lookups go to Postgres; Postgres down → existing sessions keep working from the cache, new ones wait
+**Trade-off:** I chose placement inside the API and a Postgres row per exec because hosts are few (\~100), routes are immutable and Postgres is already there. A separate scheduler service is better for bin-packing many resource types; I'd add one past \~1k hosts or for GPU sandboxes.
+
+**When things fail:** host lost (no heartbeats) → its sessions are marked gone, the next call returns "session lost". Postgres failover (\~30 s) → clients retry with the same exec_id, nothing runs twice
+
+**In the interview:** "Placement is just a function in the API: two random warm hosts, take the less loaded, the agent claims atomically. Before running I insert (session_id, exec_id), so a retry reads that row instead of rerunning."
 
 ### Step 4 · DD4 Abuse and noisy neighbors
 
@@ -147,18 +152,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD4 · Contain abuse, keep neighbors fast
 
-**Problem:** some code is hostile or just careless: fork bombs, infinite loops, filling the disk, mining crypto, flooding stdout, attacking the internet from our IPs, probing neighbors through side channels
+**Problem:** some code is hostile or careless: fork bombs, infinite loops, filling the disk, mining crypto, flooding stdout, attacking the internet from our IPs, probing neighbors through side channels
 
-**Added:** limits at every layer, per-tenant quotas, the egress proxy, abuse detection
+**Added / changed:** limits at every layer, per-tenant quotas, egress proxy gets an allowlist, caps and logging, abuse detection
 
-- Per exec: on timeout (default 30 s, max \~10 min) the agent interrupts the running code (SIGINT to the kernel), keeping the session's state; if it doesn't stop within a few seconds, the kernel is killed and restarted and the caller is told its in-memory state is lost. Output capped (64 KB inline, the rest to S3, then truncated)
-- Per VM: memory fixed by size class (an out-of-memory kills only the guest's process); disk overlay capped; process count limited inside the guest
-- Per host: each VM has a cgroup CPU quota; Linux core scheduling with a cookie per tenant keeps VMs of different tenants off sibling hyperthreads, closing the main cross-tenant side channel
-- Per tenant: max concurrent sessions and CPU-seconds per day (counters in Redis, fed by host agents' reports through the API; not drawn); new or free tenants get small limits and no egress
-- Egress: only through the proxy, with allowlisted domains, bandwidth caps and logging
-- Detection: sustained full CPU with mining-like patterns, scanning attempts at the proxy → kill the session and flag the tenant
-- Hosts are recycled from a clean image every \~2 days: a host stops taking new sessions, its last ones end within the 24 h cap, then it's reimaged
+- Per exec: on timeout (default 30 s, max \~10 min) the agent interrupts the code and keeps the session; if it won't stop, the interpreter restarts and the caller is told memory state is lost. Output capped (64 KB inline, rest to S3, then truncated)
+- Per VM: memory fixed by size class, disk overlay capped, process count limited; per host: cgroup CPU quota per VM, and core scheduling keeps different tenants off sibling hyperthreads
+- Per tenant: max concurrent sessions (checked at create) and CPU-seconds per day (agents add usage to the tenant's Postgres row every \~10 s); new or free tenants get small limits and no egress
+- Egress only through the proxy: allowlisted domains, bandwidth caps, logging. Mining-like CPU or scanning at the proxy → kill the session, flag the tenant
+- Hosts are recycled from a clean image every \~2 days: drain, let the 24 h cap end the last sessions, reimage
 
-**Why limits everywhere:** each layer catches what the one inside it missed; no single limit is trusted to hold
+**Trade-off:** I chose fixed limits at each layer because each catches what the one inside missed and none needs coordination. Per-tenant dedicated hosts also work and are better for enterprise tenants who demand no co-tenancy; I'd add them if side-channel risk or a contract required it.
 
 **When things fail:** a host behaves oddly (unexpected processes, integrity check fails) → drain it, keep it for forensics, replace it
+
+**In the interview:** "I layer limits: timeouts and output caps per exec, fixed memory and disk per VM, CPU quotas and core scheduling per host, quotas per tenant, and an allowlisting egress proxy."
