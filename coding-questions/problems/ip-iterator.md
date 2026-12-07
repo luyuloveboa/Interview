@@ -134,8 +134,8 @@ through all 8 segments and out of the leftmost one → `done`.
 ## Talking points
 - Treat addresses as integers; do arithmetic on numbers and convert only at the boundary (parse / format).
 - Never let the address overflow: IPv4 uses a wider type (`long`), IPv6 detects a carry out of the top segment, so
-  stepping past either end is just
-  failed comparison, never an overflow — critical when `step` is close to `Integer.MAX_VALUE`.
+  stepping past either end is just "done", never a wrapped address — critical when `step` is close to
+  `Integer.MAX_VALUE`.
 - Pitfalls: compute the `/0` block size (2³² addresses) in a `long`, not an `int`; the bitmask
   version (`mask = (MAX << (32 - n)) & MAX`, `cur = ip & mask`, `last = cur | ~mask & MAX`) is equivalent but has
   more places to go wrong; printing leading zeros (`010.000.000.009` must become
