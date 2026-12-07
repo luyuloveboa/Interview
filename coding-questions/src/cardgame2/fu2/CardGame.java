@@ -2,7 +2,7 @@ package cardgame2.fu2;
 
 import java.util.*;
 
-public class Game {
+public class CardGame {
     static final String[] SUITS = {"CLUBS", "DIAMONDS", "HEARTS", "SPADES"};   // index order = sort order
 
     // A card is an int 0..51: suit = c / 13, rank = c % 13 (0 = A ... 12 = K). Int order = suit, then rank.
@@ -10,10 +10,11 @@ public class Game {
     private final int[] scores;                                      // [FU2 NEW] points won so far
     private final Random random;
 
-    public Game(int numPlayers) { this(numPlayers, new Random()); }
+    /** Four players, random shuffle. */
+    public CardGame() { this(4, new Random()); }
 
-    /** A seeded Random makes a game reproducible (tests use this). */
-    public Game(int numPlayers, Random random) {
+    /** Any player count; a seeded Random makes a game reproducible (tests use this). */
+    public CardGame(int numPlayers, Random random) {
         for (int p = 0; p < numPlayers; p++) hands.add(new ArrayList<>());
         scores = new int[numPlayers];
         this.random = random;

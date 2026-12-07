@@ -1,6 +1,6 @@
 # Design Card Game II
 
-A standard 52-card deck and four players. Write a single `Game` class and implement
+A standard 52-card deck and four players. Write a single `CardGame` class (constructor `CardGame()`) and implement
 dealing, trick play and scoring. Cards print as `{rank value:SUIT}`, e.g. `{1:CLUBS}` = ace of clubs,
 `{13:SPADES}` = king of spades.
 
@@ -13,24 +13,24 @@ dealing, trick play and scoring. Cards print as `{rank value:SUIT}`, e.g. `{1:CL
 ## base: shuffle, deal, sort, print
 
 ### Thought process
-1. Everything lives in one `Game` class (same style as Card Game III). A card is a plain **int 0..51**:
+1. Everything lives in one `CardGame` class (same style as Card Game III). A card is a plain **int 0..51**:
    `suit = c / 13` (index into `SUITS = {CLUBS, DIAMONDS, HEARTS, SPADES}`), `rank = c % 13` (0 = A ... 12 = K).
    Because the suit is the high "digit", **int order = suit first, then rank**, so a hand sorts with plain
    `Collections.sort` and no comparator.
 2. `card(c)` (static) formats it: `"{" + (c % 13 + 1) + ":" + SUITS[c / 13] + "}"`, so `0` -> `{1:CLUBS}`,
    `51` -> `{13:SPADES}`.
 3. State: `List<List<Integer>> hands` (`hands.get(p)` = Player `p+1`) and a `Random`.
-   Constructors: `Game(numPlayers)` and `Game(numPlayers, Random)`.
+   Constructors: `CardGame()` (4 players, `new Random()`) and `CardGame(numPlayers, Random)`.
 4. `dealAndSortHands()`:
    - build the deck `0..51` in an `ArrayList`, `Collections.shuffle(deck, random)`, clear every hand (so calling it
      twice re-deals instead of appending);
    - deal round-robin: card `i` goes to `hands.get(i % hands.size())`;
    - sort each hand and emit two lines per player: `"Player X: 13 cards"` and `"Player X: [..]"`;
    - `print(out)` writes the lines to stdout **and returns them**.
-5. Testability: `Game(numPlayers, Random)` takes a `Random`; a fixed seed reproduces the same game.
+5. Testability: `CardGame(numPlayers, Random)` takes a `Random`; a fixed seed reproduces the same game.
 
 ### Example
-`new Game(4, new Random(1)).dealAndSortHands()` (run output, first player):
+`new CardGame(4, new Random(1)).dealAndSortHands()` (run output, first player):
 
 ```
 Player 1: 13 cards
@@ -124,7 +124,7 @@ Player 3 has the highest points
 - **Inject `Random`** and **return the printed lines** instead of only printing: both make a randomized game
   deterministic and testable. The tests validate rules (follow suit, winner, points) rather than exact outputs.
 - One class keeps the interview answer short. If asked to "design" it, split out `Card` (with `Suit`/`Rank` enums),
-  `Deck` and `Player` for data and keep the rules in `Game`; a `Strategy` interface for choosing a
+  `Deck` and `Player` for data and keep the rules in `CardGame`; a `Strategy` interface for choosing a
   card would let you swap random play for a smarter bot.
 - Optimization (not needed for 52 cards): keep each hand as one list per suit (`List<Integer>[4]`) so finding legal cards is
   O(1) and removal is cheap.

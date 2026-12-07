@@ -29,7 +29,7 @@
 | Data Labeling Task Scheduler（标注任务排班，base + FU1） | `src/labeling/{base,fu1}/Scheduler.java` | [problems/labeling.md](problems/labeling.md) |
 | Design Persistent Key-Value Store（自定义二进制格式持久化，base + FU1） | `src/kvstore/{base,fu1}/` | [problems/kv-store.md](problems/kv-store.md) |
 | Design Card Game III（两人三张牌比大小，base + FU1–FU2） | `src/cardgame3/{base,fu1,fu2}/CardGame.java` | [problems/card-game-3.md](problems/card-game-3.md) |
-| Design Card Game II（四人发牌、出牌、计分，base + FU1–FU2） | `src/cardgame2/{base,fu1,fu2}/Game.java` | [problems/card-game-2.md](problems/card-game-2.md) |
+| Design Card Game II（四人发牌、出牌、计分，base + FU1–FU2） | `src/cardgame2/{base,fu1,fu2}/CardGame.java` | [problems/card-game-2.md](problems/card-game-2.md) |
 | Maximum Grid Jumping Path（带跳跃次数限制的网格 DP，base + FU1–FU3） | `src/gridjump/{base,fu1,fu2,fu3}/Solution.java` | [problems/grid-jump.md](problems/grid-jump.md) |
 | Dependency Version Check（找最早支持的版本，base + FU1） | `src/versioncheck/{base,fu1}/Solution.java` | [problems/version-check.md](problems/version-check.md) |
 | ChatBot System（Away/Taco/Meet bot，FU1 多频道） | `src/chatbot/{base,fu1}/` | [problems/chatbot.md](problems/chatbot.md) |
@@ -72,7 +72,7 @@ coding-questions/
 │   ├── labeling/base, fu1/
 │   ├── kvstore/base, fu1/          (+ Medium.java)
 │   ├── cardgame3/base … fu2/
-│   ├── cardgame2/base … fu2/       (Game)
+│   ├── cardgame2/base … fu2/       (CardGame)
 │   ├── gridjump/base … fu3/
 │   ├── versioncheck/base, fu1/     (+ VersionChecker.java)
 │   ├── chatbot/base, fu1/
