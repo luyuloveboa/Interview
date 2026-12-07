@@ -42,6 +42,7 @@ public class AllTests {
         SUITES.put("Toy language", toylang.ToyLangTest::run);
         SUITES.put("Rectangle count", rectcount.RectCountTest::run);
         SUITES.put("Cloud storage", cloudstorage.CloudStorageTest::run);
+        SUITES.put("Cluster aggregation", clusteraggregation.ClusterAggregationTest::run);
     }
 
     public static void main(String[] args) throws Exception {
