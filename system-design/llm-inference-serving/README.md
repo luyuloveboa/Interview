@@ -1,8 +1,8 @@
 # LLM Inference Serving · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/7WWao8SARGuSYiLbbLp2Sq · PDF: [llm-inference-serving.pdf](llm-inference-serving.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/5wnWVLJeXPFD5kEfdUGKcx · PDF: [llm-inference-serving.pdf](llm-inference-serving.pdf)
 
-> Part 2 · Design: continuous batching on GPU replicas, a cache-aware router, admission control by priority
+> Part 2 · Design: continuous batching on GPU replicas, a router sticky by conversation, admission control by priority
 
 ## Part 1 · Requirements, API and data model
 
@@ -30,7 +30,7 @@ Below the line: fine-tuned adapters (LoRA), an offline batch API, multimodal inp
 
 - POST /v1/completions {model, messages, max_tokens, temperature, stream: true, conversation_id?} → request_id; tokens stream back over SSE, ending with usage {prompt_tokens, output_tokens}
 - Moderation: a prompt that fails → 400 content_filtered (nothing reaches a GPU); output that fails the guard → stream ends with event {finish_reason: content_filter}, unchecked tokens never shown
-- POST /v1/completions/{id}/cancel (a closed stream cancels only after \~30 s without a reconnect, DD4)
+- POST /v1/completions/{id}/cancel (closing the stream also cancels)
 
 **Below the line**
 
@@ -47,10 +47,9 @@ Auth: API key → tenant, checked at the gateway
 
 **Used by the deep dives**
 
-- **replica** (DD2): replica_id, model_id, node, free KV blocks, queue depth, running batch, cached prefix hashes, health
+- **replica** (DD2): replica_id, model_id, node, free KV blocks, queue depth, running batch, health
 - **KV block** (DD1): fixed 16-token page of attention keys and values on the GPU; a request's KV cache is a list of blocks
 - **tenant limits** (DD3): tokens per minute, concurrent requests, priority class
-- **stream log** (DD4, Redis): request_id → prompt ref, sampling params, released token ids, replica, TTL \~1 h
 
 ## Part 2 · Design, step by step
 
@@ -68,7 +67,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 3 · cancel:** the gateway tells the replica to stop when the client cancels or disconnects
 
-**Core 4 · safety:** the Inference service checks the prompt with the Safety classifiers before any GPU work (\~30–50 ms), and holds generated tokens until the output guard passes them: the first \~10 with a fast classifier (an explicit exception, so first text appears sooner), then batches growing from \~20 toward 50 (\~20–30 ms each, checked while the next is generated). The gateway shows the first \~10 tokens over \~0.7 s, so the next 20-token batch arrives as they finish; generation's \~10% surplus over display then builds a small buffer, and text streams steadily at \~30 tokens/s. Classifier load: \~10k input checks/s plus \~200k output batches/s, batched on their own GPU pool (\~a few % of the fleet). If they're slow or down, fail closed: after \~2 s the stream ends with a retryable error, never releasing unchecked text. Budget for a 2k prompt: input check \~50 ms + prefill \~0.15 s + first 10 tokens \~0.33 s + guard \~30 ms ≈ 0.55–0.6 s to the first visible token
+**Core 4 · safety:** the Inference service checks the prompt with the Safety classifiers before any GPU work (\~30–50 ms), and holds generated tokens until the output guard passes them: the first \~10 with a fast classifier, then batches growing from \~20 toward 50 (\~20–30 ms each, checked while the next is generated), so text streams steadily at \~30 tokens/s. Classifiers run on their own GPU pool (\~a few % of the fleet); if slow or down, fail closed: after \~2 s the stream ends with a retryable error. Budget for a 2k prompt: input check \~50 ms + prefill \~0.15 s + first 10 tokens \~0.33 s + guard \~30 ms ≈ 0.55–0.6 s to the first visible token
 
 **Why start here:** the shortest path that meets the core requirements; make it clear first, then fix problems one at a time
 
@@ -91,38 +90,39 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the replica runs an inference engine (vLLM-style) with continuous batching and a paged KV cache
 
-- Continuous batching: the scheduler re-forms the batch at every step. Finished sequences leave and waiting ones join right away, instead of waiting for the whole batch to end. Each step reads the weights once for the whole batch
-- KV cache: \~320 KB per token for a 70B model with grouped-query attention (80 layers × 8 KV heads × 128 dims × 2 × 2 bytes). On an 8×H100 replica (640 GB): \~140 GB weights, \~400 GB KV ≈ 1.2M tokens
-- Paging: KV is split into 16-token blocks allocated on demand, like virtual memory, so a sequence holds only what it has generated and nothing fragments
-- Batch size is set by the latency target: ≥ 30 tokens/s per stream means a step every ≤ \~33 ms, which on TP8 allows \~250 running sequences → \~7.5k output tokens/s per replica; the spare KV holds the prefix cache (DD2)
-- Chunked prefill: prompts are processed in chunks of up to \~512 tokens mixed into decode steps, so a step stays \~30 ms and decoding streams keep \~30 tokens/s. The first token of an 8k prompt is generated after ≈ 16 steps ≈ \~0.5 s; with the input check and the first \~10-token guard batch it's on screen at \~0.9 s, leaving \~0.5 s of the p95 budget for queueing. When prefill takes > \~40% of a pool's step time (long-prompt traffic, as in the 70B worst case below, which is sized with this split), the pool is split into prefill replicas that hand the KV cache to decode replicas
-- Fleet, worst case if every request used a 70B model: decode \~170k concurrent streams (10k/s × \~17 s each) ÷ 250 ≈ 700 replicas; prefill 20M prompt tokens/s, \~half served from prefix cache → \~1.4 EFLOP/s ≈ 350 more → \~1k replicas (\~8k GPUs). Smaller models need far less
-- When KV memory runs out, batch sequences are preempted first, then the newest interactive ones (blocks freed, recomputed later)
+- Continuous batching: the batch is re-formed every step (finished sequences leave, waiting ones join), and each step reads the weights once for all of them
+- Paged KV cache: \~320 KB per token (70B, grouped-query attention), split into 16-token blocks allocated on demand like virtual memory, so nothing fragments; 8×H100 holds \~1.2M tokens of KV
+- Batch size is set by latency: ≥ 30 tokens/s per stream means a step every ≤ \~33 ms → \~250 running sequences, \~7.5k output tokens/s per replica; spare KV holds the prefix cache (DD2)
+- Chunked prefill: prompts go in chunks of \~512 tokens mixed into decode steps, so steps stay \~30 ms; an 8k prompt's first token is on screen at \~0.9 s
 
-**Why not static batching:** a batch waits for its longest sequence; short replies would sit idle and new requests would wait
+**Size:** worst case all-70B: \~170k concurrent streams ÷ 250 ≈ 700 for decode; prefill: 20M prompt tok/s × \~140 GFLOP ≈ 2.8 EFLOP/s → + \~700 replicas' worth of extra capacity (\~50% use) so chunked prefill has room in each step → \~1.4k replicas (\~11k GPUs)
 
-**When things fail:** a prompt longer than the model's context is rejected up front with 400
+**When things fail:** KV memory runs out → batch sequences are preempted first, then the newest interactive ones (priority classes, DD3), recomputed later
 
-### Step 2 · DD2 Routing: least-loaded, prefix-cache aware
+**Trade-off:** I chose continuous batching with chunked prefill on one replica type because it's what vLLM does out of the box, keeps steps \~30 ms and needs no KV transfer. Prefill/decode disaggregation also works and is better for long-prompt traffic (8k+ tokens); I'd switch if prefill took > \~40% of step time and hurt decode speed.
 
-![Step 2 · DD2 Routing: least-loaded, prefix-cache aware](diagrams/step-2.png)
+**In the interview:** "I run a vLLM-style engine: continuous batching reads the weights once per step for \~250 sequences, and a paged KV cache avoids fragmentation; I cap the batch so every stream still gets 30 tokens/s."
+
+### Step 2 · DD2 Routing: sticky by conversation, least-loaded fallback
+
+![Step 2 · DD2 Routing: sticky by conversation, least-loaded fallback](diagrams/step-2.png)
 
 #### DD2 · Send each request to the right replica
 
-**Problem:** \~1k replicas: random placement overloads some while others idle, and the same prompt prefix is prefilled again and again on different replicas
+**Problem:** \~1.4k replicas: random placement overloads some while others idle, and a chat's growing prompt is prefilled again on a different replica every turn
 
-**Added:** Router per model; replicas report load and cached prefixes; prefix caching on replicas
+**Added:** Router per model; replicas report load; prefix caching on replicas
 
-- Each replica reports every \~100 ms: free KV blocks, waiting queue, running batch, and changes to its cached prefixes (each cached chain's hashes at depths of 4, 16, 64 and 256 blocks, as deltas); Routers keep this in memory (soft state, rebuilt from reports)
-- Prefix caching: a replica keeps recent prompts' KV blocks keyed by a hash chain of 16-token blocks; a request starting with the same blocks skips their prefill. Hashes are salted with tenant_id, so one tenant's prompts can't speed up (and so be detected by) another's
-- Prefill is \~80% of the compute of a 2k-in / 500-out request and sets the time to first token, so reuse matters: a chat's next turn re-sends the whole conversation
-- Routing: the gateway consistent-hashes conversation_id (or a hash of the first messages) over the model's Routers, as listed in service discovery, so all turns reach the same Router, which sends the next turn to the replica that served the last one unless it's above \~1.25× the pool's average load; otherwise to the replica whose reported prefixes match the prompt longest, among the least loaded (power of two choices)
-- Several Routers run behind the gateway; they may disagree slightly, which only costs a cache miss
-- One Router pool per model; small models pack several replicas per node, large ones span 8 GPUs
+- Prefix caching: a replica keeps recent prompts' KV blocks keyed by a hash chain of 16-token blocks (salted by tenant); a request starting with the same blocks skips their prefill
+- Prefill is \~80% of the compute of a 2k-in / 500-out request and sets time to first token; a chat's next turn re-sends the whole conversation, so reuse matters
+- Routing: the Router consistent-hashes conversation_id (or the first message) over the model's replicas, so every turn lands where its prefix is cached. If that replica is above \~1.25× the pool's average load, pick the less loaded of two random replicas (power of two choices)
+- Replicas report free KV blocks, queue and running batch every \~100 ms; Routers keep this in memory (soft state). Several Routers per model compute the same hash, so any of them can take a request
 
-**Why prefix-aware:** reusing a cached prefix cuts both GPU cost and time to first token
+**When things fail:** a Router misses a replica's reports for \~1 s → stops sending there; the ring moves its conversations, which costs one re-prefill each
 
-**When things fail:** a Router loses a replica's reports for \~1 s → it stops sending there; its running streams carry on
+**Trade-off:** I chose sticky hashing by conversation_id because it needs no prefix tracking, catches most reuse (chats re-send their history) and a miss only costs a re-prefill. Prefix-aware routing (replicas report cached prefix hashes) is better when unrelated requests share long system prompts; I'd switch if the prefix hit rate fell well below \~50%.
+
+**In the interview:** "I hash conversation_id to a replica so the next turn hits its cached prefix, and fall back to the less loaded of two random replicas when it's hot; a wrong guess only costs a re-prefill."
 
 ### Step 3 · DD3 Overload: admission control, priorities, autoscaling
 
@@ -135,14 +135,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** admission in the Router, per-tenant limits, autoscaler; weights cached on local NVMe
 
 - Per-tenant limits at the gateway: tokens per minute and concurrent requests (Redis token buckets), so one tenant can't take a model's capacity
-- Priority classes come from the tenant's plan: interactive > batch (offline work). Each replica's engine keeps the only queue, ordered by class; Routers keep only soft state (in-flight streams are recoverable from the stream log, DD4) and admit from the replicas' reports
-- Deadline-aware: the Router estimates a request's wait from the chosen replica's queue and recent throughput; if no replica can start an interactive request within its first-token budget (measured after the guard), it returns 429 with Retry-After at once instead of timing out later
-- Batch work runs only on spare capacity and is preempted first, which keeps GPUs busy at night
-- Autoscaling on KV usage and queue time (not CPU): keep \~20% headroom; new replicas load weights from local NVMe or a peer (\~1–2 min) before taking traffic
+- Priority from the tenant's plan: interactive > batch. Each replica's engine keeps the only queue, ordered by class; batch runs on spare capacity and is preempted first
+- Deadline-aware: the Router estimates the wait from the replica's queue and throughput; if no replica can start an interactive request within its first-token budget, it returns 429 with Retry-After at once
+- Autoscaling on KV usage and queue time (not CPU): keep \~20% headroom; new replicas load weights from local NVMe (\~1–2 min) before taking traffic
 
-**Why reject early:** a fast 429 lets the client back off or retry; a request that waits 30 s and then times out wasted a slot and the user's time
+**When things fail:** a whole pool saturated → batch is shed first, then new interactive requests are rejected per tenant fairly; running streams continue
 
-**When things fail:** a whole model pool saturated → batch is shed first, then new interactive requests are rejected per tenant fairly. Headroom only protects admission; streams already running keep their KV and continue (except under KV exhaustion, where DD1's preemption applies; a replica failure is handled by resume, DD4)
+**Trade-off:** I chose an early 429 from the replicas' queue estimates because it needs no shared queue state, protects first-token latency and lets clients back off. A central fair queue across tenants is better when requests can wait seconds (agents, batch); I'd switch if tenants kept hitting 429s on bursts that could have tolerated the delay.
+
+**In the interview:** "Each replica keeps one priority queue; the Router returns 429 at once if no replica can start the request within its first-token budget, batch is shed first, and I autoscale on KV usage and queue time."
 
 ### Step 4 · DD4 Failures and cancellation mid-stream
 
@@ -150,19 +151,19 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD4 · Survive a dead GPU node; free cancelled work
 
-**Problem:** across \~8k GPUs a node fails a few times a day; every stream on it would die. A reconnecting client must get the rest of its answer, and abandoned requests must not keep burning GPU time
+**Problem:** across \~11k GPUs a node fails a few times a day; every stream on it would die. Abandoned requests must not keep burning GPU time
 
-**Added:** Stream log (Redis, TTL \~1 h); resume on another replica; cancel with a grace period
+**Added:** resume on another replica from the Router's released tokens; cancel on disconnect; draining
 
-- The Router records each request in the stream log (prompt ref, sampling params, replica) and appends each batch the guard releases (\~1 per second per stream): \~170k streams ≈ \~200k appends/s, \~30 MB/s at \~150 B each, pipelined per Router. Memory sets the size: 10k req/s × 1 h × \~3 KB ≈ 100 GB → \~14 Redis shards of \~12 GB (\~65% full, room for fragmentation and replica sync), each with a replica. A released batch goes to the gateway once its append is acked, or after \~50 ms anyway (the stream is then marked not resumable). On resume, a log shorter than the client's Last-Event-ID restarts the reply with a reset instead of continuing.
-- Replica dies mid-stream → its \~250 streams are re-admitted at top priority, spread over several replicas: each re-sends the prompt plus the released token ids (ids, not text, so retokenizing can't change the context) with max_tokens reduced; tokens still waiting for the guard are regenerated, and generation continues. The client sees a pause, no repeated text; usage doesn't count the re-prefilled tokens again
-- Gateway dies → the client reconnects with Last-Event-ID (token offset) to another gateway, which replays from the stream log
-- Explicit cancel, or a guard failure → the replica drops the sequence at the next step and frees its KV blocks. When its gateway connection drops, the Router starts a \~30 s timer and cancels unless a gateway re-attaches through the stream log (which sets a reader lease), so a blip doesn't kill a reply
+- The Router already holds each stream's guard-released token ids (it runs the guard), plus the prompt and sampling params, in memory
+- Replica dies mid-stream → the Router re-submits prompt + released token ids (ids, not text, so retokenizing can't change the context) to another replica at top priority, max_tokens reduced. Unreleased tokens are regenerated; the client sees a pause, no repeated text; re-prefilled tokens aren't billed again
+- Cancel, client disconnect or a guard failure → the replica drops the sequence at the next step and frees its KV blocks
 - Unhealthy GPUs (ECC or XID errors, slow steps) and deploys are drained: no new requests, running ones finish or move
 
-**Why resume from released tokens:** re-running the prompt would produce different text than what's on screen
+**Size:** a failure re-admits \~250 streams, spread over several replicas, each a \~0.5 s re-prefill
 
-**When things fail:**
+**When things fail:** a gateway or Router dies → its streams end with a retryable error and the client re-sends; the replica cancels sequences whose Router connection dropped. Both are stateless CPU processes, so this is rare
 
-- A Router dies or is cut off → the gateway re-sends to another Router, which takes the stream by bumping its owner epoch in the log (appends check the epoch, so the old Router's are rejected and it cancels its sequence) and resumes as above; a replica also cancels a sequence on its own once its Router has been gone for the grace period
-- Stream log shard lost → streams continue; only a resume in that window restarts the reply
+**Trade-off:** I chose resuming from the Router's in-memory released tokens because the Router already holds them for the guard, it needs no new store, and it covers the common failure (GPU nodes). A replicated stream log with Last-Event-ID replay also survives Router or gateway crashes; I'd switch if those, or mobile reconnects, became a frequent complaint.
+
+**In the interview:** "The Router already holds released tokens for the guard, so if a replica dies I re-submit prompt plus those token ids elsewhere and the user just sees a pause; a Router or gateway crash ends with a retryable error."

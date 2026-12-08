@@ -1,8 +1,8 @@
 # GPU Cluster Scheduling + Checkpointing · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/3VhSroFtJgDXg5QJ9JsJhB · PDF: [ai-gpu-cluster-scheduling.pdf](ai-gpu-cluster-scheduling.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/U4jsnFaknAwT1Q6NCB4jSL · PDF: [ai-gpu-cluster-scheduling.pdf](ai-gpu-cluster-scheduling.pdf)
 
-> Part 2 · Design: a gang scheduler places whole jobs on topology-close GPUs, health agents and a job controller restart failed runs on spare nodes in minutes, async sharded checkpoints keep lost work small, and quotas with preemption share the cluster
+> Part 2 · Design: a gang scheduler places whole jobs on topology-close GPUs, health agents report to it and it restarts failed runs on spare nodes in minutes, async sharded checkpoints keep lost work small, and quotas with preemption share the cluster
 
 ## Part 1 · Requirements, API and data model
 
@@ -46,14 +46,14 @@ Auth: SSO; team membership decides which quota a job draws on
 
 - **job**: job_id, team, gpus, priority, image, status, placement (node list), restarts, last good checkpoint
 - **node**: node_id, scalable unit (\~32 nodes sharing 8 rail leaf switches), spine group, health state (healthy / suspect / cordoned / spare), current job
-- **team quota**: guaranteed GPUs, borrowing limit, usage
+- **team quota** (Job DB table): guaranteed GPUs, borrowing limit, usage, priority class
 
 **Used by the deep dives**
 
 - **topology** (DD1): node → scalable unit → spine group; the placement scorer's map
 - **health event** (DD2): node, signal (GPU Xid error, ECC, NVLink or InfiniBand link down, NCCL timeout, no progress), time
-- **checkpoint** (DD3): job, step, one shard per rank, location (peer RAM, local NVMe, object store), complete flag
-- **preemption** (DD4): victim job, reason, cost (GPUs × (drain + restart + requeue wait))
+- **checkpoint** (DD3): job, step, one shard per rank, location (local NVMe, object store), complete flag
+- **preemption** (DD4): victim job, reason, time
 
 ## Part 2 · Design, step by step
 
@@ -92,16 +92,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** a gang scheduler (like Volcano, Kueue or Slurm) admits a job only when its whole gang fits, and picks the placement by network topology
 
-- Gang admission: a job's pods are placed together or not at all, so no job holds part of the cluster while waiting for the rest, and two big jobs can't deadlock
-- Topology: the InfiniBand fabric is rail-optimized: each node's 8 NICs go to 8 rail leaf switches, and \~32 nodes sharing those leafs form a scalable unit, under spine groups. The scorer fills whole nodes (8 GPUs on NVLink), then the fewest scalable units, then the fewest spine groups, so tensor and pipeline parallel groups stay inside a node or one unit and mostly data-parallel traffic crosses the spine
-- Packing small jobs: jobs under a node share partly used nodes and leafs, keeping whole scalable units and spine groups free for big jobs (fragmentation is what stops a 4k-GPU job from starting)
-- Backfill: when a big job is next but its GPUs aren't free yet, the scheduler reserves the blocks as they free up and lets small jobs run in the gaps only if their max_runtime (defaulted per queue if not given) ends before the reservation starts (EASY backfilling)
-- Rank layout: ranks are handed out in topology order, so NCCL's collective groups (rings, trees) follow the network
-- Size: \~20k GPUs, scheduling decisions in seconds; a 16k-GPU job is 2,000 nodes ≈ 65 scalable units at \~31 usable nodes each, leaving each unit's spare free
+- Gang admission: all of a job's pods or none, so no job holds GPUs while waiting and two big jobs can't deadlock
+- Topology: \~32 nodes sharing 8 rail leaf switches form a scalable unit, under spine groups. The scorer fills whole nodes (NVLink), then the fewest units, then the fewest spine groups, so mostly data-parallel traffic crosses the spine
+- Packing: small jobs share partly used nodes and leafs, keeping whole units free for big jobs (fragmentation is what stops a 4k-GPU job from starting)
+- Backfill: a big job next in line reserves blocks as they free up; small jobs run in the gaps only if their max_runtime ends before the reservation (EASY backfilling)
+- Rank layout: ranks are handed out in topology order, so NCCL's rings and trees follow the network
+- Size: \~20k GPUs, scheduling decisions in seconds; a 16k-GPU job is 2,000 nodes ≈ 63 scalable units
 
-**Why not the default scheduler:** it scores one pod at a time and can't express "all or nothing" or "close together"
+**Trade-off:** I chose an off-the-shelf gang scheduler with a greedy topology score because it is proven and fast. A custom placement optimizer (an ILP over the fabric) is better when collectives dominate step time; I'd switch if placement-caused all-reduce time exceeds \~5% of a step.
 
 **When things fail:** the scheduler is replicated with leader election; a new leader rebuilds state from the Job DB and the nodes' reported allocations; running jobs are untouched
+
+**In the interview:** "I swap the default scheduler for a gang scheduler like Kueue or Volcano: all-or-nothing admission stops half-started jobs and deadlocks, and a topology scorer keeps each job inside as few scalable units as possible."
 
 ### Step 2 · DD2 Detect failures, restart automatically
 
@@ -111,18 +113,19 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** at 16k GPUs a failure comes every \~3 h; waiting for a human to notice and resubmit loses hours each time
 
-**Added:** a health agent on every node, a Job controller that restarts failed runs on spare nodes, and pre-flight checks
+**Changed:** a health agent on every node reports to the gang scheduler, which also runs the watchdog and restarts failed runs on hot spares
 
-- Health agents watch GPU Xid and ECC errors, NVLink and InfiniBand link state, thermals and PCIe errors, and report to the controller within seconds; the job itself reports its step counter
-- Hangs: many failures don't crash anything (a stuck NCCL collective). The controller's watchdog restarts a job whose step counter hasn't moved for \~10× its normal step time; NCCL timeouts are set to match
-- Restart: the controller stops the whole gang, cordons the suspect node, writes a spare request to the Job DB, which the scheduler fills with a spare in the same scalable unit (one per unit, \~3% of nodes, \~78 in all, burned in; with none free, a small job there is preempted; if the big job owns the whole unit, a spare from another unit under the same spine group is used, accepting an extra switch hop until a triaged node refills the pool), and restarts every rank from the last complete checkpoint. Done automatically, in \~5–10 min
-- Pre-flight: before a job starts and after any swap, each node runs a quick GPU and NCCL all-reduce test, so a bad node is caught before it can hang 2,000 others
-- Bad-node triage: cordoned nodes get diagnostics; repeat offenders go to repair, the rest back to the spare pool
-- Goodput: with an interruption every \~3 h, \~10 min to restart plus the work since the last checkpoint (half the interval on average) costs \~14% at a 30-min interval and \~8% at 10 min, plus \~1–2% of checkpoint pauses: just at the 90% target. DD3's restore from RAM and NVMe (instead of \~2 min of object-storage reads), warm containers and pre-flight already run on spares cut restart to \~5 min, bringing the loss to \~7% and leaving some margin
+- Health agents watch GPU Xid and ECC errors, NVLink and InfiniBand links, thermals and PCIe errors, and report within seconds; the job reports its step counter
+- Hangs: many failures crash nothing (a stuck NCCL collective), so the watchdog restarts a job whose step counter hasn't moved for \~10× its normal step time; NCCL's own timeout is set to match, as a backstop
+- Restart: the scheduler stops the whole gang, cordons the suspect node, swaps in the nearest free spare from one pool (\~3% of nodes, burned in and pre-tested) and restarts every rank from the last complete checkpoint, in \~5 min
+- Triage: cordoned nodes get diagnostics; repeat offenders go to repair, the rest back to the spare pool
+- Goodput: per interruption (\~every 3 h), \~5 min to restart plus \~5–6 min of lost work (half the \~10-min checkpoint interval, DD3) ≈ 11 of 180 min ≈ 6%, plus \~1–2% checkpoint pauses: \~92% goodput
 
-**Why restart the whole gang:** synchronous training can't continue with a rank missing; replacing one node and reloading everyone is simpler and fast enough
+**Trade-off:** I chose restarting the whole gang from the scheduler because it already owns placement and spares, is leader-elected, and \~5 min per 3 h is \~92% goodput. Elastic or in-place recovery (hot-swapping a rank, no reload) also works and is better above \~50k GPUs where failures come every hour; I'd switch if goodput drops below \~90%.
 
-**When things fail:** the controller is down → jobs keep running; a failure meanwhile waits for it to come back (it's replicated, with leader election)
+**When things fail:** the scheduler leader dies → jobs keep running; the new leader takes over watchdog and pending restarts within seconds
+
+**In the interview:** "Health agents and a step-counter watchdog report to the gang scheduler; on a bad node it stops the gang, swaps in the nearest spare and restarts from the last checkpoint in about five minutes, no human involved."
 
 ### Step 3 · DD3 Checkpoints that barely pause training
 
@@ -132,17 +135,19 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** saving several TB synchronously stalls the run for minutes, so checkpoints are rare and each failure loses more
 
-**Changed:** sharded, asynchronous checkpoints written in tiers: peer RAM and local NVMe first, object storage in the background
+**Changed:** sharded, asynchronous checkpoints written to local NVMe first, object storage in the background
 
-- Sharded: each rank saves only its own shard of the weights and optimizer state, all ranks in parallel. Assuming fully sharded state (FSDP / ZeRO-3, each rank holding a unique shard), a 405B model with Adam: bf16 weights \~0.8 TB + fp32 master \~1.6 TB + two fp32 moments \~3.2 TB ≈ 5.6 TB, \~2.8 GB per node over 2,000 nodes
-- Async: training pauses only to copy GPU state to pinned host memory (\~5–10 s with synchronization); a background thread then writes it to local NVMe (seconds) and uploads to object storage (\~50 GB/s aggregate, so \~2 min, overlapping training)
-- Peer copy: each node also sends its shard to a partner node's RAM in a different scalable unit and rack (so one switch or rack failure can't take both copies), held by a node-resident checkpoint daemon (shared memory) that outlives the training processes, so losing one node is recovered from RAM and NVMe in seconds even after the gang is stopped; object storage is the fallback when several nodes go at once
-- Complete flag: a checkpoint counts only when every rank's shard has landed; restarts load the newest complete one. Old ones are pruned, keeping the last few plus every \~1k steps
-- Interval: by Young and Daly's rule, √(2 × pause × time between failures) = √(2 × 10 s × 3 h) ≈ 8 min, so checkpoint roughly every \~10 min; the object-storage upload skips an interval if the previous one is still uploading
+- Sharded: each rank saves only its own shard, all in parallel. With fully sharded state (FSDP / ZeRO-3), a 405B model with Adam: bf16 weights \~0.8 TB + fp32 master \~1.6 TB + two fp32 moments \~3.2 TB ≈ 5.6 TB, \~2.8 GB per node over 2,000 nodes (\~350 MB per rank)
+- Async: training pauses only to copy GPU state to pinned host memory (\~5–10 s); a background thread writes it to local NVMe (seconds) and uploads to object storage (\~50 GB/s aggregate, \~2 min, overlapping training)
+- Restore: surviving nodes load their shard from local NVMe; the replacement node reads only its own \~2.8 GB shard from object storage (seconds); if the newest upload isn't complete, everyone uses the previous checkpoint
+- Complete flag: a checkpoint counts only when every rank's shard has landed; old ones are pruned, keeping the last few plus every \~1k steps
+- Interval: Young and Daly's rule, √(2 × pause × time between failures) = √(2 × 10 s × 3 h) ≈ 8 min, so roughly every \~10 min; an upload is skipped if the previous one is still running
 
-**Why tiers:** most failures lose one node; recovering from a neighbour's RAM avoids reading 5.6 TB back from storage
+**Trade-off:** I chose local NVMe plus object storage because it is simple, the common failure loses one node, and the newcomer fetches one small shard. Copies in a peer node's RAM also work and are better when shards are large or object storage is slow; I'd switch if restore from object storage took more than \~1 min.
 
 **When things fail:** a checkpoint write fails partway → it never gets its complete flag, and restarts use the previous one
+
+**In the interview:** "Each node writes its \~2.8 GB (each rank \~350 MB) asynchronously, pausing training only seconds; on a restart survivors read from local NVMe and the replacement pulls just its shard from object storage, falling back one checkpoint if needed."
 
 ### Step 4 · DD4 Quotas, priorities and preemption
 
@@ -152,14 +157,16 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** first come, first served lets one team take everything, and big jobs wait behind a stream of small ones
 
-**Added:** quotas and priorities in a Policy store; the scheduler preempts by cost
+**Changed:** quotas and priority classes are tables in the Job DB; the gang scheduler enforces them and preempts
 
 - Quotas: each team has guaranteed GPUs; idle quota can be borrowed by other teams' jobs, marked borrowed, and reclaimed when the owner needs it
-- Priority classes: production pretraining > research experiments > opportunistic (borrowed or best-effort). Within a class, teams are ordered by weighted fair share of recent usage
-- Preemption: to start a higher-priority or reclaimed job, the scheduler picks victims by cost: GPUs × (checkpoint, drain and restart time + expected requeue wait), plus the risk of losing work if a graceful checkpoint fails; it prefers borrowed and opportunistic jobs, and a 2,000-node gang's restart costs so much that small jobs go first
-- Graceful: victims get SIGTERM with a per-job grace period, checkpoint (DD3) — or, if a periodic upload is already running, finish that one and resume from it — and must finish the object-storage upload before their nodes are released, since a requeued job usually lands on different nodes and the peer-RAM and NVMe copies don't follow it; the grace period is sized to that upload (\~2–3 min for the largest jobs), with upload bandwidth reserved for preemption drains; they requeue with their place and resume from the durable copy, so preemption costs minutes of their time, not progress
-- Big jobs: a queued big job's wait is bounded by reservations (DD1, against max_runtimes) plus reclaiming borrowed GPUs within \~2 min; a 16k-GPU job starts within minutes when it can preempt lower-priority or borrowed work; otherwise it waits up to the remaining max_runtime of same-class runs, so max_runtime is capped per queue (e.g. 7 days, longer runs checkpoint and requeue) and admins pin reservations for flagship runs
+- Priority classes: production pretraining > research > opportunistic; within a class, teams are ordered by weighted fair share of recent usage
+- Preemption order: lowest priority first, then borrowed jobs, then the fewest GPUs, so a 2,000-node gang is almost never the victim
+- Graceful: victims get SIGTERM with a grace period sized to their upload (\~2–3 min for the largest), finish a checkpoint to object storage (they'll restart on other nodes, so NVMe doesn't follow) and requeue with their place
+- Big jobs: their wait is bounded by reservations (DD1), max_runtime capped per queue (e.g. 7 days) and reclaiming borrowed GPUs within a few minutes (the victim's grace period); admins pin reservations for flagship runs
 
-**Why preempt by cost, not just priority:** restarting a 2,000-node job wastes \~100k+ GPU-minutes; preempting ten small jobs wastes a few hundred
+**Trade-off:** I chose a fixed order (priority, borrowed, fewest GPUs) because it is predictable, easy to explain to teams, and spares big gangs (\~100k GPU-minutes per restart). Cost-based victim selection (GPUs × drain + restart + requeue) also works and is better with many mid-size jobs; I'd switch if preemption waste exceeds \~2% of cluster hours.
 
 **When things fail:** a victim ignores SIGTERM → it is killed after the grace period and resumes from its last periodic checkpoint
+
+**In the interview:** "Quotas and priority classes are just tables in the Job DB; the scheduler lends idle quota and preempts lowest priority, then borrowed, then smallest jobs, giving each victim time to checkpoint before it requeues."

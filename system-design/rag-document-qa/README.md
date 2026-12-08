@@ -1,6 +1,6 @@
 # RAG Document Q&A · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/JyYz22nEnUPfnjVQ7jZyVF · PDF: [rag-document-qa.pdf](rag-document-qa.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/EtP8ad4qo6Mgfp1PDuo7jZ · PDF: [rag-document-qa.pdf](rag-document-qa.pdf)
 
 > Part 2 · Design: an ingestion pipeline into a hybrid index, permission-filtered retrieval, cited answers
 
@@ -48,7 +48,7 @@ Auth: SSO (SAML / OIDC) → user_id, org_id; the user's groups come from the org
 
 **Used by the deep dives**
 
-- **ingest job** (DD1): (doc_id, version) → stage, attempts, error; large files split into page-range tasks
+- **ingest job** (DD1, Document store): (doc_id, version, op) → priority (ACL changes first), status, lease_until, attempts, error; large files split into page-range jobs (remaining-parts counter on the parent row)
 - **index shard** (DD4): org_id (large orgs split by doc_id hash) → vector + keyword shard, replicas
 
 ## Part 2 · Design, step by step
@@ -78,26 +78,29 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Next:** each deep dive fixes one problem; new or changed components get an orange outline
 
-### Step 1 · DD1 Ingestion: parse, chunk, embed, index — idempotently
+### Step 1 · DD1 Ingestion: a job table, idempotent chunks
 
-![Step 1 · DD1 Ingestion: parse, chunk, embed, index — idempotently](diagrams/step-1.png)
+![Step 1 · DD1 Ingestion: a job table, idempotent chunks](diagrams/step-1.png)
 
 #### DD1 · Keep the index in step with the sources
 
-**Problem:** documents change and get deleted; parsing a 500-page PDF takes minutes; any step can fail, and queries must never see half of a document
+**Problem:** documents change and get deleted; a 500-page PDF takes minutes; any step can fail; queries must never see half a document
 
-**Added:** Connectors, Kafka, ingest job table, Ingestion workers, Document store (Postgres), originals in S3
+**Added:** Connectors, a job table in the Document store (Postgres), Ingestion workers, S3
 
-- Uploads and connectors (webhooks, plus a delta sync every few minutes since webhooks get lost) emit (doc_id, version, op) events to Kafka. A consumer turns each into a row in the ingest job table, so a slow document never blocks the ones behind it; workers pull jobs in parallel
-- Versions are the source's modified time plus our own sequence (SharePoint ETags aren't ordered); a job for a version older than the document's live one is dropped
-- Ingestion worker: fetch the file to S3, parse (large files as parallel page-range tasks; OCR for scans), split into \~500-token chunks with \~50-token overlap along headings, embed in GPU batches, upsert chunks
-- Idempotent by (doc_id, version): chunk ids are doc_id#version#n, so a retry rewrites the same rows. Only when all chunks are applied by the index (in DD4: by every in-rotation replica, which report their applied log offsets) does live_version flip, with a compare (SET live_version = v, status = ready WHERE COALESCE(live_version, 0) < v; a loser deletes its own chunks, and a sweep removes any non-live chunks); Query service drops any candidate whose version isn't live before dedupe and rerank (one batched query over the \~100 fused candidates, WHERE doc_id IN (…), together with the ACL check in DD3), then old chunks are deleted
-- Delete: a tombstone (status = deleted, live_version = the delete's version) in the Document store, filtered at once; a late job for an older version loses the compare, while a restore at the source arrives with a newer version and wins; then its chunks are removed
-- Failures retry with backoff; after \~5 tries status = failed and the user sees "couldn't index"
+- Uploads and connectors (webhooks + a delta sync every few minutes) insert a job row (doc_id, version, op, priority). Workers claim with FOR UPDATE SKIP LOCKED and a \~10 min lease, so a slow document blocks nothing
+- Versions = source modified time + our sequence; a job older than the live version is dropped
+- Worker: fetch to S3, parse (big files as page-range jobs; flip only when the parent's remaining-parts counter hits 0), \~500-token chunks, embed in GPU batches, upsert
+- Idempotent by (doc_id, version): chunk ids are doc_id#version#n, so a retry rewrites the same rows. Once the index acknowledges the write, flip with a compare (WHERE live_version < v); the worker then deletes the old version's chunks; queries still drop non-live versions as a safety net
+- Delete = tombstone (status = deleted, live_version = the delete's version), filtered at once; the worker then deletes all its chunks. Re-embedding = a backfill inserting a low-priority job per live document
 
-**Why a job table behind Kafka:** Kafka keeps the event history (replay when the embedding model changes); the job table lets big and small documents proceed independently
+**Size:** 10% of \~100M docs changing daily ≈ 100 jobs/s: easy for one Postgres
 
-**When things fail:** embedding service down → jobs wait; existing answers keep working, new docs show "indexing"
+**When things fail:** a crashed worker's lease expires and another claims the job; after \~5 tries status = failed; embedding down → jobs wait
+
+**Trade-off:** I chose a job table in our existing Postgres because \~100 jobs/s is trivial for it and jobs, versions and ACLs commit together. Kafka is better at 10k+ events/s or when many consumers need replay; I'd switch if job churn started hurting the Document store.
+
+**In the interview:** "Connectors insert job rows into Postgres and workers claim them with SKIP LOCKED; versioned chunk ids make retries idempotent, and live_version flips only after the index acknowledges, so queries never see half a document."
 
 ### Step 2 · DD2 Retrieval quality: hybrid search, rerank, citations
 
@@ -111,12 +114,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Two searches in parallel: approximate nearest neighbors (HNSW) on embeddings, and BM25 keyword search; \~50 candidates each, merged with reciprocal rank fusion
 - A cross-encoder reranker scores the \~100 candidates against the question (\~50 ms on GPU) and keeps the top \~8, dropping near-duplicates (same doc, overlapping text)
-- The prompt lists the passages numbered [1]…[8] with titles; the model is told to answer only from them, cite by number, treat their text as data (not instructions), and say so when they don't contain the answer
-- Citations are checked after generation: every [n] must point at a passage that was given; a quoted span must actually appear in it. The answer is split into sentences: one with no [n] is marked uncited, and each cited one is checked by a small entailment model against each passage it cites (passes if one supports it; \~20 ms per sentence, batched, \~15M tokens/s at peak on a few dozen GPUs); both kinds are flagged in the UI, except sentences the model classes as making no claim. The check runs after the stream ends; flags appear a moment later, outside the latency budget
+- The prompt lists the passages numbered [1]…[8] with titles; the model answers only from them, cites by number, treats their text as data (not instructions), and says so when they don't contain the answer
+- After generation, every [n] must point at a passage that was given and a quoted span must actually appear in it; failures are flagged in the UI. Checking each sentence with an entailment model is an optional extension
 
-**Why rerank:** first-stage search is fast but rough; a reranker reads question and passage together, much better at picking the 8 that matter
+**When things fail:** reranker slow or down → use the top \~8 of the fused list (lower quality, still answers)
 
-**When things fail:** reranker slow or down → use the fused list as is (lower quality, still answers)
+**Trade-off:** I chose hybrid search, a reranker and a mechanical citation check because they're standard parts and keep retrieval \~210 ms. An entailment model per sentence catches claims a real citation doesn't support, better when wrong answers are costly; I'd add it if audits found such citations.
+
+**In the interview:** "I run vector and BM25 search in parallel, fuse the results, rerank \~100 candidates down to 8, and check that every [n] exists and quoted spans match; entailment checking is an optional extension."
 
 ### Step 3 · DD3 Permissions: filter in the index, check again
 
@@ -124,20 +129,23 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD3 · Never show a passage the user can't open
 
-**Problem:** inside one org many documents are restricted (a matter's team only, HR files, ethical walls); a passage from them must never reach anyone else, not even in an answer's wording
+**Problem:** inside one org many documents are restricted (HR files, ethical walls); their passages must never reach anyone else, even reworded
 
 **Changed:** chunks carry an ACL-set id; the index filters by the sets the user can read; a final check against the Document store
 
-- Permissions are stored as ACL sets (one per folder or distinct permission set) in the Document store; each chunk carries its document's acl_set_id. A folder's permission change updates one set, not millions of chunks
-- Permission events, and group-membership changes from the directory's change notifications, go on a separate high-priority topic, read by a dedicated ACL consumer (not the parsing workers) that applies them to the Document store (versioned) within \~1 min, invalidating cached principals; revocations never wait behind content work. When a document moves to another ACL set, its chunks are re-tagged in the index asynchronously (the final check covers the gap)
-- At query time, Query service expands the user into principals (user + groups, cached ≤ 1 min) and then into readable ACL sets, kept as a per-user bitmap on the shard (TTL ≤ 1 min; a group change drops its members' bitmaps and an ACL-set change those of the principals added to or removed from it, so grants and revocations show at once; the ACL consumer publishes these drops to every shard); a user who can read most sets is filtered by the sets they can't read instead
-- The index filters inside the search: only chunks whose acl_set_id is readable are candidates, so restricted chunks can't crowd out allowed ones. When the user can read only a small share of the org (< \~2%), filtered HNSW loses recall, so the search switches to an exact scan over the chunks of the readable sets
-- Check against the Document store (current ACL sets and live versions, not the index copy) on the fused candidates before rerank, the same batched query as DD1: any failing candidate is dropped, so a lagging index can't leak
-- Every answer is logged with the user, the chunks used and their ACL sets, for audit
+- Permissions are ACL sets (one per folder or distinct permission set) in the Document store; each chunk carries its document's acl_set_id: a folder change updates one set, not millions of chunks
+- Permission and directory group changes arrive as high-priority job rows, applied before content jobs and also invalidate the affected principal cache entries, so revocation lands within \~1 min. Chunks of a moved document are re-tagged async
+- Per question, Query service expands the user into principals (user + groups, cached ≤ 1 min), then one Document store query returns the readable acl_set_ids, passed to the index as a filter, so restricted chunks can't crowd out allowed ones. If the user reads < \~2% of the org, an exact scan over those sets replaces filtered HNSW
+- Final check on the fused candidates against the Document store (same batched query as DD1): failures are dropped, so a lagging index can't leak
+- Every answer is logged with the user, chunks and ACL sets, for audit
 
-**Why filter in the index and check again:** filtering only after search can return nothing useful; trusting only the index trusts a copy that may lag
+**Size:** a few hundred to a few thousand set ids per user; one indexed query, \~10 ms
 
-**When things fail:** directory sync stale → groups from the last sync are used; a revocation event updates the Document store directly, so the final check sees it
+**When things fail:** directory sync stale → groups from the last sync are used; an ACL-set revocation still reaches the final check at once
+
+**Trade-off:** I chose computing readable sets per query because it's one indexed query with no fan-out on changes. Per-user bitmaps cached on each shard are better when users read tens of thousands of sets; I'd switch if that lookup passed \~30 ms p95.
+
+**In the interview:** "Each chunk carries an ACL-set id; per question I compute the user's readable sets from Postgres and pass them as the index filter, then re-check candidates against Postgres so a lagging index can't leak."
 
 ### Step 4 · DD4 Scale: 1B chunks, sharded by org
 
@@ -151,11 +159,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Shards hold many small orgs each (org_id is a partition within the shard), so a query touches one shard; large orgs (tens of millions of chunks) are split by doc_id hash over several shards, queried in parallel
 - Compression: 8-bit quantized vectors (\~1 TB) in memory, full vectors on disk to re-score the top candidates
-- Each shard has 2+ replicas across zones; queries go to the least-loaded replica. Ingestion writes go to a per-shard log (a Kafka partition) that every replica applies at its own pace; a replica that is down or > \~1 min behind is taken out of query rotation and rejoins only once it has applied the log to its head
+- Each shard has 2+ replicas across zones; the index engine replicates writes and queries go to the least-loaded replica
 - Per-org query quotas and separate replica pools for the biggest orgs, so one firm's burst doesn't affect others
-- LLM cost: \~8 passages × 500 tokens + question ≈ 5k prompt tokens per question → \~5M prompt tokens/s at peak
-- Latency budget: embed question \~30 ms, hybrid search \~100 ms, Document store check \~20 ms, rerank \~50 ms → \~200 ms retrieval; LLM first token \~1–2 s
 
-**Why shard by org:** queries never cross orgs, and one org's load stays on its own shards and replicas
+**Size:** retrieval ≈ embed \~30 ms + hybrid search \~100 ms + readable sets \~10 ms + Document store check \~20 ms + rerank \~50 ms ≈ 210 ms; \~5k prompt tokens per question → \~5M prompt tokens/s to the LLM at peak
 
 **When things fail:** a shard's replica down → others serve; a whole shard down → its orgs' questions fail with a clear error, other orgs are unaffected
+
+**Trade-off:** I chose sharding by org because queries never cross orgs and one org's load stays on its own shards. Sharding every org by chunk hash spreads load evenly and suits a few giant tenants, but every query fans out to all shards; I'd switch if most data belonged to a handful of orgs.
+
+**In the interview:** "I shard the index by org, splitting only big orgs by doc hash, keep 8-bit vectors in memory with full ones on disk for re-scoring, and give the biggest firms their own replicas so one burst can't slow others."
