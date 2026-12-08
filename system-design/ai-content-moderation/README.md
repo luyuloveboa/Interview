@@ -1,6 +1,6 @@
 # Content Moderation Pipeline · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/1cVTj5VY28WTq87mrAPwNE · PDF: [ai-content-moderation.pdf](ai-content-moderation.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/4EEdyzREQWaraKqQZaiNKq · PDF: [ai-content-moderation.pdf](ai-content-moderation.pdf)
 
 > Part 2 · Design: cheap hash and rule checks block known-bad content before it posts; an async classifier ensemble scores everything else; a decision engine auto-acts on confident cases and sends the rest to human review ordered by expected harm; every decision is logged and appealable
 
@@ -30,7 +30,7 @@ Below the line: account-level enforcement (bans, integrity signals), ads review,
 **Core (internal)**
 
 - POST /check {item_id, author, type, text, media_urls, surface} → sync verdict: allow | block (+ policy) | hold (media still being hashed) (DD1)
-- Content events (Kafka): item.created, item.edited (edits also go through /check) → async scoring; view counts arrive as aggregated counters per item, emitted when they cross thresholds
+- Content events (Kafka): item.created, item.edited (edits also go through /check) → async scoring; view counts arrive as aggregated counters per item, emitted when they cross thresholds; reports and appeals on their own topic → Decision engine
 - POST /reports {item_id, reason}; POST /appeals {item_id, decision_id, text}
 - GET /review/next (reviewer tool) → item, context, suggested policy; POST /review/{task_id} {decision, policy, notes}
 
@@ -44,14 +44,13 @@ Auth: internal service credentials; reviewers by SSO with role-based access to s
 
 **Core**
 
-- **item**: item_id, author, type, text, media, surface, visibility (held / visible / limited / removed), reach so far
+- **item**: item_id, author, type, text, media (+ perceptual hashes), surface, visibility (held / visible / limited / removed), reach so far, latest scores (written by the Decision engine)
 - **policy**: policy_id, version, severity, thresholds per region and surface
 - **decision**: decision_id, item_id, policy@version, source (hash, model@version + score, reviewer), action, time
 
 **Used by the deep dives**
 
 - **hash bank** (DD1, DD3): perceptual hashes (PDQ for images, TMK+PDQF for video) and text fingerprints of known violating content, one bank per policy, each with its action (block, or send to review)
-- **media hash index** (DD3): hashes of all posted media, to find copies already posted
 - **review task** (DD2): item, suspected policy, priority (expected harm), queue (language, policy, sensitivity), assignee
 - **report** (DD4): item_id, reporter, reason; deduplicated per item
 - **appeal** (DD4): decision_id, author's text, second reviewer, outcome
@@ -93,15 +92,17 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** a fast synchronous tier for what must never appear, and an asynchronous ensemble for everything else
 
-- Sync tier (< 50 ms lookup at post time): perceptual-hash matching against hash banks of known child-safety and terrorist content (industry banks plus our own), exact and near matches, and cheap text checks (known spam URLs, blocked phrases). Images are hashed on upload; video hashing (TMK+PDQF) needs the whole file decoded, so it runs during upload and transcode and the video stays invisible until its hash is checked. A match blocks the item before it is visible
-- Fail-safe: if the sync tier is down, media fails closed (held invisible until checked) and text fails open (posted, then scored async); hash matching runs on redundant replicas, so this is rare
-- Async tier: every item is published as an event to Kafka and scored within seconds by an ensemble: text classifiers per policy and language, image and video models (video sampled into key frames), and a multimodal LLM for nuanced cases (sarcasm, context, coded language), which runs only on items the cheaper models find uncertain, since it costs far more per item
-- Each model returns a score per policy; results go to the Decision engine (DD2)
-- Size: \~30k items/s at peak through the sync tier's text checks; only \~10% are media, so \~3k hash lookups/s against \~100M image hashes (\~3 GB, fits in memory; replicated for QPS and availability, not sharded); video banks are sized separately (TMK signatures are far larger, so frame-level PDQF hashes are indexed and TMK verifies matches); the async tier runs cheap models on all \~12k/s and the LLM on a few percent, \~500/s
+- Sync tier (< 50 ms): perceptual-hash matching against banks of known child-safety and terrorist content (industry banks plus our own) and cheap text checks (spam URLs, blocked phrases); a match blocks the item before it is visible
+- Video: hashing (TMK+PDQF) needs the decoded file, so it runs during upload and transcode, and the video stays invisible until checked
+- Fail-safe: if the sync tier is down, media fails closed (held) and text fails open (posted, then scored async)
+- Async tier: every item goes to Kafka and is scored within seconds by per-policy text, image and video models; a multimodal LLM runs only on items the cheaper models find uncertain; scores go to the Decision engine (DD2)
+- Size: \~30k items/s at peak; \~3k hash lookups/s against \~100M image hashes (\~3 GB, in memory, replicated not sharded); cheap models on all \~12k/s, the LLM on a few percent (\~500/s)
 
-**Why two tiers:** the worst content must never be seen even once, and it is mostly known; everything else can afford seconds for a better decision
+**Trade-off:** I chose a sync hash tier plus async scoring because the worst content is mostly known, hash lookups take milliseconds, and everything else can wait seconds for a better model. Running the full ensemble synchronously also works and is better for low-volume, high-risk surfaces (ads, live titles); I'd switch there if seconds of exposure were unacceptable.
 
 **When things fail:** the async tier falls behind → Kafka buffers; new items get limited distribution (followers only, not recommended) until scored
+
+**In the interview:** "Known-bad content is blocked synchronously by hash match in under 50 ms; everything else posts and is scored async within seconds, with an LLM only for uncertain items, so posting never waits on a big model."
 
 ### Step 2 · DD2 Thresholds and harm-ranked human review
 
@@ -113,17 +114,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** a Decision engine with per-policy thresholds, and a human review queue ordered by expected harm
 
-- Thresholds per policy (and region, surface): above a high-precision threshold → act automatically (remove, limit reach, age-gate, warning screen); in a middle band → human review; below → no action. The upper threshold is set from a stratified labelled sample per region, language and surface (prevalence differs, so precision does too) to keep automatic removals above the policy's precision target (e.g. 95–99%); the lower edge of the review band is set from a recall target for severe policies; both are recalibrated after every model change
-- Enforcement: the Decision engine publishes each action (remove, limit, age-gate, restore) to the event stream; the Post service consumes it and updates the item's visibility
-- Priority: each review task's score is expected harm = P(violation) × severity × predicted reach (views per hour so far, followers, surface). A violent post going viral outranks a mild one with three views, whatever arrived first
-- Routing: tasks go to reviewers by language, policy expertise and clearance (child-safety queues need specialists); each task shows context (thread, author history) and blurs graphic media until clicked
-- Wellbeing: caps on graphic content per shift, rotation between queues, mandatory breaks
-- Quality: a sample of decisions is double-reviewed; disagreement rates per policy and reviewer are tracked, and labels feed model retraining
-- Size: \~10M reports/day are deduplicated per item and triaged by the same score, so most close without review; \~2M reviews/day at \~30 s each (video takes longer) ≈ \~17k reviewer-hours/day ≈ \~2.8k reviewers on shift each day at \~6 productive hours, \~4k people for 7-day coverage
+- Thresholds per policy, region and surface: above a high-precision threshold → act automatically (remove, limit reach, age-gate, warning screen); middle band → human review; below → no action. Set from stratified labelled samples to hit a precision target (e.g. 95–99%) and, for severe policies, a recall target; recalibrated after every model change
+- Enforcement: the Decision engine publishes actions to the event stream, the Post service applies them; reports arrive on their own topic
+- Priority: expected harm = P(violation) × severity × predicted reach, so a violent post going viral outranks a mild one with three views
+- Routing by language, policy and clearance (child safety needs specialists); graphic media blurred until clicked; exposure caps and rotation per shift
+- Quality: a sample is double-reviewed, disagreement is tracked per policy and reviewer, and labels feed retraining
+- Size: \~2M reviews/day × \~30 s ≈ 17k reviewer-hours/day ≈ \~2.8k reviewer-days/day at \~6 productive hours (\~4k people for 7-day coverage)
 
-**Why expected harm, not FIFO:** reviewer time is the scarce resource; spending it where harm is largest prevents the most damage
+**Trade-off:** I chose fixed per-policy thresholds and one harm-ranked queue because both are easy to audit, explain and tune. Learned routing (a model predicting which reviews change outcomes) also works and is better at very high volume with rich label history; I'd switch if reviewers spent over \~30% of their time on items closed as no violation.
 
-**When things fail:** the review backlog grows → priorities still hold (the worst items first), and low-harm tasks expire into no action with sampling for quality; severe policies (child safety, terrorism) never expire
+**When things fail:** the review backlog grows → the worst items still come first; low-harm tasks expire into no action (sampled for quality); severe policies never expire
+
+**In the interview:** "A Decision engine auto-acts above a high-precision threshold per policy and sends the middle band to humans, ordered by P(violation) × severity × reach, so viral harmful content reaches a reviewer first."
 
 ### Step 3 · DD3 Copies and viral content
 
@@ -133,17 +135,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** removed content returns as copies and edits, and a viral item spreads before review
 
-**Changed:** actioned items feed the hash banks; fast-spreading items are re-scored and escalated
+**Changed:** confirmed removals feed the hash banks; the re-scan job and reach-triggered re-checks find copies already posted
 
-- Copy matching: when a human confirms a removal, the item's perceptual hash (PDQ for images, TMK+PDQF for video) and a text fingerprint (MinHash) are added to that policy's bank with a time-to-live, so model false positives never become blocks; copies of model-only removals are caught by the classifiers scoring them like any new item. Crops, filters and re-encodes still match within a distance threshold. Severe policies block on match; others send every match to review, since the same image can be reused in news or counter-speech
-- Cluster action: copies already posted are found in a separate media hash index of all posted media (tens of billions of hashes, sharded Hamming search), and the decision is applied automatically only for severe policies; on other policies every match (exact or near) goes to review, since news or counter-speech often reuses the same media
-- Virality: the view counter stream raises an item's re-check when its reach crosses thresholds (e.g. 10k, then 100k views): it is re-scored with larger models and its review priority rises with its predicted reach; very fast-spreading borderline items can get temporarily limited distribution while waiting for review
-- New accounts and new content types start with tighter distribution limits until they build history
-- Size: an image bank of \~100M PDQ hashes × 32 B ≈ 3 GB, held in memory with a nearest-neighbour index (e.g. multi-index hashing on Hamming distance); only confirmed removals feed it, so it grows slowly
+- Copy matching: when a human confirms a removal, the item's perceptual hash and a text fingerprint (MinHash) join that policy's bank with a TTL (model-only removals never become blocks); crops and re-encodes still match; severe policies block on match; for others the bank match (policy, distance) rides on the item.created event to the Decision engine, which opens a review task (news reuses media)
+- Copies already posted: each item's media hashes are stored with it at upload; the re-scan batch job (DD4) checks still-visible items against the bank, highest reach and most recent first, and reach re-checks catch any copy that starts spreading
+- Virality: view counters trigger a re-check when reach crosses thresholds (e.g. 10k, then 100k views): re-scored with larger models and review priority raised; fast-spreading borderline items get limited distribution while waiting
+- Size: \~100M PDQ hashes × 32 B ≈ 3 GB in memory with a Hamming-distance index; only confirmed removals feed it, so it grows slowly
 
-**Why hashes, not re-running classifiers on copies:** a hash match is milliseconds and near-exact; once a human has decided, copies should get the same decision, not a new probabilistic one
+**Trade-off:** I chose the existing re-scan job and reach checks for old copies because the copies that matter are recent or spreading, and no new index is needed. A separate index of all posted media hashes (tens of billions, sharded Hamming search) also works and is better when every old copy must go within minutes; I'd switch if regulation demanded that.
 
-**When things fail:** the hash index is being rebuilt → the previous version keeps serving; new hashes are applied as an overlay until the rebuild finishes
+**When things fail:** the bank's index is being rebuilt → the previous version keeps serving, with new hashes applied as an overlay
+
+**In the interview:** "Once a human confirms a removal its hash joins the bank, so re-uploads are blocked at post time; copies already posted are found by the re-scan job and reach re-checks, highest reach first, with no extra index."
 
 ### Step 4 · DD4 Reports, appeals, audit and re-scans
 
@@ -153,15 +156,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** decisions must be explainable and reversible, and policy or model changes must reach existing content
 
-**Added:** reports and appeals flows, an immutable Decision log, and re-scans
+**Added:** appeals, an immutable Decision log, and re-scans
 
-- Reports and appeals ride the same event stream; the ensemble passes them through with the item's scores to the Decision engine, which turns appeals into tasks for a different reviewer
-- Reports are deduplicated per item: many reports raise the item's priority (weighted by reporters' past accuracy), they don't create many tasks
-- Appeals go to a different reviewer than the original decision, with the author's explanation; overturned decisions restore the item and the copies its cluster action removed, remove our hash from the bank (industry-bank hashes get a local exception instead), and become training data. A user report on an auto-actioned item of their own routes to appeal, and reporters are told the outcome
-- Decision log: every action records item, policy@version, source (hash match, model@version + score, reviewer id) and time, append-only. It powers user notices ("removed for X"), appeals, audits, legal requests and transparency reports
-- Re-scans: a new policy or model version runs in shadow first (scores without acting, compared with current decisions); once enabled, a batch job on dedicated batch capacity re-scores still-visible content above a reach cutoff or newer than \~7 days (cheap models first, the LLM only on uncertain items), highest reach first, then most recent; 30 days of everything would be \~30B items, about a month of the async tier
-- Severe cases (child safety) are reported to the authorities as the law requires, with evidence preserved under restricted access
+- Reports and appeals: the Post service publishes them on their own topic, read by the Decision engine directly (not through the classifiers), which attaches the item's latest scores. Deduplicated per item, they raise its priority (weighted by reporters' accuracy); most of \~10M/day close without review
+- Appeals go to a different reviewer with the author's explanation; an overturn restores the item, removes our hash from the bank (industry hashes get a local exception) and becomes training data
+- Decision log: every action records item, policy@version, source (hash, model@version + score, reviewer) and time, append-only; it powers notices, appeals, audits, legal reports (e.g. child safety) and transparency reports
+- Re-scans: a new policy or model runs in shadow first; once enabled, and hourly as new hashes join the bank, a batch job re-checks still-visible content above a reach cutoff or newer than \~7 days, highest reach first (cheap models first)
 
-**Why log the model and policy versions:** "why was this removed?" must be answerable months later, after both have changed
+**Trade-off:** I chose sending reports and appeals straight to the Decision engine because they need a decision, not a new score, and the engine already has the scores and thresholds. Re-scoring every reported item through the ensemble also works and is better when reports often follow edits or new context; I'd add it if many upheld reports had stale scores.
 
-**When things fail:** the decision log is unavailable → each action and its record are written durably first (Kafka), applied right away, and copied to the log when it recovers, so blocking is never delayed
+**When things fail:** the decision log is unavailable → each action is written durably to Kafka first, applied right away, and copied to the log when it recovers
+
+**In the interview:** "Reports and appeals go straight to the Decision engine on their own topic; appeals get a different reviewer, every action is logged with policy and model versions, and policy changes re-scan high-reach and recent content first."
