@@ -1,6 +1,6 @@
 # Dropbox · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/Q9Q4VTx6fycgrd4Skdz9GE · PDF: [dropbox.pdf](dropbox.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/85VZWZKBtoR73CmbG5uyvS · PDF: [dropbox.pdf](dropbox.pdf)
 
 > Part 2 · Design: bytes go straight to S3 in chunks; a change log per namespace keeps devices in sync
 
@@ -30,7 +30,7 @@ Out of scope: editing files, viewing files without downloading them
 **Core**
 
 - POST /files {name, parent_id, size, chunk_hashes} · POST /files/{id}/versions {chunk_hashes, based_on_version} → version (new file or new version)
-- POST /files/{id}/versions/{v}/upload-urls {chunks: [hash, sent_sha256]} → presigned PUTs for the next \~100 missing chunks · POST …/complete
+- POST /files/{id}/versions/{v}/upload-urls {chunk hashes} → presigned PUTs for the next \~100 missing chunks · POST …/complete
 - GET /files/{id} → metadata · GET /files/{id}/versions/{v} → ordered chunk hashes and sizes
 - GET /files/{id}/versions/{v}/download-urls?chunks= → signed URLs, \~100 at a time
 - POST /files/{id}/shares {user_ids, role} (the first share creates the item's namespace, DD5) · GET /shared-with-me?cursor=
@@ -48,13 +48,13 @@ Auth: user session on every call; upload and download URLs are short-lived and s
 **Core**
 
 - **file**: file_id PK, namespace_id (containing namespace), parent_id, name, latest_version, updated_at, deleted_at, status (pending / live); UNIQUE (namespace_id, parent_id, name) for live files
-- **file_version**: (file_id, version) PK → ordered chunk hashes, based_on_version, status (uploading / committed)
+- **file_version**: (file_id, version) PK → ordered chunk refs (namespace_id, hash), based_on_version, last ref batch, status (uploading / committed)
 - **namespace**: namespace_id PK, owner_id (every user has a root namespace), next_seq (DD3)
 - **share**: (file_id, user_id) PK, role (Step 0; namespace members in DD5)
 
 **Used by the deep dives**
 
-- **chunk**: (namespace_id, hash) PK → S3 key (indexed), size, codec (none / zstd), stored size, ref_count, state (pending / stored / handed_over), created_at, unreferenced_since (indexed); **chunk ref**: (namespace_id, hash, file_id, version), written at /complete and removed with the version, for GC's point checks
+- **chunk**: (namespace_id, hash) PK → S3 key, size, ref_count, state (pending / stored), created_at, unreferenced_since (indexed); the namespace that uploaded it keeps it, even after a share (DD5)
 - **change log**: (namespace_id, seq) PK → file_id, op, version, target namespace_id (for added / removed / moved); **file location** (key-value, sharded by file_id): file_id → namespace_id
 - **member**: (namespace_id, user_id) PK, role, mount path; a copy keyed (user_id, namespace_id). A root namespace's only member is its owner; DD5 adds shared ones
 - **device state** (on the device): last seq per namespace; per file: file_id → local path, synced version, chunk hashes
@@ -99,19 +99,20 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** chunked uploads straight to S3 with presigned URLs; Chunk GC job
 
-- The client splits the file into \~8 MB chunks (fixed size here; content-defined from DD4) and hashes each (SHA-256). POST /files (or /versions) sends the hash list; the new version stays `uploading`
-- upload-urls returns presigned PUTs for the next \~100 chunks the server doesn't have. A 50 GB file (\~6,400 chunks) asks again as it goes; after a crash the same call returns only what's still missing
-- Each URL allows PUTs to one key for \~15 min and carries the sent bytes' SHA-256 (x-amz-checksum-sha256), so S3 rejects corrupted bytes
-- Chunks go straight to S3 in parallel (4–8 at a time); our servers never proxy the bytes. upload-urls first writes each chunk's row as pending with its unique S3 key (the first request fixes the codec; a repeat request for a pending row gets the same key and that codec, re-encoding the chunk if its own differs (every client supports none and zstd), a URL signed for its own sent checksum, and refreshes created_at; pending GC re-checks it under the row lock); S3 notifies File service as each lands and the row becomes stored, taking stored size from the event (upload-urls and /complete check S3 themselves in case the event is late). Only stored rows count as "server has it" and can be referenced
-- POST /complete: lock the version's chunk rows in hash order (as every job that changes refs does, so no deadlocks) and add a reference to each (insert the ref row if absent; ref_count rises only when inserted, so a retry is harmless), in batches of \~500 per transaction for a big file (6,400 chunks), each locking the version row and requiring it still `uploading`; a final small transaction marks the version committed. A sweeper flips versions stuck `uploading` (\~7 days) to abandoned (conditional, so a late commit fails) and removes their refs in hash-ordered batches. A chunk that vanished meanwhile is returned as missing and uploaded again
-- A new file stays pending until its first /complete: invisible to other devices and not holding its name. That same transaction makes it live (or a conflicted copy) and logs it
+- The client splits the file into \~8 MB chunks and hashes each (SHA-256). POST /files (or /versions) sends the hash list; the new version stays `uploading`
+- upload-urls returns presigned PUTs for the next \~100 chunks the server doesn't have; after a crash the same call returns only what's still missing. Each URL is for one key, \~15 min, and carries the chunk's SHA-256, so S3 rejects corrupted bytes
+- Before signing, File service writes the chunk row as pending with a unique S3 key and unreferenced_since = created_at; S3's event (or a check at /complete) marks it stored
+- POST /complete adds a reference to each chunk (clearing unreferenced_since) in batches of \~500 per transaction (the version row records the last batch, so a retry doesn't count twice), then marks the version committed; a new file becomes live and is logged in that last transaction
+- Size: 50 GB is \~6,400 chunks, uploaded 4–8 at a time
 
-**Why presigned URLs:** bandwidth goes to S3, not us; S3 scales by itself and is designed for 11 nines of durability
+**Trade-off:** I chose presigned direct-to-S3 uploads because bandwidth and durability become S3's problem and resuming is just "which hashes are missing?". Proxying through upload servers also works and is better when bytes must be inspected or encrypted inline (virus scan, our own keys); I'd switch if compliance required that.
 
 **When things fail:**
 
 - Network drops → retry that one chunk
-- Upload abandoned → the sweeper above; Chunk GC then deletes its chunks. Every object has a row from before it exists (pending), so nothing in S3 is ever unknown
+- Upload abandoned → a sweeper marks versions `uploading` for \~7 days as abandoned; their chunks never got a reference, so Chunk GC deletes them
+
+**In the interview:** "The client cuts files into 8 MB chunks, hashes them and uploads straight to S3 with presigned URLs. Resuming is just asking which hashes the server still lacks; /complete then commits the version."
 
 ### Step 2 · DD2 Fast transfers anywhere: add edge network
 
@@ -123,40 +124,46 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** edge network: CloudFront for downloads, S3 Transfer Acceleration for uploads
 
-- download-urls names a version and the chunks wanted, and returns signed CDN URLs (short expiry, one chunk each, \~100 per call), so a resume never mixes versions; the client downloads in parallel, resumes with HTTP range requests and reassembles the file
+- download-urls names a version and the chunks wanted, and returns signed CDN URLs (one chunk each, short expiry, \~100 per call), so a resume never mixes versions
+- The client downloads 4–8 chunks in parallel, resumes with HTTP range requests, checks each chunk's hash and reassembles the file
 - Uploads enter the nearest edge, then cross the provider's backbone to the bucket
 - Chunks of popular shared files stay cached at the edge
-- Compression: chunk and hash the raw bytes first, then compress each text-like chunk on its own (jpg, mp4, zip are skipped), so an edit still changes only a few chunks. The client gives upload-urls each sent body's checksum for S3 to verify. Uncompressed chunks need nothing more (that checksum is the raw hash, the dedup key); a compressed chunk's row becomes stored only after a small in-region verifier pool (autoscaled on its queue, \~tens of nodes at peak; a backlog only delays `stored`) decompresses it (output capped at the 8 MB chunk size) and checks the raw hash, deleting mismatches, so bad bytes can never be deduped against
+- Size: one 8 MB chunk per request keeps retries cheap; a few parallel streams fill most home links
 
-**Why signed URLs:** the CDN serves private content without calling our servers, and a leaked URL dies within minutes
+**Trade-off:** I chose managed CloudFront + Transfer Acceleration because they sign URLs natively and add no servers of ours. Our own edge proxies or multi-region buckets also work and are better when we need custom edge logic or must cut CDN cost at very large scale; I'd switch if CDN spend dominated.
 
 **When things fail:**
 
 - An edge is down → the client retries through another edge, or straight from S3
 - A corrupted chunk fails its hash check and is downloaded again
 
-### Step 3 · DD3 Sync: change log, Kafka, notifications
+**In the interview:** "Downloads go through CloudFront with short-lived signed URLs per chunk, uploads through S3 Transfer Acceleration. Far-away users get edge speeds, and our servers still never touch the bytes."
 
-![Step 3 · DD3 Sync: change log, Kafka, notifications](diagrams/step-3.png)
+### Step 3 · DD3 Sync: change log + push hints
+
+![Step 3 · DD3 Sync: change log + push hints](diagrams/step-3.png)
 
 #### DD3 · Sync across devices
 
 **Problem:** a change on one device should show on the user's other devices within seconds, without \~250M devices polling
 
-**Added:** change log per namespace, Kafka (CDC), Notification service (WebSocket), registry (Redis)
+**Added:** change log per namespace; Notification service (WebSocket); pub/sub in the Registry (Redis)
 
-- A namespace is a root of files (a user's own; later each shared item, DD5). Metadata DB is sharded by namespace_id; a cached table maps file_id → namespace_id
-- Every metadata change appends (namespace_id, seq) → file, op, version in the file row's transaction; seq comes from incrementing the namespace's next_seq row there, so a cursor never skips one. That row serializes one namespace's commits (\~200/s at \~5 ms each); beyond that (automation feeding a folder), one transaction commits up to \~50 queued commits with a block of seqs, each in its own savepoint so a conflict fails alone
-- The client uploads local edits (DD1, DD4) and keeps a cursor per namespace; sync = GET /changes?cursors=…, then changed files' chunk lists, downloading only missing chunks
-- No polling: devices keep a WebSocket to the Notification service (\~250M, \~1M per node → \~300 nodes). Registry (Redis): namespace → members, user → devices, device → node, fed by CDC. CDC → Kafka (keyed by namespace) → the node reading that partition forwards "namespace changed" to members' devices
-- Conflicts: /complete's final transaction (marking the version committed) does a compare-and-set on latest_version (= based_on_version), and UNIQUE (namespace_id, parent_id, name) catches two new files or renames with one name. The loser commits as a new file "name (conflicted copy, Laptop)" that keeps its version's refs
-- Log kept \~30 days (\~2.5k commits/s → \~6.5B entries, \~650 GB); an older cursor gets "reset": the device re-lists the namespace (noting its start seq), fetches chunk lists where versions differ, deletes unlisted local files (unsynced edits become conflicted copies), then resumes from that seq (a root reset also re-reads GET /namespaces)
+- A namespace is a root of files (a user's own; later each shared item, DD5); Metadata DB is sharded by namespace_id
+- Every metadata change appends (namespace_id, seq) → file, op, version in the same transaction, seq from the namespace's next_seq row
+- The client keeps a cursor per namespace; sync = GET /changes?cursors=…, then changed files' chunk lists, downloading only missing chunks
+- Push: each device keeps a WebSocket to a Notification node, which subscribes in Redis to its devices' namespaces. After commit, File service publishes "namespace changed (seq)"; nodes forward it
+- Conflicts: /complete's last transaction compare-and-sets latest_version (= based_on_version) and UNIQUE (namespace_id, parent_id, name) holds; the loser becomes "name (conflicted copy, Laptop)"
+- Size: \~250M connections at \~1M per node → \~300 nodes; log kept \~30 days (\~650 GB). An older cursor gets "reset" and re-lists the namespace
 
-**Why cursor + push hint:** pushes may be lost or doubled; the cursor is the truth. Devices also call /changes on (re)connect and hourly (\~70k/s); if all cursors are current, a Redis cache of each namespace's latest seq answers (raised on commit, set only if greater, \~1 min TTL, not trusted below a hint's seq; \~10 GB, ≤ 10k writes/s, \~1M reads/s in a poll storm)
+**Trade-off:** I chose publish-after-commit on one small Redis cluster instead of Kafka because a lost hint only delays sync and the cursor is the truth. CDC → Kafka also works and is better when other consumers need every change in order (search, audit); I'd switch when such a consumer appears.
 
 **When things fail:**
 
-- Notification service down → devices poll /changes every \~5–10 min (\~0.5M/s, mostly cache hits); a shard primary fails → its sync standby takes over
+- A crash between commit and publish, or a dropped message → that hint is lost; devices also call /changes on (re)connect and hourly
+- Notification service down → devices poll every \~5–10 min; a shard primary fails → its sync standby takes over
+
+**In the interview:** "Every commit appends to a per-namespace change log and devices sync by cursor. After commit, File service publishes 'namespace changed' on Redis pub/sub to the WebSocket nodes; a lost hint only delays sync."
 
 ### Step 4 · DD4 Upload only what changed
 
@@ -169,16 +176,17 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** File service dedups chunks per namespace; Chunk GC uses reference counts
 
 - A file version is an ordered list of chunk hashes. After a change the client re-hashes and uploads only chunks the server doesn't have; the new version reuses the rest
-- Content-defined chunking (boundaries set by a rolling hash, \~8 MB on average) keeps most chunks unchanged even when bytes are inserted near the start of a file
-- Dedup is per namespace: chunks are stored under (namespace, hash). Dedup across users would let someone test whether another user has a given file
-- Old versions keep their chunk lists, so version history and undelete are cheap; after 30 days a cleanup drops old versions and deleted files and lowers their chunks' ref counts in hash-ordered batches
-- A new chunk row starts with unreferenced_since = created_at; the first reference clears it, and when ref_count drops back to 0 the same transaction sets it again. An index on it lists only zero-ref chunks, so Chunk GC reads that index, never the whole table, and deletes after a 30-day grace (never-referenced chunks: \~7 days, DD1)
-- No global mark-and-sweep: \~1 EB in 8 MB chunks is \~125B rows, too many to scan. Before deleting, GC checks only its candidates, by point lookups in the chunk ref index (namespace, hash, file_id, version; at least one row per stored chunk, \~125B+ rows ≈ \~20–25 TB with index overhead, sharded with the chunks): rows are inserted in /complete's transactions, deleted in the hash-ordered batches that drop old versions, and moved with the chunks (DD5). A slow audit recounts a sample against version lists and alerts on mismatches
-- The GC re-checks ref_count = 0 under the chunk's row lock, the same lock /complete takes to add a reference, so a chunk can't vanish under a new version. Each upload gets a unique S3 key, recorded in the chunk row, so GC only deletes the object its row names, never a fresh re-upload
+- Content-defined chunking (boundaries from a rolling hash, \~8 MB on average) keeps most chunks unchanged even when bytes are inserted near the start
+- Dedup is per namespace, (namespace, hash): dedup across users would let someone test whether another user has a given file
+- Old versions keep their chunk lists (cheap history); after 30 days a cleanup drops them and lowers ref counts
+- New chunk rows start with unreferenced_since set; when ref_count drops to 0, that transaction sets it again; GC reads only that index and deletes after a 30-day grace, re-checking ref_count = 0 under the row lock /complete also takes
+- Size: \~1 EB in 8 MB chunks is \~125B rows, far too many for a mark-and-sweep scan
 
-**Why:** most edits touch a few chunks, so uploads shrink from gigabytes to megabytes
+**Trade-off:** I chose ref counts with a 30-day grace and S3 versioning because GC touches only candidates and a counting bug has weeks to surface. A per-reference index with mark-and-sweep audits also works and is better for proving no live chunk is ever freed; I'd add it if a ref-count bug ever did.
 
-**When things fail:** a ref-count bug could free a live chunk, so deletes wait out the 30-day grace, the pre-delete ref-index check catches it, and S3 versioning keeps deleted objects a few more days for recovery
+**When things fail:** a ref-count bug frees a live chunk → the grace period and S3 versioning (deleted objects kept a few more days) let us restore it
+
+**In the interview:** "Files are lists of content-defined chunk hashes, so an edit re-uploads only changed chunks, deduped per namespace. Ref counts and a zero-ref index drive GC, with a 30-day grace and S3 versioning as safety nets."
 
 ### Step 5 · DD5 Sharing and access control
 
@@ -190,12 +198,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** a shared file or folder becomes its own namespace; members are stored both ways
 
-- Sharing creates a namespace (own change log, the whole subtree) with member rows (namespace_id, user_id, role, mount path)
-- A background job (not drawn) moves the item one file at a time: mark it moving (commits get a retryable error), copy its rows, flip its location entry, and log "moved to namespace X" so devices keep their local copies. Chunks change owner without copying: the old row is first marked handed_over (GC skips it while its move job runs; upload-urls and /complete get a retryable error), the new namespace's row takes the same S3 key, then the old row is dropped. If the new namespace already has that hash, its row takes the refs; the old row is deleted with its object once the job finishes (if the new row is pending, the two swap keys first). Chunks hand over once the whole subtree has moved (until then a moved file's chunks resolve through the source namespace, recorded on the move job), the job is resumable, and a reaper finishes any half-done move. Marking handed_over and checking for refs from files left behind happen in one transaction under the row lock; chunks still used by them are server-side copied instead, so each namespace's GC deletes only its own objects
-- The member row is written with an outbox row; File service's relay (not drawn) applies it on the recipient's shard: the reverse row (user_id, namespace_id) for "shared with me", and "namespace added" in the recipient's own change log, so their devices add a cursor and get its pushes (DD3). Unsharing does the same with "removed". Replays are harmless; lag is seconds
-- Big shared folders (a whole company): push hints carry the namespace's latest seq and are coalesced per device and namespace (at most one every few seconds, with jitter); /changes reads the log's recent tail from a replica whose max seq for that namespace (one index lookup) has reached the hint's seq, else the primary, so one edit doesn't send \~60k reads to the primary at once
-- File service checks membership for reads (/changes, listings, chunk lists, download URLs) and the editor role for writes; URLs live minutes, so revoking takes effect quickly
+- Sharing creates a namespace (own change log, whole subtree) with member rows (namespace_id, user_id, role, mount path)
+- A background job moves the item's file rows one file at a time: mark it moving (commits get a retryable error), copy its rows, flip its location entry, and log "moved to namespace X" so devices keep their local copies
+- Chunks never move: they stay in the namespace that uploaded them, and moved versions keep referencing them by (namespace, hash). New uploads dedup within the shared namespace
+- Via an outbox that the same background job relays, the recipient gets a reverse row (user_id, namespace_id) for "shared with me" and "namespace added" in their change log; unsharing logs "removed"
+- Size: a company folder may have \~60k members; hints are coalesced per device and jittered over a few seconds
+- File service checks membership for reads and the editor role for writes; URLs live minutes, so revoking takes effect quickly
 
-**Why short-lived URLs, not proxying:** S3 and the CDN move the bytes; we keep the access decision (TLS, KMS at rest)
+**Trade-off:** I chose leaving chunks where they were uploaded because sharing then moves only metadata and GC stays plain ref counts. Moving chunk ownership into the shared namespace also works and is better when a namespace must be billed or deleted as a unit; I'd switch if per-namespace storage accounting became a requirement.
 
-**When things fail:** access revoked mid-download → the current URL works until it expires (minutes); new chunk URLs are refused
+**When things fail:** access revoked mid-download → the current URL works until it expires (minutes); new chunk URLs are refused. The move job crashes → it resumes file by file
+
+**In the interview:** "Sharing turns the item into its own namespace with its own change log, and members get a reverse row for 'shared with me'. Only file rows move; chunks stay put, so sharing a huge folder copies no bytes."
