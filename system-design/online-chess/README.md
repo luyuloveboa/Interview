@@ -1,6 +1,6 @@
 # Online Chess · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/2XwH7NSzQJZGWCB8qW3Hkx · PDF: [online-chess.pdf](online-chess.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/9f5hoWw9U6Ug6yVTUTYxod · PDF: [online-chess.pdf](online-chess.pdf)
 
 > Part 2 · Design: one server owns each game and its clock; everything else is eventually consistent
 
@@ -30,9 +30,9 @@ Out of scope: chat, spectating, tournaments, anti-cheat, game analysis, friends 
 
 **Core**
 
-- POST /matchmaking {time_control} → ticket_id (join the queue; refused if you already have a ticket or a game)
-- GET /matchmaking/{ticket_id} (long-poll) → game_id, color, game_token when matched
-- WebSocket /games/{id}/live, game_token in the first message (play in real time):
+- POST /matchmaking {time_control} → ticket_id (join the queue; joining again returns the same ticket)
+- GET /matchmaking/{ticket_id} (long-poll) → game_id, color, game_token, server (the game server's address) when matched
+- WebSocket wss://{server}/games/{id}/live, game_token in the first message (play in real time):
   - client → server: join {last_ply} · move {ply, uci e.g. "e2e4"} · resign · offer_draw / answer_draw · claim_win · pong
   - server → client: ack {ply} · move {ply, uci, white_ms, black_ms} · moves since last_ply (on join) · game_over {result, reason} · ping
 - GET /leaderboard?time_control=&cursor= → top players, next_cursor
@@ -40,7 +40,7 @@ Out of scope: chat, spectating, tournaments, anti-cheat, game analysis, friends 
 
 **Below the line**
 
-- DELETE /matchmaking/{ticket_id} (cancel) · GET /games/{id} (moves, result)
+- DELETE /matchmaking/{ticket_id} (cancel) · GET /games/{id} (moves, result) · GET /games/{id}/server → current owner (after a failover)
 
 Auth: user session for HTTP; the WebSocket uses the short-lived game_token
 
@@ -50,16 +50,16 @@ Auth: user session for HTTP; the WebSocket uses the short-lived game_token
 
 - **player**: player_id PK, username, region, created_at
 - **rating**: (player_id, time_control) PK, rating, deviation (Glicko-2), games_played, updated_at
-- **game**: game_id PK, white_id FK, black_id FK, time_control, status (active / finished / aborted), result, owner_epoch, started_at, ended_at (from DD4: a header item next to its moves)
+- **game**: game_id PK, white_id FK, black_id FK, time_control, status (active / finished / aborted), result, owner_epoch, started_at, ended_at, ended_hour (GSI key, DD5) (from DD4: a header item next to its moves)
 - **move**: (game_id, ply) PK, uci, white_ms_left, black_ms_left, server_ts
 
 **Used by the deep dives**
 
 - **ticket** (Redis hash): ticket_id → player, time_control, rating, deviation, region, enqueued_at, status, game_id; plus one sorted set per time control: player → rating
-- **player_active** (Redis): player_id → current ticket or game; **active_game** (Game DB): player_id PK → game_id, so nobody is in two games
+- **active_game** (Game DB): player_id PK → game_id, so nobody is in two games
 - **shard_owner** (etcd): shard (= hash(game_id) mod \~4k) → game server, epoch
-- **leaderboard** (Redis): sorted set per time control + rating hash {rating, deviation, games_played}
-- **processed_game**: game_id PK, so a game's rating update is applied once
+- **leaderboard** (same Redis as the queue): sorted set per time control + rating hash {rating, deviation}
+- **processed_game** (Rating DB): game_id PK, so a game's rating update is applied once
 
 ## Part 2 · Design, step by step
 
@@ -71,21 +71,21 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### Step 0: works, but has problems
 
-**Core 1 · match:** client → API gateway → Matchmaking service, which pairs waiting players with close ratings (from Rating service) and creates the game on a Game service instance; both clients get game_id by long-poll
+**Core 1 · match:** client → API gateway → Matchmaking service, which pairs waiting players with close ratings (from Rating service) and creates the game in Game DB; both clients get game_id by long-poll
 
-**Core 2 · play:** both clients open a WebSocket to the Game service. Each move is validated, saved to Game DB and sent to the opponent
+**Core 2 · play:** both clients open a WebSocket to any Game service instance. Each move is validated, saved to Game DB and sent to the opponent
 
-**Core 3 · leaderboard:** Rating service runs ORDER BY rating on Rating DB. When a game ends, Game service asks Rating service to update both ratings (line not drawn; replaced in DD5)
+**Core 3 · leaderboard:** Rating service runs ORDER BY rating on Rating DB. When a game ends, Game service calls Rating service to update both ratings
 
 **Why start here:** the shortest path that covers all three core requirements; make it clear first, then fix problems one at a time
 
 **Problems:**
 
 1. Matching scans all waiting players; two matchmakers can put one player in two games; a fixed rating gap means long waits
-2. The two players can land on different Game service instances, so nothing holds the one true board; 1M connections
+2. The two players can land on different Game service instances, so nothing holds the one true board
 3. Who decides how much time is left? Lag makes slow connections lose time; moves can arrive twice or out of order
 4. If a Game service instance crashes, nobody takes over its games, and Postgres has to absorb \~65k move writes/s
-5. Ranking 10M players with ORDER BY and COUNT(*) on every view is slow
+5. Ranking 10M players with ORDER BY and COUNT(*) on every view is slow; a lost game-ended call leaves a game unrated
 
 **Next:** each deep dive fixes one problem; new or changed components get an orange outline
 
@@ -97,48 +97,48 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** pair players of similar skill quickly, never put one player in two games; \~800 games start per second at peak
 
-**Added:** Match queue in Redis: one sorted set per time control (bullet, blitz, rapid), scored by rating; ticket details in a hash per ticket
+**Added:** Match queue in Redis: a sorted set per time control, scored by rating; ticket details in a hash
 
-- Join: refused if the player already has a ticket or a game (player_active, SET NX). Otherwise ZADD queue:{time_control} rating player_id, and the ticket hash stores region, deviation and enqueued_at
-- Matchmaker workers (one per time control, or per rating band for big pools; a leader lease each) loop every \~100 ms: one ZRANGE over the band's waiting players in rating order (Little's law: \~1,600 joins/s × \~2 s wait ≈ 3k waiting; blitz ≈ 1.5k over \~8 rating bands, one worker each; a ZRANGE of a few hundred ≈ 1 ms) and pair neighbors; the pair must fit both players' windows, and among fitting candidates a same-region one wins
-- The window widens with waiting time: ±50 at first, ±100 after 10 s, ±200 after 30 s; high-deviation (new) players start wider
+- Join: ZADD queue:{time_control} rating player_id. A player is one member, so joining twice doesn't create a second entry
+- One matchmaker per time control (leader lease in Redis) ZRANGEs its queue every \~100 ms and pairs neighbors whose windows fit, same region first
+- The window widens with waiting time: ±50, ±100 after 10 s, ±200 after 30 s; new (high-deviation) players start wider
 - Both players are claimed atomically with a Lua script (ZREM both, only if both are still queued)
-- Creating the game is idempotent, keyed by the two ticket ids. If it fails for any other reason, both players are re-queued with their original enqueued_at. The final guard is in the Game DB, not Redis: an active_game row per player inserted with the game, deleted in the same write that finishes or aborts it, with a reaper for crashes (once games move to DynamoDB, DD4: one TransactWriteItems with both players' items, absent or already this game, plus the game header). If the insert fails, the player already in a game is dropped from the queue and only the other is re-queued, so even after a Redis failover drops writes nobody ends up in two games
-- Same-region preference relaxes after a few seconds, then any region within the window
-- The result (game_id + game_token) is written to each ticket hash and pushed via Redis pub/sub to the server holding that player's long-poll. Tickets expire after \~10 min unless the player's long-poll refreshes them, and the matchmaker drops one whose player_active no longer points to it, so a duplicate left by a Redis failover dies out
-
-**Rating system:** Glicko-2 (rating + deviation, as Lichess uses)
+- The game is created in Game DB with an active_game row per player (idempotent by the ticket ids), deleted when the game ends. If a player already has one, the other is re-queued: the final guard, even after a Redis failover
+- Size: \~1,600 joins/s × \~2 s wait ≈ 3k waiting players; a ZRANGE of a few hundred ≈ 1 ms
 
 **When things fail:**
 
-- A matched player never shows up → the game is aborted if no first move within \~20 s; the other player is re-queued with their original enqueued_at
+- No-show → aborted after \~20 s without a first move; the other is re-queued with their original enqueued_at
 - Redis primary lost → a replica takes over; clients re-send their ticket
 
-### Step 2 · DD2 One server per game: add WebSocket gateway, etcd
+**Trade-off:** I chose the Lua claim plus one active_game row because the guard sits where it must be right and Redis loss only means re-queueing. A per-player Redis lock (SET NX) with ticket TTLs rejects duplicates earlier; I'd add it if stale tickets caused many aborted games.
 
-![Step 2 · DD2 One server per game: add WebSocket gateway, etcd](diagrams/step-2.png)
+**In the interview:** "I keep the queue in a Redis sorted set per time control and pair neighbors every 100 ms with a widening window; a Lua script claims both players, and an active_game row in the DB is the real guard against double games."
+
+### Step 2 · DD2 One server per game: add etcd, connect clients straight to it
+
+![Step 2 · DD2 One server per game: add etcd, connect clients straight to it](diagrams/step-2.png)
 
 #### DD2 · One authoritative server per game
 
-**Problem:** both players' moves must go through one place that holds the board, and 1M connections can't sit on a few servers
+**Problem:** both players' moves must go through one place that holds the board; 1M connections at peak
 
-**Added:** WebSocket gateway, Game ownership in etcd
+**Added:** Game ownership in etcd; clients connect straight to the game's server
 
-- Each live game lives in memory on exactly one game server (one actor per game: board, clocks, move list). All moves are validated and ordered there
-- Ownership is by shard, not by game: game_id hashes into \~4k shards, and etcd maps shard → server, epoch with one lease per server. \~100 game servers × \~5k games each, so a crash pauses \~1% of games
-- Matchmaking creates the game on the server that owns its shard, using the shard map it caches from etcd (that read isn't drawn)
-- Clients connect to any WebSocket gateway; it finds the owner in its cached shard map (kept fresh by an etcd watch) and forwards over a persistent gRPC stream. The game server pushes each move to both players
-- Latency budget (same region): client → gateway \~30 ms, → game server \~2 ms, validate \~1 ms, → opponent \~30 ms ≈ 65 ms (≈ 85 ms with DD4's write), well under 200 ms
-- Sizing: 1M connections at \~100k per gateway ≈ 10 gateways (20 with headroom)
-
-**Why a separate gateway:** TLS and heartbeats for 1M sockets scale on their own, and a game server restart doesn't drop connections
-
-**Why etcd:** strongly consistent leases with an epoch. A server that has lost its lease (GC pause, network split) may still think it owns its games for a moment, but the epoch check in the store rejects its writes (DD4)
+- Each live game lives in memory on exactly one game server (one actor per game: board, clocks, move list); all moves are validated and ordered there
+- game_id hashes into \~4k shards; etcd maps shard → server, epoch, with one lease per server
+- Matchmaking returns the owner's address (from its cached shard map) with game_id. Both clients open a WebSocket straight to that server, which loads the game from Game DB on the first join and pushes each move to both players
+- Sizing: \~100 game servers × \~5k games (\~10k sockets) each, so a crash pauses \~1% of games
+- Latency (same region): client → server \~30 ms, validate \~1 ms, → opponent \~30 ms ≈ 65 ms (≈ 85 ms with DD4's write), under 200 ms
 
 **When things fail:**
 
-- A game server dies → a controller moves its shards to the others; gateways see the change through their watch
+- A game server dies → a controller moves its shards; clients ask GET /games/{id}/server for the new owner and reconnect (DD4)
 - etcd unavailable → servers can't renew leases; after the TTL they stop accepting moves and games pause (consistency over availability)
+
+**Trade-off:** I chose direct WebSockets because \~10k sockets per server is easy, it removes a hop and a tier, and one lookup handles failover. A WebSocket gateway tier is better when deploys must not drop sockets or spectators far outnumber players; I'd add one if either became real.
+
+**In the interview:** "Each game lives on one server, chosen by shard ownership in etcd; matchmaking hands both clients that server's address, and after a crash they look up the new owner and reconnect."
 
 ### Step 3 · DD3 Fair clocks and move order
 
@@ -157,9 +157,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Running out of time is decided by a timer on the server, never by a client
 - Premoves are queued on the client and sent the instant the opponent's move arrives
 
-**Why server time:** client clocks drift and can be tampered with; one authority means one truth
-
 **When things fail:** a delayed or duplicated message can't change the game, because the ply must match; a drifting client clock is corrected on every move
+
+**Trade-off:** I chose server-only clocks with a ping-based lag credit capped at \~0.5 s because one authority can't be tampered with and the cap limits abuse. Trusting client-reported think time within a per-game lag quota also works and is fairer on jittery mobile links; I'd switch if mobile players' time-loss complaints grew.
+
+**In the interview:** "The server owns both clocks and accepts a move only if its ply is the next one, so duplicates and reordering can't change the game; I credit measured lag back, capped at half a second."
 
 ### Step 4 · DD4 Crashes and reconnects: add DynamoDB game store
 
@@ -171,39 +173,39 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Game store in DynamoDB, written before every ack; resume from the last ply
 
-- Each game has a header item (game_id, ply 0) holding owner_epoch, players and status. A server that takes over a shard bumps the epoch of each game it loads
+- Each game has a header item (game_id, ply 0) holding owner_epoch, players and status; matchmaking creates it with both players' active_game items in one TransactWriteItems; the transaction that writes the result or abort deletes both
 - Each move is one TransactWriteItems: check header epoch = mine, and put (game_id, ply) only if that ply doesn't exist. Only then is it acked and broadcast. Clocks are saved with each move
-- Game server dies → its shards move (\~5 s); players see "reconnecting" and both clocks are paused. The new owner first bumps each game's epoch (conditional write on the header), then reads its moves and resumes, so no old-owner write can land after that read. The old server's writes now fail the epoch check
-- A player's own network drops → their clock keeps running (normal chess rules); on reconnect the client sends join {last_ply} and gets the missing moves; after \~60 s away the opponent can claim the win
-- Latency: the transaction adds \~10–20 ms (p95), so a move reaches the opponent in \~85 ms in-region. Cross-region pairs (matched after the region rule relaxes) are hosted near one player; the 200 ms p95 target is for same-region games
-- Size: \~65k moves/s at peak (\~25–35k on average) × \~250 B ≈ 0.55–0.75 TB/day; finished games are marked with their result and moved to S3 after \~30 days
-
-**Why DynamoDB:** \~65k move writes/s is too much for one Postgres; DynamoDB is partitioned by game_id and its conditional writes give strict order and fencing
-
-**Why pause:** a new owner that might be missing a move must not let play continue; a few seconds' pause is recoverable, a corrupted game isn't
+- Game server dies → its shards move (\~5 s); both clocks pause and clients look up the new owner and rejoin with last_ply. The new owner first bumps each game's epoch (conditional write), then reads its moves and resumes, so the old server's writes fail the epoch check
+- A player's own network drops → their clock keeps running; on reconnect, join {last_ply} returns the missing moves; after \~60 s away the opponent can claim the win
+- Size: \~65k moves/s × \~250 B ≈ 1.4 TB/day at peak; the average is \~half (≈ 0.7 TB/day); finished games move to S3 after \~30 days
 
 **When things fail:** a slow write means no ack yet; the client shows the move as pending and retrying the same ply is safe
 
-### Step 5 · DD5 Leaderboard: add Kafka, Rating worker, Redis
+**Trade-off:** I chose DynamoDB with a conditional write per move because 65k writes/s partition cleanly by game_id and one condition gives ordering and fencing. Postgres sharded by game_id also works and is better if the team needs SQL over games; I'd switch if per-write cost dominated the bill.
 
-![Step 5 · DD5 Leaderboard: add Kafka, Rating worker, Redis](diagrams/step-5.png)
+**In the interview:** "Every move is a conditional write keyed by game and ply, checked against the owner's epoch, before I ack it; after a crash the new owner bumps the epoch, replays the moves and resumes with clocks paused."
+
+### Step 5 · DD5 Leaderboard: sorted sets in the existing Redis, retried rating call
+
+![Step 5 · DD5 Leaderboard: sorted sets in the existing Redis, retried rating call](diagrams/step-5.png)
 
 #### DD5 · Leaderboard that updates in seconds
 
-**Problem:** ranking 10M players with ORDER BY and COUNT(*) on every view is too slow, and ratings must change seconds after a game
+**Problem:** ORDER BY and COUNT(*) over 10M players per view is too slow; ratings must update within seconds; a game-ended call can be lost
 
-**Added:** Kafka (game_ended events), Rating worker, Leaderboard in Redis
+**Added:** leaderboard sorted sets in the existing match-queue Redis; a retried, idempotent rating call plus a sweeper
 
-- A small stream relay reads DynamoDB Streams and forwards only finished-game records to Kafka (the stream also carries every move)
-- Rating worker computes Glicko-2 for both players and updates Rating DB in one transaction (locking both rows in player_id order) together with a processed_game row
-- Then, for every event, even a replay already processed, it reads both players' ratings back from Rating DB and writes Redis with a version check (a Lua script applies it only if games_played is newer). A crash between the DB commit and Redis heals on redelivery, and out-of-order writes can't go backwards
+- On game end the game server calls Rating service, retrying with backoff. Rating service computes Glicko-2 and commits both rating rows with a processed_game row in one transaction; a retry that finds processed_game skips the math
+- Then (on a retry too, with the stored ratings) it writes both players to Redis: ZADD leaderboard:{time_control} and the rating hash; matchmaking reads ratings from that hash
+- A sweeper every minute lists games finished in the last hour (Game store GSI partitioned by ended_hour, sorted by ended_at) and rates any without a processed_game row
 - My rank: ZREVRANK in O(log n); top 100: ZREVRANGE, cached \~5 s; players around me: ZREVRANGE rank − 5 … rank + 5
-- A player joins a time control's set only after their first rated game in it, so 10M players × \~100 bytes ≈ 1 GB per time control is a ceiling: one Redis primary with read replicas
-- Rating service (and matchmaking through it) reads rating + deviation from the Redis rating hash; Rating DB stays the source of truth
-
-**Why a Redis sorted set:** rank and range queries are built in and O(log n)
+- Size: 10M × \~100 B ≈ 1 GB per time control; read replicas serve ranks
 
 **When things fail:**
 
-- Redis lost → rebuild from Rating DB (one scan, a few minutes); leaderboard briefly stale
-- Rating worker down → events wait in Kafka and ranks catch up afterwards
+- Redis lost → clients re-send tickets; the leaderboard is rebuilt from Rating DB in a few minutes
+- Rating service down → retries and the sweeper catch up
+
+**Trade-off:** I chose a direct call with retries plus a sweeper because it is one RPC per game (\~800/s), needs no new infrastructure, and bounds a lost call to about a minute. A game_ended event in Kafka also works and is better when several consumers (stats, anti-cheat, history) need game ends; I'd switch when the second consumer appears.
+
+**In the interview:** "When a game ends the server calls Rating service, which commits both ratings with a processed_game row so retries are safe; a sweeper catches missed games, and ranks live in sorted sets in our existing Redis."
