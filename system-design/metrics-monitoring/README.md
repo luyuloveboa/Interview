@@ -1,6 +1,6 @@
 # Metrics Monitoring · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/3U95BdrEaZKc1cm77NhsJH · PDF: [metrics-monitoring.pdf](metrics-monitoring.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/JNtc2gr86zk4JhbyWbaa62 · PDF: [metrics-monitoring.pdf](metrics-monitoring.pdf)
 
 > Part 2 · Design: Kafka buffers ingest; recent data from the TSDB, long ranges from S3 rollups
 
@@ -24,14 +24,14 @@ Out of scope: logs and traces, anomaly detection, deploying agents, billing
 - **Ingest scale:** 5M points/s from 500k servers (\~10 points/s each), \~430B points/day, \~50M active series (500k hosts × \~100)
 - **Fast queries:** dashboards return within seconds, even over days or weeks
 - **Fast alerts:** \~100k alert rules; an alert notifies < 1 minute after its condition (including its "for" duration) is met
-- **Availability:** highly available; dashboards may be eventually consistent, but alert evaluation must be reliable (no missed alerts on accepted points that arrive within the \~15 s evaluation lag; late backfill fills dashboards and rollups but doesn't page after the fact)
+- **Availability:** highly available; dashboards may be eventually consistent, but alert evaluation must be reliable (no missed alerts on stored points that arrive within the \~15 s evaluation lag; late backfill fills dashboards and rollups but doesn't page after the fact)
 - **Late data:** late or out-of-order points (network delays) are handled gracefully
 
 ### API
 
 **Core**
 
-- POST /v1/metrics (batched, compressed) [{name, type, labels {service, host, …}, timestamp, value}] → 202 once Kafka has stored the accepted points; series over the tenant's quota or new-series cap, and points with bad timestamps, are listed as refused in the response (the whole batch gets 429 only when the tenant is over its rate), and agents retry refused series only after the next filter publish (agents push)
+- POST /v1/metrics (batched, compressed) [{name, type, labels {service, host, …}, timestamp, value}] → 202 once Kafka has stored the batch; points with bad timestamps and series over the tenant's new-series rate are listed as refused in the response; 429 when the tenant is over its point rate. Series over the tenant's active-series limit are dropped later by the TSDB and counted in a refused-series metric (agents push)
 - GET /v1/query?q=&start=&end=&step= → series [{labels, points}], e.g. p99 latency by region: histogram_quantile(0.99, sum by (region, le) (rate(latency_bucket[5m])))
 - POST /v1/alerts {name, query, condition "> 500", for "5m", severity, channel_ids} → alert_id
 - POST /v1/channels {type: email | slack | pagerduty, target} → channel_id
@@ -49,14 +49,13 @@ Auth: API keys for agents; user session for the UI
 - **series**: series_id PK (hash of metric name + sorted labels), name, type (counter / gauge / histogram), labels
 - **point**: (series_id, timestamp) → value, stored compressed in TSDB chunks
 - **alert_rule**: rule_id PK, owner_id FK, query, condition, for_duration, severity, channel_ids
-- **alert_state**: (rule_id, label set) PK, state (ok / pending / firing / resolved / no_data), pending_since, last_change; **evaluator shard**: lease epoch, evaluated-through window end
+- **alert_state**: (rule_id, label set) PK, state (ok / pending / firing / resolved / no_data), pending_since, last_change, claimed_at, notified_at (NULL = notification still to send); **evaluator shard**: lease epoch, evaluated-through window end
 - **channel**: channel_id PK, type, target
 
 **Used by the deep dives**
 
 - **label index** (in the TSDB): label=value → series_ids
 - **rollup**: (series_id, resolution 5 min / 1 h, bucket_start) → min, max, sum, count, last, increase (counters and histogram buckets)
-- **notification_log**: (rule_id, label set, episode = pending_since, event) PK, claimed_at, sent_at
 - **silence**: silence_id PK, matchers, until, created_by
 
 ## Part 2 · Design, step by step
@@ -85,7 +84,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 2. \~430B points/day: a general-purpose DB stores each point in 50+ bytes
 3. A 4-week dashboard scans billions of points; many people open the same dashboards
 4. \~100k rules once a minute on one evaluator: slow, and a single point of failure
-5. Points arrive late or out of order; failing hosts flood people with pages, and a crash can lose one
+5. Points arrive late or out of order
+6. Failing hosts flood people with pages, and a crash mid-send can lose one
 
 **Next:** each deep dive fixes one problem; new or changed components get an orange outline
 
@@ -97,22 +97,23 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** 500k servers × \~10 points/s, with bursts after deploys or network recovery; the database must never be the reason points are dropped
 
-**Added:** Kafka between ingestion and storage
+**Added:** Kafka between ingestion and storage; series limits in Ingestion and the TSDB
 
-- Agents (OpenTelemetry Collector or Prometheus agent) batch \~5 s of points, compress them and retry; a local disk buffer covers short outages
-- Ingestion is stateless behind a load balancer: checks the API key, validates, applies per-tenant limits, produces to Kafka, and answers 202 only once in-sync replicas have the batch (acks=all, RF 3 across zones, min.insync.replicas 2, no unclean leader election)
-- The topic is partitioned by series_id (hash of name + sorted labels), keeping each series in order. \~250 MB/s (5M × \~50 bytes) → a few hundred partitions; Kafka absorbs bursts and replays after a crash: 24 h retained ≈ 21.6 TB, \~65 TB with RF 3
-- Cardinality guard, before the 202 (a label like user_id would create millions of series): shards publish per tenant a Bloom filter of active series, at \~0.01% false positives (\~20 bits a series: an attack of \~60M new series slips \~6k past the cap, later charged to the quota); a Redis set of series admitted since (per filter generation, cleared once every shard's publish covers it) fills the gap (together the Series guard). Shards also publish each tenant's exact active-series count (one replica per shard, summed); the filter only answers "known?". A new series is admitted with SADD (counted once) from the instance's share of the tenant's headroom, under a per-tenant cap on new series per second
-- Refused new series are named; the rest is stored and acked; the agent retries them at each publish (\~1 min). With Redis up, a series that stays active (Bloom false positives included) is never refused later: shards charge it to the quota; one returning after going quiet is checked as new
-- Redis down, or its set lost in a failover → each instance uses its local copy of the admitted set (written back on recovery) and admits unchecked series under a small per-instance cap. The one exception: a series admitted elsewhere can be refused until the first shard publish that covers it (normally ≤ \~2 min)
-- TSDB shards never refuse an acked point: their ceiling is soft; series that slipped past are written, counted and alerted
+- Agents batch \~5 s of points, compress and retry (disk buffer for short outages)
+- Ingestion checks the API key, validates, applies per-tenant rate limits, produces to Kafka, answers 202 once in-sync replicas have it (acks=all, RF 3 across zones)
+- Partitioned by series_id (hash of name + sorted labels), so each series stays in order
+- Cardinality (a label like user_id creates millions of series): agents are routed by host hash to the same Ingestion instance, which caps each tenant's new series per second (series not in its recently-seen cache; only after a short warm-up after restart); the TSDB enforces each tenant's active-series limit and drops series over it, counted in a per-tenant refused-series metric
 
-**Why Kafka:** a durable buffer that decouples ingest from storage
+**Size:** \~250 MB/s (5M × \~50 bytes) → a few hundred partitions; 24 h retained ≈ 21.6 TB, \~65 TB with RF 3
 
 **When things fail:**
 
-- TSDB slow or down → points wait in Kafka; dashboards lag, alert rules wait for the shard watermark (DD5, except its partial-fire rule), nothing is lost
+- TSDB slow or down → points wait in Kafka; dashboards and alerts lag (DD5), nothing is lost
 - Kafka unavailable → agents buffer on disk and retry
+
+**Trade-off:** I chose Kafka plus limits in Ingestion and the TSDB shards because the shards already track every series, no extra store is needed, and Kafka replays after any crash. A separate series guard (Bloom filters + Redis) also works and is better when tenants must be refused inside the 202; I'd switch if silent post-ack drops caused support tickets.
+
+**In the interview:** "I put Kafka between ingestion and the TSDB so bursts and storage outages never drop points. Cardinality stays simple: a new-series rate cap in Ingestion and an active-series limit in the shards, drops counted in a metric."
 
 ### Step 2 · DD2 Storage: sharded TSDB, blocks in S3
 
@@ -124,20 +125,21 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** a sharded time-series DB (the Prometheus TSDB design, as in Mimir or VictoriaMetrics) with blocks in S3; the Query service becomes a Querier that fans out
 
-- Sharded by series_id; each shard keeps the last \~2 h in memory (the head block) with a write-ahead log. Replicated 3×: three shards consume the same partition; only one replica uploads each block (the lowest-numbered live one; the object key is deterministic (shard, time range) and written with If-None-Match: *, so a racing second PUT fails harmlessly), and queries merge replicas by timestamp
-- Memory: \~50M series × \~3 KB ≈ 150 GB for one copy of the head → \~20 shards of \~7.5 GB (\~250k points/s each), × 3 replicas = 60 nodes
-- Compression (Gorilla): timestamps stored as delta-of-delta, values XOR'd with the previous one → \~1.5 bytes per point instead of 16 → \~650 GB/day
-- Every 2 h the head becomes an immutable block (per-series chunks + label index) uploaded to S3
-- Inverted label index: label=value → series_ids, so {service="api", region="us"} finds its series without a scan
-- Series are hashed, so a query can't know which shards hold its series: the Querier asks all shards and merges; blocks older than 2 h are read from S3
-- Retention: raw data 15 days (longer history kept as rollups, DD3)
+- Sharded by series_id; each shard keeps the last \~2 h in memory (the head block) with a write-ahead log. Replicated 3×: three shards consume the same partition; one replica uploads each block (deterministic key, If-None-Match, so a race is harmless); queries merge replicas
+- Compression (Gorilla): delta-of-delta timestamps, XOR'd values → \~1.5 bytes per point instead of 16
+- Every 2 h the head becomes an immutable block uploaded to S3
+- Inverted label index: label=value → series_ids, so {service="api", region="us"} needs no scan
+- Series are hashed, so the Querier asks all shards and merges; blocks older than 2 h come from S3. Raw data kept 15 days (rollups for longer, DD3)
 
-**Why not Postgres or Cassandra:** \~30× more bytes per point (50+ vs \~1.5), no time-series compression or label index; on Cassandra you'd build the chunking yourself (what M3 did)
+**Size:** \~50M series × \~3 KB ≈ 150 GB of head → \~20 shards of \~7.5 GB, × 3 replicas = 60 nodes; \~650 GB/day compressed
 
 **When things fail:**
 
-- A replica dies → the other two answer; the replacement replays the WAL / Kafka
-- Everything older than 2 h is safe in S3
+- A replica dies → the other two answer; the replacement replays the WAL / Kafka; everything older than 2 h is safe in S3
+
+**Trade-off:** I chose a Prometheus-style TSDB because Gorilla compression gives \~1.5 bytes a point (\~30× less than Postgres or Cassandra rows), the label index avoids scans, and S3 blocks make history cheap. Cassandra with my own chunking (what M3 did) also works and is better for multi-region writes; I'd switch if we needed multi-region active writes.
+
+**In the interview:** "I'd use a Prometheus-style TSDB sharded by series_id and replicated 3×: two hours in memory with a WAL, then compressed blocks in S3. Gorilla compression gets \~1.5 bytes a point, \~650 GB a day."
 
 ### Step 3 · DD3 Fast queries: read S3, rollups, cache
 
@@ -149,20 +151,22 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Compactor (rollups), Query cache (Redis); the Querier reads S3 blocks
 
-- The Querier reads S3 blocks directly, with index and chunk caches (the store-gateway role), so data older than 2 h is a normal read
-- The Compactor merges small blocks and writes 5-minute and 1-hour rollups per series (min, max, sum, count, last; for counters and histogram buckets also the reset-adjusted increase, so rate() over rollups divides increase by the bucket width, the [5m] window widening to the resolution). Built from blocks, where retries are already de-duplicated, so nothing is counted twice
-- Resolution follows the range: < 1 day raw, < 1 week 5-minute, longer 1-hour → a 4-week chart reads \~670 points per series instead of \~240k; the last few hours, not yet rolled up, are read raw and aggregated on the fly
-- Percentiles: latency is sent as histogram bucket counters, so p99 by region = histogram_quantile over the summed bucket rates. Bucket counts add up across hosts and time; averaging each host's p99 would be wrong
-- The API service splits a query by time bucket and caches finished buckets in Redis. Buckets inside the late-data window (\~1 h) aren't cached, because late points can still change them; when an older backlog is compacted in, the cached buckets for that tenant and time range are invalidated
-- Guardrails: max series per query, timeouts and per-user concurrency
-- Retention: 5-minute rollups 90 days (\~1.3T rows), 1-hour rollups 2 years (\~0.9T rows); at \~10 bytes a compressed row ≈ 20 TB in S3 (at \~20 B, with min/max/sum/count/last, \~44 TB: still cheap), more than 15 days of raw (\~10 TB), and a query reads only its own series
+- The Querier reads S3 blocks directly, with index and chunk caches, so data older than 2 h is a normal read
+- The Compactor merges small blocks and writes 5-minute and 1-hour rollups per series (min, max, sum, count, last; for counters and histogram buckets also the reset-adjusted increase, so rate() works on rollups)
+- Resolution follows the range: < 1 day raw, < 1 week 5-minute, longer 1-hour → a 4-week chart reads \~670 points per series instead of \~240k
+- Percentiles: latency is sent as histogram buckets, so p99 by region = histogram_quantile over summed bucket rates (averaging per-host p99s would be wrong)
+- The API service splits a query by time bucket and caches finished buckets in Redis; buckets inside the \~1 h late window aren't cached, and a late backlog invalidates its range
 
-**Why 5 minutes, not 1:** at a 10 s interval a 1-minute bucket holds only 6 points; storing 5 aggregates for it saves nothing
+**Size:** 5-minute rollups for 90 days + 1-hour rollups for 2 years ≈ 20–45 TB in S3
 
 **When things fail:**
 
 - Cache down → slower, still correct
 - A slow shard → retried on another replica, then partial results marked as partial
+
+**Trade-off:** I chose 5-minute and 1-hour rollups plus a bucket cache because a 1-minute rollup at a 10 s interval holds only 6 points and saves nothing, and most dashboard loads repeat. Querying raw blocks with more Querier fan-out also works and is better when ranges rarely exceed a day; I'd switch if rollups were mostly unread.
+
+**In the interview:** "Old data is read straight from S3 blocks, and the Compactor builds 5-minute and 1-hour rollups so a 4-week chart reads \~670 points per series. Finished time buckets are cached in Redis, since everyone opens the same dashboards."
 
 ### Step 4 · DD4 Reliable alerting in < 1 minute
 
@@ -175,15 +179,17 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** sharded Alert evaluators, each shard with a leader and a hot standby; alert state in Rule DB
 
 - Rules are split into shards by rule_id; each shard has a leader (lease) and a standby that takes over in \~10 s
-- Only the leader evaluates and writes alert_state, with compare-and-set on its lease epoch (a deposed leader's write fails), together with the shard's evaluated-through window end. Only after that write does it publish the firing or resolved event (idempotent episode key, DD6); a new leader republishes any firing or resolved state with no notification claim and resumes from evaluated-through, so a crash between the two can't lose a page. Rules are cached in memory; per-rule alert_state is written only when it changes, the shard row (epoch, evaluated-through) every step
-- Each rule runs every 10 s (\~10k evaluations/s). Asking every shard per rule would be \~200k queries/s, so each evaluator shard (\~50) sends the Querier one batch per step, which it splits into one request per TSDB shard: \~100 requests/s in total, answered from the head in memory on capacity reserved for alerts
-- A state machine per (rule, label set): OK → PENDING (condition true; pending_since saved) → FIRING once it has held for the "for" time (5 min) → RESOLVED. pending_since identifies the alert episode and becomes its dedupe key (DD6), so a failover neither restarts the timer nor sends twice
-- Budget, from a point being measured to the alert firing: the 15 s window lag (DD5) covers measured → Kafka append (batching ≤ 5 s, plus clock slack); then consumer lag (seconds) + evaluation interval ≤ 10 s ≈ 30–35 s normally, longer only while a shard lags (the rule waits, except DD5's partial-fire rule, and a lag alert fires), then \~5 s to notify (DD6)
-- "No data" can alert too (a host stopped reporting)
+- Only the leader writes alert_state, with compare-and-set on its lease epoch (a deposed leader's write fails), plus the shard's evaluated-through window end. A state change is written with notified_at empty, which is the notification to send (DD6)
+- A state machine per (rule, label set): OK → PENDING (pending_since saved) → FIRING once it held for the "for" time → RESOLVED. pending_since identifies the episode, so a failover neither restarts the timer nor sends twice
+- Each rule runs every 10 s (\~10k evaluations/s): each evaluator shard (\~50) sends the Querier one batch per step, split per TSDB shard: \~100 requests/s, answered from the head in memory
 
-**Why one leader per shard:** two active evaluators would race on the state and send twice
+**Size:** budget ≈ 15 s window lag (DD5) + seconds of consumer lag + ≤ 10 s interval ≈ 30–35 s, then \~5 s to notify
 
 **When things fail:** the leader dies → its lease expires and the standby continues from alert_state within \~10 s
+
+**Trade-off:** I chose one leased leader per rule shard because two active evaluators would race on state and double-send, and a \~10 s takeover fits the one-minute budget. Active-active evaluators with dedup at notify time also work and are better when failover must be instant; I'd switch if takeovers broke the alert SLO.
+
+**In the interview:** "I shard the \~100k rules by rule_id, with one leased leader and a hot standby per shard. Alert state and pending_since live in Rule DB, so a failover resumes the 'for' timer and never double-pages."
 
 ### Step 5 · DD5 Late and out-of-order data
 
@@ -196,33 +202,35 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** the TSDB, the Compactor and the Alert evaluators all allow for lateness
 
 - Points are stored by the time they were measured, not when they arrived
-- The TSDB accepts out-of-order points within \~1 h: each series has a small out-of-order buffer merged when the block is cut; older points go to separate out-of-order blocks
-- Duplicates from retries (same series, same timestamp): the TSDB keeps the first sample and drops the copy, so a resend is harmless
-- The Compactor builds rollups only after the late window has passed, merging the out-of-order blocks first, so rollups use complete data
-- Alerts evaluate a window ending at E only once every partition is consumed up to Kafka append time E + 15 s (per partition, the replicas the Querier reads; one rebuilding is skipped). Append time, not measured time, so a skewed clock can't move it. A lagging partition, or a partial query answer, makes the rule wait with no OK, no_data or resolve transitions, and raises a consumer-lag alert; on catch-up every skipped 10 s step is evaluated in order, and "for" timers run in window time. A point measured more than \~15 s before it was appended (a host clock running behind) isn't covered by the guarantee: it's stored and later windows may read it, but past steps aren't re-run; a per-host clock-skew alert fires. Since every rule reads every partition, one lagging partition would hold back all rules: after \~30 s, rules that only more data could make true (max, count, or a sum of non-negative values above a threshold) may fire on partial data (evaluated-through stays at the full-data point); every other transition, and every other rule, waits for full data
-- Ingestion checks timestamps before the 202: more than \~10 min in the future (clock skew) or older than the retention window → listed as refused in the response, never dropped after an ack
-
-**The trade-off:** waiting longer gives more complete data but slower alerts; 15 s keeps the alert budget under a minute
+- The TSDB accepts points in order within \~1 h (a small per-series buffer merged when the block is cut); older points go to out-of-order blocks; a retry duplicate (same series, same timestamp) is dropped
+- The Compactor builds rollups only after the late window has passed, merging the out-of-order blocks first
+- Alerts evaluate a window ending at E only once every partition is consumed up to Kafka append time E + 15 s (append time, so a skewed clock can't move it). A lagging partition makes rules wait, with no transitions, and pages on consumer lag; on catch-up skipped steps run in order, "for" timers in window time
+- Ingestion refuses timestamps > \~10 min in the future or older than retention in the 202 response; a host clock behind by > 15 s raises a clock-skew alert
 
 **When things fail:** an agent offline for hours sends a backlog → accepted into out-of-order blocks; the next compaction rebuilds the rollups for those hours
 
-### Step 6 · DD6 Notifications: queue, claim → send → mark
+**Trade-off:** I chose to make every rule wait for the watermark because it's one simple rule and never fires or resolves on partial data; 15 s keeps the budget under a minute. Firing monotone rules (max, count) early on partial data also works and is better when lagging partitions are common; I'd switch if lag pages showed rules waiting often.
 
-![Step 6 · DD6 Notifications: queue, claim → send → mark](diagrams/step-6.png)
+**In the interview:** "Points are stored by measured time; the TSDB takes points up to an hour late and drops retry duplicates. Alerts wait until every partition passes window end + 15 s; a lagging partition pages instead of firing on partial data."
+
+### Step 6 · DD6 Notifications: outbox rows, claim → send → mark
+
+![Step 6 · DD6 Notifications: outbox rows, claim → send → mark](diagrams/step-6.png)
 
 #### DD6 · Notifications without spam
 
 **Problem:** 500 failing hosts would mean 500 pages; Slack or PagerDuty can be down; a crash mid-send must neither lose nor repeat a page
 
-**Added:** a queue for alert events (Kafka, partitioned by rule_id), a Notifier that claims → sends → marks, and a Notification log
+**Changed:** alert_state rows in Rule DB act as the outbox; a Notifier polls, claims → sends → marks
 
-- Evaluators publish firing / resolved events to the queue instead of calling providers directly
-- Each notification has a key that is the same on every retry or replay: (rule, label set, episode = pending_since, event: firing / resolved / reminder n)
-- Claim: insert the key into the Notification log only if it's new, with sent_at empty. Send with the provider's idempotency key (PagerDuty dedup_key), then set sent_at. A sweeper resends claims still empty after \~30 s; PagerDuty's dedup key makes a resend harmless; email and Slack are at-least-once (a rare duplicate), and the sweeper skips claims whose retries are still running
-- Grouping: the first alert of a rule goes out at once; more alerts of the same rule within \~30 s are batched into one follow-up ("api p99 high on 47 hosts")
-- Repeat reminders (e.g. every 4 h while firing), silences during maintenance, per-channel rate limits; channels and silences come from Rule DB
-- Retries with exponential backoff; a channel that keeps failing escalates to a fallback
+- Every state change (firing / resolved) is written with notified_at NULL in the same row (DD4), so nothing sits between "state changed" and "to send"
+- Notifiers poll for rows with notified_at NULL and claim one with a conditional UPDATE (set claimed_at where notified_at is NULL and claimed_at is empty or > \~30 s old), noting last_change, so one Notifier sends it
+- Send with the provider's idempotency key (PagerDuty dedup_key = rule + label set + episode + event), then set notified_at WHERE last_change = :claimed, so a newer change (e.g. resolved) isn't cleared. A crash before the mark → the claim ages out and another Notifier resends; PagerDuty dedups it, email and Slack may rarely duplicate
+- Grouping: a rule's first alert goes out at once; more within \~30 s are batched into one follow-up ("api p99 high on 47 hosts")
+- Reminders, silences, per-channel rate limits and retries with a fallback channel; all from Rule DB
 
-**Why a queue:** a provider outage never blocks evaluation, and nothing is lost while it's down
+**When things fail:** a Notifier dies or a provider is down → rows stay unsent and the next poll picks them up; evaluation never waits on providers
 
-**When things fail:** the Notifier dies → events wait in Kafka; the sweeper resends anything claimed but not marked sent
+**Trade-off:** I chose the alert_state row as the outbox because the state change and the "to send" record are one write, there's no extra queue or log, and a few hundred notifications a minute is light for Postgres. A Kafka event queue plus a notification log also works and is better at much higher volume; I'd switch if polling loaded Rule DB.
+
+**In the interview:** "I don't add a queue: the alert_state row with notified_at empty is the outbox. Notifiers claim it with a conditional UPDATE, send with PagerDuty's dedup_key and mark it sent, so a crash resends but never loses a page."
