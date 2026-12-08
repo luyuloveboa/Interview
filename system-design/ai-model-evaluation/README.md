@@ -1,8 +1,8 @@
 # Model Evaluation Platform · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/Atcku2KX2W2nTFhsy2LfbJ · PDF: [ai-model-evaluation.pdf](ai-model-evaluation.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/8d2rSgmQFTj7hGPkiZyWHT · PDF: [ai-model-evaluation.pdf](ai-model-evaluation.pdf)
 
-> Part 2 · Design: every eval run is a versioned manifest expanded into per-sample work items; generation and grading scale out separately, results are stored per sample, and release gates use paired statistics, not single scores
+> Part 2 · Design: every eval run is a versioned manifest expanded into per-sample work items; one worker pool generates and grades them, results are stored per sample, and release gates use paired statistics, not single scores
 
 ## Part 1 · Requirements, API and data model
 
@@ -47,11 +47,11 @@ Auth: SSO for researchers; training jobs use service credentials
 
 - **suite**: suite_id, version, dataset (content hash), template version, sampling settings, grader (image digest + config)
 - **run**: run_id, model (checkpoint hash or endpoint version), suites@versions, seed, status, manifest (all of the above, frozen)
-- **sample result**: (run_id, suite, sample_id, i) → output, grade, grader explanation, tokens, latency
+- **sample result** (Postgres row): (run_id, suite, sample_id, i) → output ref, grade, grader explanation, tokens, latency
 
 **Used by the deep dives**
 
-- **work item** (DD1): one (run, suite, sample, i) to generate, then grade
+- **work item** (DD1, DD3): one (run, suite, sample, i), type generate or grade
 - **generation cache** (DD1): hash(model@version, prompt, sampling, seed, i) → output
 - **grader** (DD3): exact / regex, code tests in a sandbox, or a judge model pinned to a version
 - **gate** (DD4): release → required suites, allowed regression and absolute floor per suite, baseline run
@@ -89,18 +89,19 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** sequential scripts take days for a release suite and restart from zero on a crash
 
-**Changed:** a Run orchestrator expands each run into work items; Generation workers process them in parallel against the inference fleet; results are stored per sample
+**Changed:** the Eval API expands each run into per-sample work items on a Work queue; Workers process them in parallel against the inference fleet; results are keyed rows in Postgres
 
-- Expansion: run × suites × samples × n (sample index i ∈ [0, n), for pass@k with n ≥ k) → work items in the Work queue (\~500k for a release suite at n = 1, more with pass@k). Each item has a key (run, suite, sample, i), so a retried item replaces its own row in a keyed store: idempotent
-- Generation workers render the prompt, call the inference fleet in large batches (eval traffic uses the batch class, or dedicated eval replicas for release runs), and write the output (to S3 under its content hash) with a pointer in its result row
-- Cache: outputs are keyed by hash(model@version, prompt, sampling settings, seed, i), so the n samples of a prompt stay distinct; a re-run, a re-grade or another suite sharing prompts reuses them. Unpinned endpoint models are never cached, and canary and variance runs bypass the cache
-- Results: per-item rows go to a keyed store (Postgres, partitioned by run) as they finish, so retries overwrite and a run resumes after a crash from the items not yet done; when the run finishes they are compacted to Parquet in S3 (cheap, columnar for analysis)
-- Priority: release runs get their own priority class and reserved replicas; training-job checkpoints share the rest under per-team quotas
-- Size: a release suite \~500k generations × \~1k output tokens ≈ 500M tokens; in < 2 h that is \~70k output tokens/s ≈ \~10 replicas of an 8-GPU 70B model at large batch. Daily \~50M generations (average run \~50k) ≈ 600/s ≈ 50B output tokens/day ≈ \~580k tokens/s, plus prefill: a shared fleet of \~80+ replicas, sized 2–3× for peaks; \~10 KB per sample row ≈ 500 GB/day raw, \~100 GB as compressed Parquet
+- Expansion: run × suites × samples × n (sample index i, n ≥ k for pass@k) → \~500k items for a release suite; each is keyed (run, suite, sample, i), so a retry overwrites its own row: idempotent
+- Workers render the prompt, call the inference fleet in large batches (reserved replicas for release runs) and write the output to S3 by content hash, pointed to by its row
+- Cache: outputs keyed by hash(model@version, prompt, sampling, seed, i); re-runs, re-grades and shared prompts reuse them; unpinned endpoints bypass it
+- Results: rows go to Postgres (partitioned by run) as items finish; progress is a count query, a crashed run resumes from items with no row; a nightly job exports Parquet to S3
+- Size: release suite ≈ 500k × \~1k tokens = 500M; in < 2 h ≈ 70k tokens/s ≈ \~10 replicas (8-GPU 70B); daily \~50M generations ≈ \~80 replicas; \~1 KB row ≈ 50 GB/day in Postgres; outputs \~4 KB ≈ 200 GB/day in S3
 
-**Why per-sample results:** debugging an eval means reading the failures; averages alone can't explain a regression
+**Trade-off:** I chose the Eval API plus a queue and Postgres rows because it is one service, retries are idempotent upserts and progress is a count. A workflow engine (Temporal, Airflow) also works and is better for multi-stage pipelines with dependencies or approvals; I'd switch if runs grew such chains.
 
-**When things fail:** a worker dies → its items' leases expire and they are retried; the inference fleet is busy → items wait in the queue, the run's ETA moves out
+**When things fail:** a worker dies → its items' leases expire and they are retried; the inference fleet is busy → items wait in the queue and the run's ETA moves out
+
+**In the interview:** "The Eval API fans each run out into per-sample work items keyed by run, suite, sample and index; workers upsert results into Postgres, so a crash resumes where it stopped and progress is just a count."
 
 ### Step 2 · DD2 Reproducible: version everything
 
@@ -110,17 +111,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** the same eval name gives different scores over time, and nobody can say whether the model or the eval changed
 
-**Changed:** suites, datasets, templates, graders and models are versioned by content; every run freezes a manifest of exact versions
+**Changed:** suites, datasets, templates, graders and models are versioned by content; the Eval API freezes a manifest of exact versions for every run
 
-- Content addressing: a dataset version is the hash of its contents; a grader is a container image digest + config; a template is versioned text; the model is a checkpoint hash (or an endpoint plus its deployed version). Changing any of them makes a new version, never an in-place edit
-- Manifest: a run records all of it plus the seed and sampling settings; re-running a manifest reproduces the run, and comparing runs only makes sense when everything but the model matches (DD4 checks this)
-- Sampling noise: temperature 0 where the eval allows; otherwise fixed seeds and n samples per prompt, and the spread across them is reported; pass@k uses the unbiased estimator 1 − C(n−c, k)/C(n, k) per prompt (c = correct of n) before the bootstrap. GPU numerics can still vary with batch composition, so reproducibility is checked by re-running a small canary suite and tolerating differences within its known noise
-- Contamination: datasets are checked for overlap with the training data (an n-gram index over the training corpus) when registered; flagged samples are excluded or reported separately
-- Held-out sets: release-gate suites are access-controlled and never used for training or hyperparameter tuning
+- Content addressing: a dataset version is the hash of its contents; a grader is a container image digest + config; a template is versioned text; the model is a checkpoint hash (or an endpoint plus its deployed version). Any change makes a new version, never an in-place edit
+- Manifest: a run records all of it plus the seed and sampling settings; re-running a manifest reproduces the run, and runs are compared only when everything but the model matches (DD4)
+- Sampling noise: temperature 0 where the eval allows; otherwise fixed seeds and n samples per prompt with the spread reported; pass@k uses the unbiased estimator 1 − C(n−c, k)/C(n, k). GPU numerics vary with batching, so a small canary suite is re-run and differences within its known noise are tolerated
+- Contamination: datasets are checked for n-gram overlap with the training corpus; release-gate suites are access-controlled and never used for training
 
-**Why content hashes, not names:** a name like "math-v2" silently drifts; a hash can't
+**Trade-off:** I chose content hashes and a frozen manifest because they are cheap, make silent drift impossible and make re-runs exact. Copying every input into a self-contained bundle per run also works and is better when auditors need runs that outlive the registry; I'd switch if referenced versions kept being deleted or moved.
 
 **When things fail:** a manifest references a version that was deleted → the run is refused; versions referenced by gates or releases are kept
+
+**In the interview:** "Every input is addressed by content hash and each run freezes a manifest, so the same manifest reproduces the score, and a comparison is valid only when the model is the only difference."
 
 ### Step 3 · DD3 Grading at scale
 
@@ -128,21 +130,21 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD3 · Right grade, safely, cheaply
 
-**Problem:** grading model-written code is unsafe, judge-model grading is costly and drifts, and slow graders hold up generation
+**Problem:** grading model-written code is unsafe, judge-model grading is costly and drifts, and slow graders must not hold up generation
 
-**Added:** Grading workers on their own queue, one kind per grader type
+**Changed:** grading is a second item type in the same Work queue, handled by the same Workers
 
-- Hand-off: a generation worker first writes its output to S3 under its content hash, then enqueues only the reference, so a grader crash loses nothing; the grader writes the row (output ref + grade, tied to that output hash)
-- Separate stage: a generated output becomes a grading item; generation never waits for grading, and each grader type scales on its own backlog
-- Cheap graders (exact match, regex, numeric tolerance) run in-process in milliseconds
-- Code graders run the model's code against unit tests in a sandbox (the Code Sandbox design: microVM, no network, CPU and time limits); hitting the CPU-time limit or crashing is a failing grade; a wall-clock or infrastructure timeout is a grader error and is retried, so a slow host never looks like a regression
-- Judge graders call a pinned judge model with a rubric and ask for a short reason before the grade; grading is absolute against the rubric; pairwise judgments (candidate vs baseline) are separate items created at compare time that join both runs' outputs, with positions swapped and averaged (judges favour the first answer); each judge version is calibrated against a human-labelled set, is never from the same model family as the model under test (judges favour their own style), and its own noise is included in the CI; a new judge version is a new grader version (DD2)
-- Grader errors (sandbox infrastructure failure, judge API error) are retried and kept apart from model failures, so infrastructure problems never look like regressions
-- Size: \~600 grades/s on average, 2–3× at peak; \~10% are code grades at \~1–10 s of CPU each, so \~60–180/s × \~5 s ≈ 300–900 sandbox slots; judge grading adds roughly one more generation per sample for those suites, on its own judge replicas or API quota (a different model family), sized separately from the fleet under test
+- Hand-off: after writing the output to S3, the worker enqueues a grade item holding only the output reference, so a crash loses nothing; the grade lands in the same row, tied to that output hash
+- Cheap graders (exact match, regex, numeric tolerance) run inline in milliseconds, with no extra item
+- Code graders: the worker sends code and tests to the sandbox (microVM, no network, CPU and time limits); hitting the CPU limit or crashing is a failing grade; a wall-clock or infrastructure timeout is a grader error and is retried
+- Judge graders call a pinned judge model on a separate judge pool (a different model family) with a rubric; pairwise items (candidate vs baseline) swap positions; each judge version is calibrated on a human-labelled set
+- Size: \~600 grades/s, 2–3× at peak; \~10% code at \~5 s CPU ≈ 300–900 sandbox slots; judge suites add about one generation per sample on the judge pool
 
-**Why a separate grading stage:** generation is GPU-bound and grading is CPU- or API-bound; coupling them leaves one waiting on the other
+**Trade-off:** I chose one worker pool with two item types because workers just make async calls (fleet, sandbox, judge), so one queue and one autoscaler suffice. Separate grading pools also work and are better when grading needs different hardware or is judge-heavy; I'd switch if grade items started starving generation.
 
-**When things fail:** the sandbox pool is short → grading items queue while generation continues; the run finishes later, no work is redone
+**When things fail:** the sandbox pool is short → grade items wait in the queue while generation continues; the run finishes later and no work is redone
+
+**In the interview:** "Grading is a second item type in the same queue: the worker enqueues a grade item pointing at the stored output; code goes to the sandbox, judge calls to a separate pool, and infra errors retry rather than fail."
 
 ### Step 4 · DD4 Statistics and release gates
 
@@ -152,15 +154,16 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** a single average hides noise, so a gate either blocks on chance or ships a real regression
 
-**Added:** a Stats and release-gate service computing confidence intervals and paired comparisons from per-sample results
+**Changed:** a statistics library inside the Eval API computes confidence intervals, paired comparisons and gate results on demand from the per-sample rows
 
-- Error bars: each suite's score gets a confidence interval (bootstrap over prompts, averaging a prompt's n samples first, since they are correlated); with 1k samples and a 70% pass rate, the standard error is \~1.4 points, so a 1-point move on one run is noise
-- Paired comparison: candidate and baseline are scored on the same samples, so the difference is computed per sample; this removes the variance between easy and hard samples and catches real changes of a fraction of a point on large suites
-- Gate rule (non-inferiority): a suite passes only if the lower end of the CI on the paired difference is above −(allowed drop) and the score is above the suite's absolute floor, so an underpowered suite can't pass a real drop and slow drift is caught; with \~100 required suites, each suite's CI level is Bonferroni-adjusted (e.g. 99.95%) and its sample count and allowed drop are set so a no-change model fails it < 0.05% of the time, keeping the whole gate's false-block rate under \~5%
-- Regression flags for dashboards: significant paired drops, with Benjamini–Hochberg correction; without it, \~5 of 100 suites would flag by chance (100 × 5%) on every run
-- Flaky evals: suites whose score moves across seeds or reruns more than their CI are marked flaky; a flaky required suite blocks the gate until it is fixed or an owner signs an explicit override
-- Release gate: a release names required suites, allowed drops and a baseline run; the baseline model is re-run on the candidate's suite versions when the gate is evaluated (cheap, mostly cache hits), so the manifests match except for the model (DD2) and every required suite passes; the result is recorded with the model in the model registry
+- Error bars: bootstrap over prompts (averaging a prompt's n samples first); with 1k samples at 70% pass rate the standard error is \~1.4 points, so a 1-point move on one run is noise
+- Paired comparison: candidate and baseline are differenced per sample, removing easy-vs-hard variance, so fractions of a point become visible
+- Gate rule (non-inferiority): a suite passes only if the CI's lower end on the paired difference is above −(allowed drop) and the score is above a floor; each suite is tested at 95%, and an all-must-pass gate needs no correction to bound shipped regressions; allowed drops are sized from each suite's standard error so an unchanged model rarely fails any
+- Dashboards flag significant drops with Benjamini–Hochberg; suites that move across reruns more than their CI are marked flaky and block until fixed or overridden
+- Release gate: names required suites, allowed drops and a baseline; the baseline is re-run on the candidate's suite versions (mostly cache hits) so manifests differ only in the model; the result is recorded in the model registry
 
-**Why paired tests:** the same samples on both sides make small, real changes visible with the samples we already have
+**Trade-off:** I chose an in-process library computing on demand because a suite is at most \~500k rows and a bootstrap takes seconds. A separate stats service with precomputed results also works and is better for dashboards over thousands of runs; I'd switch if compare or gate queries took over \~10 s.
 
 **When things fail:** a suite in a gate errors out → the gate fails closed and names the suite; a human can override with a recorded reason
+
+**In the interview:** "A stats library in the Eval API computes bootstrap CIs and paired per-sample differences against a re-run baseline; the gate uses a non-inferiority rule on paired CIs, so it blocks real regressions, not noise."

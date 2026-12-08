@@ -1,6 +1,6 @@
 # YouTube · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/1AatbjS4uJmHxLqy59T4ib · PDF: [youtube.pdf](youtube.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/7MgheAnfL8kufEBJpoC15Q · PDF: [youtube.pdf](youtube.pdf)
 
 > Part 2 · Design: clients upload in resumable parts straight to S3; a workflow transcodes segments in parallel into an adaptive bitrate ladder; players stream segments from a CDN
 
@@ -51,7 +51,7 @@ Auth: user session; uploads need a logged-in user; private videos need a signed 
 
 **Used by the deep dives**
 
-- **segment** (DD2, DD3): a 2 s piece of one rendition (e.g. 720p H.264), starting on a keyframe; a byte range inside that rendition's one fMP4 file in S3
+- **segment** (DD2, DD3): a 2 s piece of one rendition (e.g. 720p H.264), starting on a keyframe; its own small fMP4 object in S3 (after one init segment per rendition)
 - **rendition**: one resolution × bitrate × codec of the whole video
 - **manifest** (DD3): HLS/DASH playlists: the master lists renditions, each media playlist lists that rendition's segments
 - **processing job** (DD2): the workflow state for one video: which tasks are done
@@ -94,18 +94,16 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** the client uploads parts directly to S3 with presigned URLs (S3 multipart upload); the Video service only coordinates
 
 - POST /videos creates the video row (status uploading) and starts an S3 multipart upload; the upload_id is stored in the row
-- The client cuts the file into parts (64 MB: S3 allows 10,000 parts, so up to \~640 GB) and asks for presigned URLs in batches. Each part goes straight to S3 with its checksum, several in parallel; S3 returns an ETag per part
-- Resume: after a crash or network switch the client calls upload-status (the Video service lists the parts S3 already has (ListParts, paginated at 1,000 per call)) and sends only the missing ones; a part sent twice just overwrites itself
-- Complete: the client sends the part list; the Video service calls CompleteMultipartUpload, which checks every part and joins them into one object without copying, then sets status = processing and starts processing (DD2)
-- Uploads use S3 Transfer Acceleration (the nearest edge, then AWS's network to one home region, so the transcode workers sit next to the raw files), and an S3 lifecycle rule aborts multipart uploads left incomplete after 7 days, so abandoned parts stop costing money; a sweeper re-starts the workflow for any video stuck in processing without one, and checks a video idle in uploading for \~1 h (and the complete handler does the same when S3 answers NoSuchUpload) with HeadObject: if the joined object exists (complete succeeded but the status write was lost) it moves to processing and its workflow starts, otherwise it is marked failed once 7 days have passed
+- The client cuts the file into 64 MB parts (≤ 10,000 parts ≈ 640 GB) and gets presigned URLs in batches. Parts go straight to S3 with their checksums, several in parallel
+- Resume: upload-status lists the parts S3 already has (ListParts); the client sends only the missing ones, and a part sent twice just overwrites itself
+- Complete: the Video service calls CompleteMultipartUpload (joins the parts without copying), sets status = processing and starts processing (DD2). Complete is idempotent, so the client simply retries it until it gets an answer
+- Cleanup: an S3 lifecycle rule aborts multipart uploads left incomplete after 7 days; a sweeper marks videos still uploading after 7 days as failed
 
-**Why presigned URLs:** S3 takes the bandwidth, durability and retries; our servers handle a few small requests per upload
+**When things fail:** the Video service is down → uploaded parts stay in S3, and the client resumes from upload-status when it is back
 
-**Alternative rejected:** our own chunk-upload service (as in Dropbox): needed for dedup and sync, not for one-time video uploads
+**Trade-off:** I chose presigned multipart uploads to S3 because S3 takes the bandwidth, durability and retries, and resume is just ListParts. Our own chunk-upload service (as in Dropbox) also works and is better when we need dedup, delta sync or scanning bytes in flight; I'd switch if content had to be inspected before it lands.
 
-- Watching still goes through the Video service (the original, streamed from S3) until DD3 moves it to the CDN
-
-**When things fail:** the Video service is down → parts already uploaded stay in S3, and the client resumes from upload-status when it is back
+**In the interview:** "Clients upload 64 MB parts straight to S3 with presigned URLs, resume by asking which parts S3 already has, and retry complete until it answers; a lifecycle rule and a sweeper clean up abandoned uploads."
 
 ### Step 2 · DD2 Fast transcoding into many renditions
 
@@ -113,20 +111,21 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD2 · A 1-hour video ready in minutes
 
-**Problem:** one huge file in one format can't play on slow networks or every device, and transcoding a 1-hour video on one machine takes hours
+**Problem:** transcoding into renditions takes hours on one machine; playback switches to the renditions in DD3
 
 **Added:** Processing workflow (Temporal), Transcode workers, Processed S3 bucket
 
-- On complete, the Video service starts one workflow per video (workflow id = video_id with a reject-duplicate reuse policy, so a retried complete never starts a second run; re-runs and upgrades use video_id:<purpose>-N; not drawn). A history is capped at \~50k events, so a parent starts a child workflow per \~5 min of video, keeping even 12 hours far under the cap
-- Check and split: the first task verifies the whole-file checksum sent with complete (a mismatch fails the video), and indexes its keyframes in one read pass. Chunks are fixed 10 s spans of output time, whatever the source's keyframes: a task range-reads from the source keyframe just before its span and decodes forward to it, so no copies are written; audio is processed separately
-- Transcode in parallel: each chunk × each rendition (144p, 240p, 360p, 480p, 720p, 1080p in H.264, which every device plays) is one task. All renditions use the same frame rate and 2 s closed GOPs (keyframes forced), so keyframes line up across renditions. A 1-hour video ≈ 360 × 6 ≈ 2,000 tasks over the fleet: minutes, not hours. Tasks are stateless and safe to retry (same output key)
-- Package: a final task joins each rendition's chunks into one CMAF (fMP4) file of 2 s segments, addressed by byte range in the playlists (HLS EXT-X-BYTERANGE, DASH SegmentBase): \~7 objects per video (6 renditions + audio) instead of \~12k tiny ones (1 h), serving both HLS and DASH; it also writes the playlists and thumbnails
-- Finish: status = ready and manifest_key, by a conditional write so a late retry can't reopen it; a task failing after retries sets status = failed and tells the uploader
-- Size: \~1M uploads/day × \~10 min = 60 chunks each ≈ 60M chunks/day × 6 renditions ≈ 360M tasks/day (\~4k/s, more at peak); Temporal runs with many history shards, and workers autoscale on backlog. Short uploads and large channels get their own task queue with most worker slots
-
-**Why a workflow engine:** thousands of tasks per video, retries and fan-in are what Temporal tracks for us
+- On complete, the Video service starts one workflow per video (workflow id = video_id, so a retried complete never starts a second one), with a child workflow per \~5 min of video
+- Check and split: the first task verifies the whole-file checksum (a mismatch fails the video) and indexes keyframes. Chunks are 10 s spans; a task range-reads from the keyframe just before its span; audio separately
+- Transcode in parallel: each chunk × rendition (144p … 1080p H.264) is one task that writes its five 2 s segments as their own S3 objects. Same frame rate and 2 s closed GOPs, so segments line up across renditions. Tasks are stateless and retry-safe (same keys)
+- Package: a final task writes the HLS and DASH playlists listing the segment objects, plus thumbnails. Then status = ready (or failed after retries)
+- Size: a 1-hour video ≈ 360 chunks × 6 ≈ 2,000 tasks: minutes, not hours. \~1M uploads/day ≈ 360M tasks/day (\~4k/s); workers autoscale on backlog
 
 **When things fail:** a worker dies mid-task → Temporal times the task out and runs it elsewhere; the video waits, nothing is lost
+
+**Trade-off:** I chose Temporal because thousands of tasks per video, retries and fan-in are exactly what it tracks, so I write no state machine. SQS plus a job table with a per-video done counter also works and is lighter for a short fixed pipeline; I'd switch if running a Temporal cluster at \~4k tasks/s became the operational burden.
+
+**In the interview:** "On complete I start one Temporal workflow per video that cuts it into 10 s chunks and transcodes every chunk × rendition in parallel, so a 1-hour video is \~2,000 small retryable tasks, ready in minutes."
 
 ### Step 3 · DD3 Adaptive streaming from a CDN
 
@@ -138,15 +137,17 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** a CDN in front of the processed bucket; players use adaptive bitrate (ABR) streaming
 
-- GET /videos/{id} returns the CDN URL of the master manifest. The player reads it, picks a rendition, and fetches its 2 s segments (byte ranges, cached per range) one after another from the CDN, which is the only path video bytes take
-- ABR: the player measures download speed and its buffer, and switches to a lower or higher rendition at the next segment boundary; segments of every rendition start on the same keyframes, so the switch is seamless
-- Fast start: playback starts at a low rendition, whose 2 s segments are small, so it begins in under 2 s and quality steps up as the buffer fills; seeking jumps straight to the segment holding that time
-- The CDN caches segments at the edge; misses go to a regional shield cache and only then to S3, so the origin sees a tiny fraction of requests. \~100 Tbps is more than one CDN carries: several CDNs share it, plus caches inside ISPs' networks for the hot head, so most bytes never cross the backbone. For a scheduled premiere, segments are pushed to the edges ahead of time
-- Private videos: the player gets a signed CDN cookie (or a token in the path prefix) covering the manifest and every segment, valid for a few hours and refreshed through GET /videos/{id} before it expires; the CDN checks it and leaves it out of the cache key, so segments are still cached once for everyone
+- GET /videos/{id} returns the CDN URL of the master manifest. The player picks a rendition and fetches its 2 s segment objects one after another from the CDN, the only path video bytes take
+- ABR: the player measures download speed and its buffer and switches rendition at the next segment boundary; segments of every rendition start on the same keyframes, so the switch is seamless
+- Fast start: playback starts at a low rendition, whose segments are small, so it begins in < 2 s and steps up as the buffer fills; a seek jumps straight to the segment holding that time
+- Edges cache segments; misses go to a regional shield, then S3. \~100 Tbps is more than one CDN carries: several CDNs share it, plus caches inside ISPs for the hot head
+- Private videos: a signed CDN cookie (or path token) covers the manifest and every segment for a few hours, refreshed through GET /videos/{id}; it is left out of the cache key, so segments are cached once for everyone
 
-**Why 2 s segments as byte ranges of one file per rendition:** the player can switch quality mid-video, and \~7 objects per video are cheaper to store and tier than \~12k. The CDN caches by range (fixed \~1–2 MB slices), so a miss fetches a slice or two, not the whole file; storing each segment as its own object is the fallback for a CDN that can't
+**When things fail:** an edge or CDN region degrades → DNS or the player fails over to another CDN; the processed bucket is replicated to a second region
 
-**When things fail:** an edge or CDN region degrades → DNS or the player fails over to another CDN (multi-CDN); the processed bucket is replicated to a second region
+**Trade-off:** I chose one S3 object per 2 s segment because every CDN caches whole objects well, a miss fetches exactly one segment, and nothing is special. One CMAF file per rendition with byte ranges also works and is better when object count drives cost (\~12k objects per video-hour); I'd switch if per-object request and tiering overhead became significant.
+
+**In the interview:** "Each 2 s segment of each rendition is its own object behind a multi-CDN; the player starts at a low rendition and adapts per segment, and signed cookies keep private videos cacheable once for everyone."
 
 ### Step 4 · DD4 Scale and cost: hot metadata, cold videos
 
@@ -154,16 +155,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD4 · 60k starts/s, a long tail
 
-**Problem:** \~60k video starts/s read metadata, most of it for a few hot videos; and storing every rendition of \~1M new videos a day forever dominates cost, while most videos are rarely watched
+**Problem:** \~60k video starts/s read metadata, mostly for a few hot videos; and storing every rendition of \~1M new videos a day forever dominates cost, while most videos are rarely watched
 
 **Added:** a Redis cache in front of the metadata DB (drawn inside it); storage tiers by popularity
 
-- The Video service reads video rows through Redis (cache-aside, TTL \~10 min, \~99% hit rate for hot videos); a status change (the workflow's finish task, edits through the Video service) deletes the key. The metadata DB is Postgres sharded by video_id (or Cassandra), with read replicas
+- The Video service reads video rows through Redis (cache-aside, TTL \~10 min, \~99% hit rate for hot videos); a change deletes the key. The DB is Postgres sharded by video_id, with read replicas
 - Hot keys: a viral video's row is cached in-process in each Video service instance for a few seconds, so one Redis shard doesn't take every request
-- Storage by popularity: processed files (\~7 large objects per video) sit in S3 Intelligent-Tiering, which moves objects nobody reads (CDN misses are the only reads) to cheaper tiers on its own. Raw originals move to Glacier Instant Retrieval after \~30 days: cheap, yet still readable in milliseconds for re-encoding
-- Extra renditions (4K when the source has it, AV1 to save bandwidth) are made only once a video's view count passes a threshold (from the view-count pipeline, or CDN logs as a proxy): a daily Temporal cron workflow reads those counts and starts an upgrade workflow for each video that crossed it: a better codec pays off only on heavily watched videos
-- Size: \~1 PB raw/day + \~0.7 PB of renditions/day (\~167k hours of video a day × \~10 Mbps summed over the ladder ≈ 4.4 GB per hour); tiering moves most of it to cheaper storage within a month
+- Storage by popularity: processed segments sit in S3 Intelligent-Tiering, which moves objects nobody reads to cheaper tiers on its own. Raw originals move to Glacier Instant Retrieval after \~30 days (still readable in ms)
+- Extra renditions (4K, AV1) only for popular videos: when the view-count pipeline sees a video cross a threshold, it starts one upgrade workflow for it (workflow id video_id:upgrade, so it runs once)
+- Size: \~1 PB raw/day + \~0.7 PB of renditions/day; tiering moves most of it to cheaper storage within a month
 
-**Why not cache everything:** the long tail is huge and rarely watched; the CDN and the cache keep the hot head, and the cold tail is served from S3 at slightly higher startup latency
+**When things fail:** Redis is down → reads go to the DB replicas (they take the load for minutes); the in-process copies absorb the hottest rows
 
-**When things fail:** Redis is down → reads go to the DB replicas (they can take the load for minutes); the hot in-process copies absorb the worst of it
+**Trade-off:** I chose cache-aside Redis plus automatic S3 tiering because the hot head is small and the cold tail only pays slightly slower starts. Encoding every rendition and codec up front also works and is better when most uploads get watched (a curated catalog); I'd switch if popular videos waited too long for AV1.
+
+**In the interview:** "Video rows go through Redis with a few-second in-process copy for viral videos; storage tiers by popularity, and 4K or AV1 is encoded only once a video actually gets popular."
