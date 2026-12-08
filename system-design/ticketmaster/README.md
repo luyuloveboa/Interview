@@ -1,6 +1,6 @@
 # Ticketmaster · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/TXa4VNNU1AaDdFwq3RdtSq · PDF: [ticketmaster.pdf](ticketmaster.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/SSSYXoA3KjZWUWY33HLD5b · PDF: [ticketmaster.pdf](ticketmaster.pdf)
 
 > Part 2 · Design: browse and search favor availability; booking favors consistency
 
@@ -39,7 +39,7 @@ Out of scope: resale and transfers, refunds, dynamic pricing, recommendations, v
 
 **Below the line (waiting room)**
 
-- POST /queue/{event_id} → signed queue ticket {seq} · GET /queue/{event_id}/status → admitted_upto (CDN-cached) · POST /queue/{event_id}/rank (early ticket → re-signed with rank, once after opening) · POST /queue/{event_id}/admit → admission token (compares rank)
+- POST /queue/{event_id} → signed queue ticket · GET /queue/{event_id}/status → opened, admitted_upto (CDN-cached) · GET /queue/{event_id}/rank → my rank (once after opening) · POST /queue/{event_id}/admit → admission token (rank ≤ admitted_upto)
 
 Auth: user session; hold and confirm need a logged-in user (and, for hot events, an admission token)
 
@@ -47,16 +47,16 @@ Auth: user session; hold and confirm need a logged-in user (and, for hot events,
 
 **Core**
 
-- **event**: event_id PK, venue_id FK, performer_ids, name, category, start_time, on_sale_at, price_tiers, status, queue K and permutation key id (DD4)
+- **event**: event_id PK, venue_id FK, performer_ids, name, category, start_time, on_sale_at, price_tiers, status, updated_at
 - **venue**: venue_id PK, name, city, geo, seat map (sections, rows, seats)
 - **ticket**: (event_id, seat_id) PK, section, price_tier, status (available / held / sold), booking_id, hold_expires_at
-- **booking**: (event_id, booking_id) PK (booking_id = event_id + ULID, so it names its shard), user_id FK, seat_ids, total, status (held / paying / confirmed / failed / expired), expires_at, idempotency_key (UNIQUE (event_id, user_id, key), enforced within one shard; a repeat with the same request returns that booking, a different one gets 422), payment_id, payment_status (none / authorized / captured / voided)
+- **booking**: booking_id PK, event_id, user_id FK, seat_ids, total, status (held / paying / confirmed / failed / expired), expires_at, idempotency_key (UNIQUE (user_id, key); a repeat with the same request returns that booking, a different one gets 422), payment_id, payment_status (none / authorized / captured / voided)
 
 **Used by the deep dives**
 
 - **search doc** (Elasticsearch): event fields + venue city / geo + performer names + price range
 - **seat availability** (Redis): per event, counts per section + 2 bits per seat (available / held / sold)
-- **queue** (Redis, per event): next_seq, admitted_upto; queue ticket and admission token are signed JWTs {user_id, event_id, seq, rank or max_seats, exp}
+- **queue** (same Redis, per event): sorted set user_id → score (random before opening, then arrival order), admitted_upto; queue ticket is a signed JWT {user_id, event_id, score, exp}; admission token is a signed JWT {user_id, event_id, max_seats, exp}
 
 ## Part 2 · Design, step by step
 
@@ -82,7 +82,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 2. LIKE queries are slow and can't rank results, handle typos or search by distance
 3. Every page view hits Event DB; one popular event's page can overload it
 4. A big on-sale brings millions of users at once: everything times out and who gets tickets is random
-5. Even with traffic under control, \~2k holds/s compete for the same seats of one event, and one database serves every event
+5. Even with traffic under control, \~2k holds/s compete for the same seats of one event: lock waits and retries
 
 **Next:** each deep dive fixes one problem; new or changed components get an orange outline
 
@@ -96,70 +96,60 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** two-phase booking (hold, then confirm), with a booking row created at hold time
 
-- Hold: in one transaction, insert a booking (held, expires_at = now + 15 min by the DB clock, Idempotency-Key) and UPDATE the tickets to `held` only where they're `available` or their hold expired. Fewer rows than seats asked → roll back. Walking away just lets the hold expire
-- Confirm: only the booking's own user can confirm. A booking already `confirmed` returns its result at once; otherwise it moves held|paying → `paying` (conditional) and its holds are extended past the payment provider's timeout (+ margin), so they can't expire mid-payment
-- 1. Authorize the card (funds reserved, nothing captured), key booking_id:auth, so a retried confirm never authorizes twice; payment_status = authorized
-- 2. One transaction, two conditional UPDATEs: tickets → `sold` WHERE held by, or already sold to, this booking (the row count must be N, else roll back), and booking → `confirmed` WHERE it is `paying` or already `confirmed` (a retry passes, a failed booking can't). 3. Capture (key booking_id:capture) → payment_status = captured
-- The write rolls back (fewer than N seats) or times out → a conditional write moves the booking paying → failed; only if it matched is the authorization voided (booking_id:void). If it didn't, re-read: capture only if the booking is `confirmed`; if it is already `failed`, whoever failed it voids.
-- A reconciler (every \~1 min) captures confirmed bookings still `authorized`; for a `paying` one older than \~5 min (well past the payment call's \~30 s timeout) it first moves it to `failed` (conditional write), then voids; it also voids any failed or expired booking still `authorized`
+- Hold: one transaction inserts a booking (held, expires_at = now + 15 min, Idempotency-Key) and UPDATEs the tickets to `held` only where they're `available` or their hold expired. Fewer rows than seats → roll back. Walking away just lets the hold expire
+- Confirm: booking held → `paying` (conditional), holds extended past the payment timeout. 1. Authorize the card (key booking_id:auth, so a retry never authorizes twice)
+- 2. One transaction: tickets → `sold` WHERE held by this booking (row count must be N) and booking → `confirmed`. 3. Capture (key booking_id:capture)
+- Step 2 fails → booking `failed`, authorization voided. A reconciler (every \~1 min) captures confirmed-but-authorized bookings and fails + voids `paying` ones older than \~5 min
 
-**Why no lock during payment:** a lock held for minutes blocks everyone, and a Redis lock can disagree with the DB after a failover
+**When things fail:** payment times out → booking stays `paying`; the webhook or a lookup by idempotency key says whether the authorization exists: continue at step 2, or mark failed. The client polls GET /bookings/{id}
 
-**When things fail:**
+**Trade-off:** I chose a conditional UPDATE with a hold TTL in Postgres because the DB is already the source of truth, nothing is locked during payment, and expiry needs no cleanup to be correct. A Redis lock per seat with a TTL also works but adds a second source of truth; past \~10k holds/s I'd shard Postgres by event_id (DD5), not move locks to Redis.
 
-- Payment times out → booking stays `paying`; the webhook or a status lookup by idempotency key tells whether the authorization exists. If it does, continue at step 2 (its failure path voids); if not, mark the booking failed. The client polls GET /bookings/{id}
-- Capture fails after the seats are sold → the reconciler retries it with the same key; still failing near the authorization's expiry → alert for manual handling, seats stay sold
+**In the interview:** "A hold is one conditional UPDATE from available to held with a 15-minute expiry, so two users can't both win a seat and nothing is locked while they pay. Confirm authorizes, marks sold, then captures, all keyed by booking_id."
 
-### Step 2 · DD2 Fast search: add Elasticsearch, CDC
+### Step 2 · DD2 Fast search: add Elasticsearch
 
-![Step 2 · DD2 Fast search: add Elasticsearch, CDC](diagrams/step-2.png)
+![Step 2 · DD2 Fast search: add Elasticsearch](diagrams/step-2.png)
 
 #### DD2 · Fast, relevant search
 
 **Problem:** users search by artist, venue, city, date and "near me", with typos; LIKE on Postgres can't rank, can't do geo, and scans the table
 
-**Added:** Elasticsearch, kept in sync by CDC (Debezium → Kafka → indexer)
+**Added:** Elasticsearch; the Event service indexes after each commit, and a re-index cron catches anything missed
 
-- One search document per event: name, performers, venue, city, geo point, date, category and price range (from the event's price tiers)
-- Queries use full-text relevance (BM25) with fuzzy matching, filters (date, category) and geo-distance sorting; facets come from aggregations
-- Event DB changes flow through Debezium (reads the Postgres WAL) → Kafka → an indexer that updates Elasticsearch, usually within seconds
-- Seat availability isn't indexed (it changes every second); from DD3 the Search service adds a "few left / sold out" badge to each result from Seat availability
-- Popular queries ("concerts this weekend in Seattle") are cached for \~30 s
+- One search document per event: name, performers, venue, city, geo point, date, category and price range
+- Queries use full-text relevance (BM25) with fuzzy matching, filters (date, category), geo-distance sorting; facets from aggregations
+- After an Event DB commit, the Event service writes the event's document to Elasticsearch (seconds)
+- A cron in the Search service re-indexes every event with updated_at in the last few minutes, every \~1 min, so a failed or crashed index write is fixed within \~1 min. A venue or performer change bumps updated_at on its events so they're re-indexed too
+- Seat availability isn't indexed (changes every second); from DD3 Search adds "few left / sold out" badges from Seat availability
 
-**Why Elasticsearch:** inverted index, relevance ranking, geo queries and aggregations in one engine; OpenSearch is the same idea
+**When things fail:** an index write fails → the cron fixes it within \~1 min. Elasticsearch down → fall back to a rate-limited city + date filter on an Event DB read replica, without relevance
 
-**Why CDC instead of writing to both:** no dual writes, so a crash can't leave DB and index disagreeing; Kafka lets the indexer replay
+**Trade-off:** I chose writing after commit plus a re-index cron because events change rarely, there's one writer, and it needs no Kafka or Debezium to run. CDC (Debezium → Kafka → indexer) also works and is better when several services write event data or many indexes consume changes; I'd switch then.
 
-**When things fail:**
+**In the interview:** "Elasticsearch for relevance, typos and geo. The Event service indexes right after each commit, and a one-minute cron re-indexes rows by updated_at, so a missed write heals itself without running CDC and Kafka."
 
-- Indexer behind → results a bit stale; fine for search
-- Elasticsearch down → fall back to a rate-limited city + date filter on an Event DB read replica, without relevance
+### Step 3 · DD3 Fast event pages: CDN, seat states in Redis
 
-### Step 3 · DD3 Fast event pages: add CDN, caches
-
-![Step 3 · DD3 Fast event pages: add CDN, caches](diagrams/step-3.png)
+![Step 3 · DD3 Fast event pages: CDN, seat states in Redis](diagrams/step-3.png)
 
 #### DD3 · Fast event pages and live seat maps
 
 **Problem:** event pages are read \~100× more than anything is written; a hot event page gets millions of views, and its seat map changes every second during an on-sale
 
-**Added:** CDN, Event cache (Redis), Seat availability store (Redis)
+**Added:** CDN for event pages and details, Seat availability store (Redis)
 
-- The page shell, images and event details are served from the CDN with a short TTL and stale-while-revalidate
-- Event service reads through a Redis cache (TTL \~5 min); changes from the CDC stream invalidate it; hot events are pre-warmed before the on-sale
-- Request coalescing: on a cache miss only one request goes to the DB, the rest wait for it (no stampede)
-- Seat availability lives in Redis per event: counts per section plus 2 bits per seat (available / held / sold). Booking service updates it on every hold, sale and expiry, and serves GET /events/{id}/seats from it, never from Booking DB
-- Release: a booking that fails releases its tickets in the same write; a sweeper (every \~10 s) expires bookings still `held` past expires_at and frees their tickets WHERE booking_id = it AND status = `held` (a re-held seat is untouched). Bits are set from the ticket rows as they are after each write, and a per-event check against the DB (every few minutes) repairs any a crash left wrong
-- For a hot event, the seat map is published as a snapshot every \~1 s to the CDN, so millions of viewers don't all hit one Redis key
-- Search adds "few left / sold out" badges from the section counts
-- The seat map can be a few seconds stale; every hold (DD1) is checked against the DB, so a stale map can't cause a double sale
+- Event pages, images and event details (GET /events/{id}) come from the CDN with a short TTL (\~1 min) and stale-while-revalidate; the Event service purges the path when an event changes. Collapsed misses mean \~one DB read per event per TTL
+- Seat availability lives in Redis per event: counts per section plus 2 bits per seat. Booking service updates it on every hold, sale and expiry and serves GET /events/{id}/seats from it, never from Booking DB
+- Release: a failed booking frees its tickets in the same write; a sweeper (\~10 s) expires bookings still `held` past expires_at. A per-event check against the DB every few minutes repairs bits a crash left wrong
+- A hot event's seat map is pushed to the CDN as a snapshot every \~1 s
+- The map can be seconds stale; every hold (DD1) is checked against the DB, so it can't cause a double sale
 
-**Why Redis:** sub-millisecond reads, bitmaps and counters built in, easy to rebuild from the DB
+**When things fail:** Redis lost → rebuild the event's seat states from Booking DB (one query); show "checking availability" meanwhile. CDN stale → price and availability are re-checked at hold
 
-**When things fail:**
+**Trade-off:** I chose the CDN with stale-while-revalidate over a Redis event cache because event details are the same for everyone, change rarely, and the CDN already absorbs millions of views. A read-through Redis cache also works and is better when pages are personalized; I'd add it if origin misses ever loaded the DB.
 
-- Redis lost → rebuild the event's seat states from Booking DB (one query); show "checking availability" meanwhile
-- CDN stale → harmless for details; price and availability are re-checked when holding
+**In the interview:** "Event details are identical for everyone, so the CDN serves them with stale-while-revalidate and purges on change. Seat states live in Redis as bits per seat; stale is fine because the hold itself checks the DB."
 
 ### Step 4 · DD4 Hot on-sales: add waiting room
 
@@ -169,39 +159,38 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** a big on-sale brings \~10M users for \~50k seats within minutes; letting them all hit booking melts the DB, and timeouts turn it into a lottery
 
-**Added:** Waiting room service + Queue counters (Redis); signed queue tickets and admission tokens
+**Added:** Waiting room service; its queue lives in the existing Redis
 
-- For a hot event (flagged ahead of time, or automatically when traffic spikes), users join the queue instead of booking: POST /queue gives a signed ticket with a sequence number (Redis INCR). At opening, the job freezes K (one Lua step that also stops early numbering), writes K and the permutation key id to Event DB, and only then marks the queue opened. Early tickets get rank = a keyed permutation of seq over 1..K (a small Feistel cipher over the next power of two ≥ K, cycle-walking until the value is ≤ K: distinct, random, and recomputable after a Redis loss); once /status shows opened, clients call POST /rank with jitter (uncached, stateless: Feistel + key) to get the early ticket re-signed with that rank, and /admit recomputes it for one that wasn't, and later arrivals continue from K+1, so refreshing early gives no edge
-- Position = my rank − admitted_upto (rank = seq for arrivals after K). The waiting room only advances one counter, admitted_upto, and clients read it from the CDN every few seconds: no per-user reads, even with 10M people waiting
-- Admission follows inventory: admitted shoppers still choosing are kept to about the seats not yet held ÷ \~2.5 seats per order, and never more than booking can take (\~2k holds/s). Holds that expire re-open admission
-- When it's your turn you exchange the ticket for an admission token {user_id, event_id, max 4 seats, \~15 min}; Booking service checks it on hold, and the confirm is authorized by the hold itself
-- Sold out is declared only when every seat is sold; until then, waiting users see "all seats are held, some may come back"
-- Bots: CAPTCHA or verified-fan checks before joining, one ticket per account and device, per-IP limits at the gateway
+- For a hot event, users join the queue instead of booking: POST /queue does ZADD NX into the event's sorted set and returns a signed ticket carrying the score. Pre-open the score is random (refreshing early gives no edge); after opening it is 1 + INCR, behind all early joiners
+- At opening, ZRANK is each user's rank; clients fetch it once (GET /rank, with jitter). Position = rank − admitted_upto. The waiting room advances one counter, admitted_upto, which clients read from the CDN every few seconds
+- Admission follows inventory: \~unheld seats ÷ 2.5 per order shoppers at a time, capped at \~2k holds/s
+- Your turn → /admit checks ZRANK ≤ admitted_upto and returns an admission token {user_id, event_id, max 4 seats, \~15 min}; Booking checks it on hold
+- Size: 10M × \~100 B ≈ 1 GB per hot event. Bots: CAPTCHA / verified fan before joining, per-IP limits
 
-**When things fail:**
+**When things fail:** Redis primary lost → the replica takes over (AOF on); an entry lost in the async gap is re-added from the signed ticket at its original score. Waiting room down → pause sales for that event
 
-- Redis primary lost → tickets are signed and carry their seq, so nobody loses their place; the counters are restored from the highest values seen, and K from Event DB, so ranks don't change
-- Waiting room down → pause sales for that event rather than let the flood through
+**Trade-off:** I chose a sorted set with random pre-open scores in the existing Redis because one ZADD and one ZRANK do it and it needs no new store. A stateless keyed permutation of sequence numbers also works and needs no per-user state; I'd switch only if a queue grew to \~100M users (\~10 GB).
 
-### Step 5 · DD5 Booking under on-sale load: shards, no lock waits
+**In the interview:** "Pre-open users get a random score in a Redis sorted set, later arrivals queue behind them, and at opening ZRANK is their rank. I admit by remaining inventory and publish one admitted counter through the CDN."
 
-![Step 5 · DD5 Booking under on-sale load: shards, no lock waits](diagrams/step-5.png)
+### Step 5 · DD5 Booking under on-sale load: skip locked seats
+
+![Step 5 · DD5 Booking under on-sale load: skip locked seats](diagrams/step-5.png)
 
 #### DD5 · Booking under on-sale load
 
-**Problem:** behind the waiting room, \~2k holds/s still compete for the same seats of one event: lock waits, retries, and one database shared by every event
+**Problem:** behind the waiting room, \~2k holds/s still compete for the same seats of one event: lock waits and retries
 
-**Changed:** Booking DB sharded by event_id; seats picked without waiting on locks
+**Changed:** one Postgres primary with a synchronous standby; seats claimed with SKIP LOCKED
 
-- Tickets and bookings of an event live on the same shard (booking key (event_id, booking_id)), so hold and confirm stay one local transaction. Sharding isolates events: one hot on-sale doesn't slow the others
-- \~2k holds/s on one event fits one Postgres primary when transactions are tiny: hold = one INSERT + one conditional UPDATE, sale = one transaction (tickets + booking); the payment call happens outside any transaction
-- Best available: users ask for "2 seats in section 102"; Booking service picks a block of adjacent free seats from the seat states in Redis and conditionally UPDATEs exactly those rows; if any is taken, it tries the next block. No request waits on another's lock
-- Users who pick an exact seat on the map get an instant "taken" from the seat states if it's held — no retries against the DB
-- GET /bookings/{id} goes straight to the right shard (booking_id encodes event_id); "my bookings" is a per-user index fed by CDC (line not drawn)
+- \~2k holds/s fits one primary when transactions are tiny: hold = one INSERT + one conditional UPDATE, sale = one transaction; the payment call is outside any transaction
+- Best available: for "2 seats in section 102", Booking reads blocks of adjacent free seats from Redis and picks one at random among the top few (spreads contention)
+- It claims the block with SELECT ... FOR UPDATE SKIP LOCKED on rows still free; if it gets fewer rows than asked, it tries the next block. Locked rows are skipped, not waited on
+- A user picking an exact seat gets an instant "taken" from the seat states if it's held, no DB retry
+- "My bookings" is an index on booking.user_id in the same DB
 
-**Why shard by event_id:** every booking touches one event, so no cross-shard transactions are needed
+**When things fail:** primary down → failover to the synchronous standby, so no hold is lost. DB slow → the waiting room lowers its admit rate based on booking latency
 
-**When things fail:**
+**Trade-off:** I chose one primary + sync standby because \~2k tiny transactions/s fit, and hold and confirm stay single-database transactions. Sharding Postgres by event_id also works and is better when several big on-sales run at once; I'd shard past \~10k holds/s.
 
-- A shard is down → only its events stop selling; failover to a synchronous replica, so no hold is lost
-- Hot shard overloaded → the waiting room lowers its admit rate automatically based on booking latency
+**In the interview:** "2k holds a second of tiny transactions fits one Postgres primary with a sync standby. I pick a random free block among the best few and claim it with FOR UPDATE SKIP LOCKED, so nobody waits on another's lock."
