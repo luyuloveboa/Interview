@@ -17,10 +17,10 @@ You get a list of version strings `"MAJOR.MINOR.PATCH"` sorted in ascending (rel
 2. **Observation:** the predicate `i -> isSupported(versions[i])` is `false…false true…true` along the list, so
    the answer is the first `true`: a textbook binary search.
 3. **Second observation:** at least one version is supported and support never stops, so the **last version is
-   always supported**. We never have to ask about it: search `[0, n-1]` with the invariant "`ok(hi)` is true".
-4. **Algorithm:** `Solution.findEarliestSupported` calls `firstTrue(0, n - 1, i -> checker.isSupported(versions.get(i)))`.
-   `firstTrue(lo, hi, ok)` loops while `lo < hi`: `mid = (lo + hi) >>> 1`; if `ok(mid)` then `hi = mid`, else
-   `lo = mid + 1`. Because `mid < hi` always, `ok(hi)` is never evaluated (the tests check this by throwing if the last
+   always supported**. We never have to ask about it: search `[0, n-1]` with the invariant "`versions[hi]` is supported".
+4. **Algorithm:** `Solution.findEarliestSupported` binary-searches with `lo = 0, hi = n - 1`.
+   It loops while `lo < hi`: `mid = lo + (hi - lo) / 2`; if `isSupported(versions.get(mid))` then `hi = mid`, else
+   `lo = mid + 1`; return `versions.get(lo)`. Because `mid < hi` always, `versions[hi]` is never asked (the tests check this by throwing if the last
    version is queried).
 5. **Edge cases:** a single version means `lo == hi` immediately, so 0 calls. Version strings are never parsed in base,
    so numbers of any size are fine.
@@ -55,15 +55,15 @@ Result: `103.3.2` in **3 calls** (= ⌈log₂ 6⌉). Index 5 (`103.3.3`) was nev
 3. **Algorithm** (`fu1.Solution.findEarliestSupported`):
    - `groups(versions, 0, n, 1)` splits the list into runs that share the first 1 number (MAJOR groups). Each group is
      an `int[]{start, end}` (end exclusive). The list is sorted, so each MAJOR is one contiguous run.
-   - `firstTrue` over the group indices with predicate "last version of group g is supported"
+   - The same binary search over the group indices, with predicate "last version of group g is supported"
      (`versions.get(gs.get(g)[1] - 1)`) finds the first MAJOR group with support; narrow `[from, to)` to it.
    - The MINOR level is the same step with `parts = 2` inside `[from, to)`, so both levels are one loop:
      `for (parts = 1; parts <= 2; parts++) { gs = groups(versions, from, to, parts); pick g; from = g[0]; to = g[1]; }`.
-   - Inside the final MINOR group, a plain `firstTrue(from, to - 1, ...)` on the versions finds the first
+   - Inside the final MINOR group, the same binary search with `lo = from, hi = to - 1` on the versions finds the first
      supported patch.
 4. **The last group at every level is never queried:** support carries forward, so the last MAJOR group has support,
    the chosen MAJOR's own last MINOR group has support, and the chosen MINOR group's last version is supported. Each
-   `firstTrue` keeps the "`ok(hi)` is true" invariant for free.
+   binary search keeps the "`hi` is supported" invariant for free.
 5. **Grouping by string prefix, not by numeric comparison:** `prefix(v, parts)` returns the text before the
    `parts`-th dot (`"103.3.2"` → `"103"` for 1, `"103.3"` for 2). `"1.10"` and `"1.1"` are different groups; comparing
    characters as numbers is a classic bug (tested by "multi-digit numbers group correctly").
@@ -98,10 +98,10 @@ and the last patch of MINOR "1.1" were never asked at their own level. (Verified
 - **The metric is API calls**, not CPU. Building groups is O(n) local work and costs zero calls, which is why the
   linear grouping pass is acceptable. If asked, the group boundaries could also be found by binary search on the
   prefix (the list is sorted) to make local work O(log n · L) as well.
-- **"Never ask about the last one"** saves exactly one call per level; explain the invariant `ok(hi) == true`
+- **"Never ask about the last one"** saves exactly one call per level; explain the invariant "`hi` is always supported"
   rather than relying on `lo <= hi` searches that may probe `hi`.
 - **Group-level predicate trick:** "a group has support ⇔ its last element is supported" turns a non-monotonic
   sequence into three monotonic ones. This is the whole idea of FU1; say it out loud.
-- Use `(lo + hi) >>> 1` to avoid overflow; group by string prefix, never by comparing digits character-by-character.
+- Use `lo + (hi - lo) / 2` to avoid overflow; group by string prefix, never by comparing digits character-by-character.
 - If the checker is expensive/remote, cache answers in a `Map<String, Boolean>` (not needed here: no version is
   asked twice).

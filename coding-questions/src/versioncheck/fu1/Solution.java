@@ -1,7 +1,6 @@
 package versioncheck.fu1;
 
 import java.util.*;
-import java.util.function.IntPredicate;
 import versioncheck.VersionChecker;
 
 public class Solution {
@@ -20,11 +19,28 @@ public class Solution {
         int from = 0, to = versions.size();
         for (int parts = 1; parts <= 2; parts++) {                   // narrow to one major group, then one minor group
             List<int[]> gs = groups(versions, from, to, parts);
-            int[] g = gs.get(firstTrue(0, gs.size() - 1, x -> checker.isSupported(versions.get(gs.get(x)[1] - 1))));
-            from = g[0];
-            to = g[1];
+            int lo = 0, hi = gs.size() - 1;
+            while (lo < hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (checker.isSupported(versions.get(gs.get(mid)[1] - 1)))   // group has support iff its last version does
+                    hi = mid;
+                else
+                    lo = mid + 1;
+            }
+            from = gs.get(lo)[0];
+            to = gs.get(lo)[1];
         }
-        return versions.get(firstTrue(from, to - 1, i -> checker.isSupported(versions.get(i))));
+
+        int lo = from, hi = to - 1;                                  // patches inside the chosen minor group
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (checker.isSupported(versions.get(mid)))
+                hi = mid;
+            else
+                lo = mid + 1;
+        }
+
+        return versions.get(lo);
     }
 
     /** [FU1 NEW] Split [from, to) into runs of versions sharing their first `parts` numbers: {start, end}. */
@@ -42,14 +58,5 @@ public class Solution {
         int idx = -1;
         for (int k = 0; k < parts; k++) idx = v.indexOf('.', idx + 1);
         return v.substring(0, idx);
-    }
-
-    /** Smallest i in [lo, hi] with ok(i), given ok is monotonic and ok(hi) is true: ok(hi) is never called. */
-    static int firstTrue(int lo, int hi, IntPredicate ok) {
-        while (lo < hi) {
-            int mid = (lo + hi) >>> 1;
-            if (ok.test(mid)) hi = mid; else lo = mid + 1;
-        }
-        return lo;
     }
 }
