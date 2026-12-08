@@ -1,0 +1,179 @@
+# Vector Database · system design, step by step
+
+Whiteboard (Claude artifact): https://claude.ai/artifact/SUJbG2Dun3iSyGZVqygisG · PDF: [ai-vector-database.pdf](ai-vector-database.pdf)
+
+> Part 2 · Design: IVF-PQ segments on sharded index nodes, a Kafka write log, small mutable segments for freshness, filter bitmaps
+
+## Part 1 · Requirements, API and data model
+
+### Functional requirements
+
+Core requirements (assumed; no interviewer list was given):
+
+1. Tenants upsert and delete vectors (id, a 768–1536-dim embedding, metadata) in their collections
+2. Tenants query the top-k nearest vectors (cosine, dot or L2) with optional metadata filters (=, IN, range, AND / OR)
+3. A tenant only ever reads its own collections
+
+Below the line: keyword / hybrid search, computing embeddings, cross-region replication, billing
+
+### Non-functional requirements
+
+- **Latency:** query p99 < 50 ms (top 10, with a filter); upsert acknowledged < 100 ms p99
+- **Freshness:** an upsert or delete shows in queries within \~2 s
+- **Quality:** recall@10 ≥ 0.95 against exact search
+- **Durability and availability:** no acknowledged write is lost; queries 99.9%+
+- **Isolation:** one tenant's load can't push others past their latency target
+- **Scale (assumed):** 1–10B vectors, \~1024 dims average, float32 → 4 KB each, \~40 TB raw at 10B; \~100k tenants (most < 1M vectors, the largest \~1B); \~20k queries/s and \~50k upserts/s at peak
+
+### API
+
+**Core**
+
+- PUT /collections/{c}/vectors {vectors: [{id, values[], metadata}]} → {offsets: {shard: offset}} (upsert, ≤ 1,000 per batch)
+- POST /collections/{c}/delete {ids[] | filter} → {offsets} (the Router resolves a filter to ids)
+- POST /collections/{c}/query {vector, top_k, filter?, min_offsets?} → [{id, score, metadata}]
+
+**Below the line**
+
+- POST /collections {dims, metric, indexed_fields} · GET /collections/{c}/stats
+
+Auth: API key → tenant_id; every collection belongs to one tenant
+
+### Entities
+
+**Core**
+
+- **tenant** (Metadata DB, Postgres): tenant_id PK, api_key hash, quotas (queries/s, writes/s, vectors)
+- **collection** (Metadata DB): collection_id PK, tenant_id, dims, metric, indexed metadata fields
+- **vector** (inside segments): id (unique per collection), values (768–1536 floats), metadata (indexed fields as columns), seq (log offset)
+
+**Used by the deep dives**
+
+- **shard** (DD2, Metadata DB): shard_id → Kafka partition, replica nodes, seal leader (lease); collection → shard(s)
+- **segment** (DD3, S3): IVF centroids, PQ codebook and codes, full vectors, metadata columns + bitmaps, sorted id → row map; one (dims, metric) per segment; per-shard **manifest**: live segments, delete bitmaps, log offset
+- **tenant partition** (DD4): collection past \~5M vectors → its own segments (or shards), no collection filter
+
+## Part 2 · Design, step by step
+
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
+### Step 0 · Baseline (high-level design)
+
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
+
+#### Step 0: works, but has problems
+
+**Core 1 · write:** client → Vector API (checks the API key in the Metadata DB) → Index node, which appends the upsert or delete to a local write-ahead log and inserts the vector into an in-memory HNSW graph (deletes are marked)
+
+**Core 2 · query:** the Index node searches HNSW for the nearest \~100, drops those failing the metadata filter, returns the top k
+
+**Core 3 · isolation:** every vector is stored under (tenant, collection); the API only searches collections of the key's tenant
+
+**Why start here:** the shortest path that covers all three; make it clear first, then fix problems one at a time
+
+**Problems:**
+
+1. 10B × 4 KB ≈ 40 TB of floats, plus the graph: far too much RAM
+2. One machine: no room, no failover, limited queries/s
+3. HNSW slows down under constant inserts and deletes; rebuilding it takes hours, so new vectors wait
+4. A selective filter leaves fewer than k results; a big tenant slows everyone
+
+**Next:** each deep dive fixes one problem; new or changed components get an orange outline
+
+### Step 1 · DD1 ANN index: IVF-PQ in RAM, full vectors on SSD
+
+![Step 1 · DD1 ANN index: IVF-PQ in RAM, full vectors on SSD](diagrams/step-1.png)
+
+#### DD1 · Fit 10B vectors in memory, keep recall
+
+**Problem:** 10B × 1024 dims × 4 B ≈ 40 TB; HNSW in RAM needs all of it plus \~1.3 TB of graph links per copy; p99 < 50 ms at recall@10 ≥ 0.95
+
+**Options:** HNSW in RAM (best recall and latency, most memory); DiskANN (graph on SSD, harder to update); IVF-PQ (chosen): compressed codes in RAM, full vectors on SSD
+
+**Changed:** the Index node stores vectors as IVF-PQ
+
+- IVF: k-means on a sample gives \~16k centroids per 50M vectors; each vector joins the list of its nearest centroid
+- PQ: each vector is cut into dims/8 pieces of 8 dims, each coded as 1 byte → 128 B at 1024 dims (32× smaller)
+- Query: compare with the centroids, scan the nearest \~64 lists (\~200k codes, 26 MB) with lookup tables (\~5 ms on one core), keep the best \~200
+- Re-rank those 200 with full vectors read from local NVMe (200 × 4 KB in parallel ≈ 1–2 ms), return the top k
+- Tune lists probed and re-rank depth per collection against recall measured on sampled queries
+
+**Size:** 10B × (128 B code + 8 B id) ≈ 1.4 TB RAM per copy (vs \~41 TB for HNSW); 40 TB of full vectors on NVMe
+
+**When things fail:** recall drifts as new data moves away from the centroids → retrain at compaction (DD3); slow SSD → re-rank fewer, slightly lower recall
+
+**Trade-off:** I chose IVF-PQ with SSD re-ranking because it needs \~30× less RAM, scan cost is predictable and segments are easy to rebuild. HNSW in RAM also works and is better for small collections (< \~50M vectors) or p99 < 10 ms; I'd offer it if a tier needed that.
+
+**In the interview:** "40 TB of floats won't fit in RAM, so I keep 128-byte PQ codes in memory, probe \~64 IVF lists, and re-rank the top 200 with full vectors from NVMe: \~1.4 TB of RAM instead of \~41."
+
+### Step 2 · DD2 Scale: shards, scatter-gather, replicas from a log
+
+![Step 2 · DD2 Scale: shards, scatter-gather, replicas from a log](diagrams/step-2.png)
+
+#### DD2 · Spread the index over many machines
+
+**Problem:** 1.4 TB of codes and 40 TB of vectors need many machines; \~20k queries/s; losing a node must lose no data and stop no queries
+
+**Added:** Write log (Kafka); the Vector API becomes a Router; the Metadata DB holds the shard map
+
+- Shards hold ≤ \~50M vectors: small collections with the same (dims, metric) share a shard by placement only; bigger ones are split over several by hash(id)
+- Writes: the Router appends each upsert or delete to the shard's Kafka partition (acks=all, min.insync.replicas=2) and returns {shard: offset}; 3 replicas in 3 zones consume it, so they apply the same writes in the same order
+- Query: the Router finds the collection's shards (map cached from Postgres), sends to one replica of each, each returns its top k, the Router merges them
+- Tail latency: no answer by \~15 ms (p95) → send the same request to another replica; past the deadline, return partial results, flagged
+
+**Size:** 10B / 50M = 200 shards; a node with 256 GB RAM + 8 TB NVMe holds \~20 (\~140 GB codes, \~4 TB vectors) → \~10 nodes per copy, \~30 with 3 replicas
+
+**When things fail:** replica down → health checks drop it, the Router uses the others; its replacement loads segments (DD3) and replays the log from the manifest's offset; Kafka keeps \~24 h (\~17 TB)
+
+**Trade-off:** I chose a Kafka partition per shard because replicas stay identical without our own replication protocol and the offset gives read-your-writes. Primary-backup replication inside the Index nodes also works and avoids Kafka, better at small scale; I'd switch if running Kafka cost more than it saved.
+
+**In the interview:** "I put ≤ 50M vectors per shard, write every change to that shard's Kafka partition, which all 3 replicas consume, and scatter queries to one replica per shard, hedging slow ones and merging the top k."
+
+### Step 3 · DD3 Fresh writes and deletes: segments, tombstones
+
+![Step 3 · DD3 Fresh writes and deletes: segments, tombstones](diagrams/step-3.png)
+
+#### DD3 · New vectors in seconds, deletes at once
+
+**Problem:** new vectors must be searchable in seconds, but IVF-PQ needs trained centroids; deletes and overwrites must vanish at once
+
+**Changed:** each shard = a small mutable segment + immutable IVF-PQ segments in S3; tombstones; compaction
+
+- Each replica inserts consumed writes into a mutable segment, a small in-memory HNSW searched alongside the sealed ones: visible \~1 s after the write
+- Every \~10 min one replica (lease in the Metadata DB) seals it into IVF-PQ in S3 and writes a manifest (segments + log offset); the others download it
+- Delete = a tombstone in the log; replicas find the row in each segment's sorted id → row map and set its delete bit. Upsert = tombstone + insert
+- The lease holder also compacts: merges small segments, rewrites any > \~20% deleted, retrains centroids
+- On a manifest swap, replicas drop mutable-segment rows with seq ≤ its offset and re-apply tombstones with seq > it: no deleted row returns
+- Read-your-writes: a query with min_offsets waits until each shard has applied its offset
+
+**Size:** 50k writes/s / 200 shards = 250/s per shard; 10 min ≈ 150k vectors ≈ 0.6 GB per shard, \~12 GB per node
+
+**When things fail:** sealer dies mid-build → the lease moves, the seal is redone from the log; replica restart → load segments, replay from the manifest's offset
+
+**Trade-off:** I chose a small mutable HNSW plus immutable IVF-PQ segments because writes stay cheap, sealed segments never change and recovery is a download. Updating one HNSW in place also works and is better for small collections with few deletes; I'd use it if seals and compactions cost too much CPU.
+
+**In the interview:** "New writes go into a small in-memory HNSW, searchable within a second; one replica seals it into IVF-PQ in S3 every \~10 minutes. Deletes are tombstone bitmaps, and compaction drops dead rows and retrains centroids."
+
+### Step 4 · DD4 Filtered search and multi-tenancy
+
+![Step 4 · DD4 Filtered search and multi-tenancy](diagrams/step-4.png)
+
+#### DD4 · Filters that still return k, tenants isolated
+
+**Problem:** a filter like lang = 'de' AND year ≥ 2024 may keep 0.1% of a shard: post-filtering the top 200 returns nothing; one tenant's heavy scans slow its neighbors
+
+**Changed:** metadata bitmaps per segment, filtering during the scan, tenant partitions, quotas in the Router
+
+- Each segment keeps an inverted index on indexed fields (value → roaring bitmap of rows); a filter becomes one bitmap, ANDed with the delete bitmap
+- Pre-filter in the scan: IVF skips codes whose bit is 0 and probes more lists until it has \~200 candidates
+- Very selective (< \~1%) → skip IVF, scan the matching PQ codes, then re-rank; in the mutable HNSW, brute-force the matching rows (< \~1.5k at < 1%): k results whenever k exist
+- Shared shards: the Router always adds collection_id = X from the API key; past \~5M vectors a collection gets its own segments (past 50M its own shards: built from S3 + the log, then the shard map flips)
+- Per-tenant query and write quotas in the Router (429 when exceeded); the largest tenants get dedicated nodes
+
+**Size:** a 50M-row bitmap is ≤ \~6.3 MB; exact scan of 500k codes = 64 MB ≈ 12 ms on one core (\~5 GB/s), \~3 ms over 4
+
+**When things fail:** filter on a non-indexed field → rejected (declare fields at collection creation); tenant over quota → 429, others unaffected
+
+**Trade-off:** I chose bitmaps applied during the scan with an exact fallback because results always reach k and no separate index is needed. Post-filtering with over-fetch also works and is better when filters keep most rows; I'd switch if nearly all filters matched > 50% of rows.
+
+**In the interview:** "Each segment keeps metadata bitmaps; I apply the filter during the IVF scan and fall back to an exact scan when it keeps < 1%. Small tenants share shards behind a forced collection filter; big ones get their own partitions."
