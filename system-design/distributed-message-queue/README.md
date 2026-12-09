@@ -1,0 +1,175 @@
+# Distributed Message Queue · system design, step by step
+
+Whiteboard (Claude artifact): https://claude.ai/artifact/V4UFFNYtL2YTXgK6qrk6WH · PDF: [distributed-message-queue.pdf](distributed-message-queue.pdf)
+
+> Part 2 · Design: partitioned append-only logs, replicated with ISR, consumer groups that commit offsets
+
+## Part 1 · Requirements, API and data model
+
+### Functional requirements
+
+Core requirements:
+
+1. Producers publish messages to a topic, optionally with a key; messages with the same key go to the same partition and stay in order
+2. Consumers read a topic in order per partition; consumers in a group share the partitions; each group keeps its own position (offset) and can resume or replay
+3. Messages are kept for a retention period (7 days) whether or not anyone read them; keyed topics can be compacted to the latest value per key
+
+Out of scope: exactly-once transactions across partitions, cross-region replication, schema registry, ACLs
+
+### Non-functional requirements
+
+- **Durability:** an acknowledged message (acks=all) survives the loss of any one broker or one availability zone
+- **Availability:** a failed partition leader is replaced within \~10 s; writes continue while 2 of 3 replicas are in sync
+- **Latency:** produce p99 < 50 ms with acks=all inside a region; publish → consume < 100 ms p99 for caught-up consumers
+- **Delivery:** at-least-once to consumers; retries never duplicate or reorder messages within a partition (idempotent producer)
+- **Scale (assumed):** 10 GB/s ingress, 1M msgs/s (\~10 KB average); 7 days × 10 GB/s ≈ 6 PB, × 3 replicas ≈ 18 PB on disk; consumers read \~3× ingress (30 GB/s); \~20k partitions
+
+### API
+
+**Core** (binary protocol over long-lived TCP connections)
+
+- Produce(topic, partition, record batch, acks, producer_id, epoch, base_seq) → base offset
+- Fetch(topic, partition, offset, max_bytes) → record batches up to the high-watermark
+- JoinGroup / Heartbeat (group_id) → assigned partitions · CommitOffset(group, topic, partition, offset) · FetchOffset
+- Metadata(topics) → partition → leader broker (any broker answers)
+
+**Below the line**
+
+- CreateTopic(name, partitions, replication factor, retention, cleanup policy) · transactions · ACLs
+
+### Entities
+
+**Core**
+
+- **topic**: name PK, partition count, replication factor (3), retention (7 d), cleanup policy (delete / compact)
+- **partition**: (topic, id) → leader broker, replicas, ISR, leader epoch
+- **record batch**: base offset, count, CRC, producer_id, epoch, base_seq, compressed records (key, value, timestamp, headers)
+- **segment**: files {base_offset}.log + .index + .timeindex in the partition's directory, ≤ 1 GB each
+
+**Used by the deep dives**
+
+- **committed offset** (DD3): (group, topic, partition) → offset, in a compacted internal topic
+- **producer state** (DD4): (producer_id, partition) → epoch, last 5 batch sequences
+
+## Part 2 · Design, step by step
+
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
+### Step 0 · Baseline (high-level design)
+
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
+
+#### Step 0: works, but has problems
+
+**Core 1 · produce:** the producer picks a partition (hash(key) mod partitions, or round-robin without a key), finds its broker in the metadata store, and sends the message; the broker appends it to that partition's log file and returns the offset
+
+**Core 2 · consume:** a consumer fetches from (partition, offset), processes, and saves its next offset in the metadata store. Order holds per partition: one log, appended and read in order
+
+**Core 3 · retention:** the broker deletes messages older than 7 days
+
+**Why start here:** the shortest path that covers all three; make it clear first, then fix problems one at a time
+
+**Problems:**
+
+1. 10 GB/s and 1M msgs/s: a write and a copy per message would choke disks and CPUs
+2. Each partition lives on one broker: if it dies, its data is lost and nobody decides where the partition goes
+3. Consumers must split partitions, survive crashes and resume; a metadata-store write per offset commit doesn't scale
+4. Producer retries create duplicates; 6 PB must be deleted on time, and keyed topics only need the latest value
+
+**Next:** each deep dive fixes one problem; new or changed components get an orange outline
+
+### Step 1 · DD1 The log: segments, page cache, zero-copy, batching
+
+![Step 1 · DD1 The log: segments, page cache, zero-copy, batching](diagrams/step-1.png)
+
+#### DD1 · 10 GB/s through an append-only log
+
+**Problem:** 10 GB/s and 1M msgs/s; per-message disk writes, fsyncs and copies would choke the brokers
+
+**Changed:** brokers store each partition as segment files; producers batch
+
+- A partition is a directory of 1 GB segment files named by base offset; only the newest is appended to, older ones are immutable
+- Each segment has a sparse offset index (an entry every \~4 KB) and a time index: find a segment by name (binary search), then the index, then a short scan
+- Producers wait ≤ 5 ms, put the batches for all partitions led by one broker into one request, and compress (lz4 / zstd); the broker appends the batch as is: the same bytes on disk, on the wire and to consumers
+- Writes go to the page cache, with no fsync per message; durability comes from replicas (DD2)
+- Consumers read from an offset; tail reads hit the page cache and go out with sendfile (zero-copy disk → socket)
+
+**Size:** \~200 brokers (12 × 16 TB HDD each) for 18 PB; 30 GB/s of writes incl. replicas ÷ 200 ≈ 150 MB/s sequential per broker (\~1.2 Gbps in, \~2 Gbps out: 25 GbE is plenty); \~200 GB of page cache ≈ the last \~20 min
+
+**When things fail:** a broker crash loses unflushed pages: on restart it truncates at the last batch with a valid CRC and refetches the rest from the leader. A consumer far behind reads cold segments sequentially from disk
+
+**Trade-off:** I chose segments on local disk plus the page cache because sequential I/O and sendfile run at disk and network speed and add nothing. Tiered storage (old segments in S3) is better when retention is long or brokers must be replaced fast; I'd switch past \~2 weeks of retention.
+
+**In the interview:** "Each partition is an append-only log of 1 GB segments with a sparse offset index. Producers batch and compress, the broker writes batches unchanged to the page cache, and consumers are served from it with sendfile."
+
+### Step 2 · DD2 Replication: leader, followers, ISR, controller
+
+![Step 2 · DD2 Replication: leader, followers, ISR, controller](diagrams/step-2.png)
+
+#### DD2 · Survive broker and zone loss
+
+**Problem:** each partition sits on one broker; a crash loses data, and nobody moves leadership
+
+**Added:** follower replicas; the metadata store becomes a Raft controller quorum
+
+- Each partition has 3 replicas in 3 zones: one leader takes all reads and writes; followers fetch from it like consumers
+- ISR (in-sync replicas) = replicas within \~10 s of the leader's end. High-watermark = the highest offset every ISR member has; consumers only read up to it
+- acks=all with min.insync.replicas=2: the leader acks once every ISR member has the batch, and refuses writes if the ISR drops below 2
+- Controller: 3 nodes run Raft over a metadata log (topics, replicas, leader, ISR, leader epoch); brokers heartbeat and fetch its changes
+- Leader lost → the controller picks a new leader from the ISR and bumps the leader epoch; replicas truncate to the new leader's log at that epoch. If every ISR replica is lost, the partition waits offline (no unclean election)
+
+**Size:** replication adds 20 GB/s; \~20k partitions × 3 = 60k replicas ≈ 300 per broker; leaders spread evenly
+
+**When things fail:** a broker dies → after \~10 s without heartbeats its partitions get new leaders; producers retry (no duplicates, DD4). A zone is lost → \~10 s later the ISR shrinks to 2, writes continue. Controller leader dies → Raft elects another in seconds
+
+**Trade-off:** I chose leader-follower with ISR because the ack waits only for in-sync replicas (a slow follower is dropped, not waited on) and one controller runs every election. Raft per partition is better when no central controller is wanted; I'd switch if controller failover became the bottleneck.
+
+**In the interview:** "Each partition has 3 replicas in 3 zones; followers fetch from the leader. I ack once the in-sync set has the batch, expose only the high-watermark, and a Raft controller elects a new leader from the ISR."
+
+### Step 3 · DD3 Consumer groups: offsets topic, rebalancing
+
+![Step 3 · DD3 Consumer groups: offsets topic, rebalancing](diagrams/step-3.png)
+
+#### DD3 · Share partitions, resume after crashes
+
+**Problem:** consumers must split partitions, survive crashes and resume; tens of thousands of offset commits a second would swamp the controller
+
+**Changed:** a broker coordinates each group; offsets go to a compacted internal topic
+
+- A group's coordinator is the leader of partition hash(group_id) mod 50 of the __consumer_offsets topic (replicated like any other)
+- Members join and heartbeat; the coordinator assigns each partition to exactly one member, so order per partition holds within the group
+- Rebalances are incremental: only partitions that move are paused; a restarting member keeps its partitions if it rejoins within the session timeout (static membership)
+- A consumer commits (group, topic, partition) → next offset after processing, every \~5 s: at-least-once; the coordinator keeps the latest in memory
+- Lag = high-watermark − committed offset, per partition; alert on it
+
+**Size:** \~100k (group, partition) pairs committed every 5 s ≈ 20k tiny writes/s, spread over 50 partition leaders
+
+**When things fail:** a consumer dies → after the \~45 s session timeout its partitions move and the new owner resumes from the last commit (up to \~5 s re-processed). A coordinator dies → the offsets partition's new leader replays it into memory
+
+**Trade-off:** I chose a compacted offsets topic because it reuses the log, replication and elections we already have. Storing offsets in the consumer's own database is better when results go there: one transaction makes them effectively exactly-once; I'd do that for consumers writing to a DB.
+
+**In the interview:** "A broker coordinates each group, giving each partition to one member. Consumers commit offsets after processing into a compacted, replicated topic; on a crash the partition moves and resumes from the last commit."
+
+### Step 4 · DD4 Idempotent producers, retention, compaction
+
+![Step 4 · DD4 Idempotent producers, retention, compaction](diagrams/step-4.png)
+
+#### DD4 · No duplicates from retries; delete on time
+
+**Problem:** a retried produce whose ack was lost appends a duplicate; 6 PB must be deleted on time; keyed topics only need the latest value
+
+**Changed:** brokers check producer sequence numbers; retention and compaction work on whole segments
+
+- Idempotent producer: it gets a producer_id and epoch from a broker; every batch carries (producer_id, epoch, partition, base_seq)
+- The leader keeps the last 5 sequences per producer and partition (≤ 5 batches in flight): a repeat is acked again without appending; a gap is rejected, so retries never reorder
+- That state is rebuilt from the batch headers in the log, so a new leader dedups too. Exactly-once across partitions needs transactions: only if asked
+- Retention: segments roll at 1 GB or 1 h, whichever comes first; a segment is deleted (unlink, cheap) once its newest message is > 7 days old; the size cap is only a safety valve, set above 7 days of data (\~90 TB/broker of 192 TB). Hitting it pages on-call
+- Compaction (keyed topics): a background cleaner rewrites old segments keeping the latest value per key; offsets are kept; a null value deletes the key after \~1 day
+
+**Size:** each broker writes \~150 MB/s ≈ 13 TB/day incl. replicas, so it holds \~90 TB (7 days) and deletes \~540 GB of expired segments an hour
+
+**When things fail:** a producer restarts → new producer_id, so a resend after restart can duplicate (at-least-once); consumers that can't tolerate that dedup by business key. Disk filling → size cap (safety valve) deletes oldest first and pages on-call
+
+**Trade-off:** I chose broker-side sequence numbers because they cost a few bytes per batch and need no extra store. Consumer dedup by business key is better when the application resends; I'd add it for payments-like consumers.
+
+**In the interview:** "Each producer gets an id and numbers its batches per partition; the leader acks repeats without appending. Retention deletes whole segments past 7 days; keyed topics are compacted to the latest value."
