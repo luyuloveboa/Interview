@@ -1,0 +1,178 @@
+# Notification System · system design, step by step
+
+Whiteboard (Claude artifact): https://claude.ai/artifact/4PUDhyXcMDcTSWThf4HjAX · PDF: [notification-system.pdf](notification-system.pdf)
+
+> Part 2 · Design: accept once, queue per channel, workers that retry and fail over, preferences checked before enqueue, bulk in its own lane
+
+## Part 1 · Requirements, API and data model
+
+### Functional requirements
+
+Core requirements:
+
+1. Internal services send a notification to a user on push (APNs / FCM), SMS, email or in-app, from a template
+2. Users' preferences (opt-outs per category and channel) and quiet hours are respected
+3. Notifications can be scheduled, and bulk campaigns can target up to 100M users
+4. A retried request never makes the user receive the same notification twice
+
+Below the line: building segments, A/B tests, rich analytics, a template editor UI
+
+### Non-functional requirements
+
+- **Latency:** transactional (OTP, security alert) handed to the provider in < 2 s p99, even while a campaign runs
+- **Reliability:** an accepted notification is never lost; at-least-once to the provider, deduped within a 24 h window
+- **Availability:** the accept API 99.99%; one provider's outage must not stop other channels
+- **Scale (assumed):** 1B notifications/day ≈ 12k/s average, \~60k/s peak; mix \~70% push, 15% in-app, 14% email, 1% SMS; 500M users, \~1B device tokens; rows \~500 B, kept 30 days
+
+### API
+
+**Core**
+
+- POST /notifications {idempotency_key, user_id, category, template_id, params, channels?, send_at?, expires_at?} → 202 {notification_id}
+- POST /campaigns {template_id, segment_id, channels, send_at?} → campaign_id · POST /campaigns/{id}/cancel
+- PUT /users/{id}/preferences · POST /devices {user_id, platform, token}
+- GET /users/{id}/inbox?cursor (in-app list)
+
+**Below the line**
+
+- GET /notifications/{id} (status) · provider delivery-receipt webhooks
+
+Auth: mTLS between services; each sending service has a quota
+
+### Entities
+
+**Core**
+
+- **notification** (Notification DB, Cassandra): (notification_id, channel) PK, user_id, sender, category, template_id + params, status (missing = queued / sent / failed / suppressed), attempts, send_at, expires_at; TTL 30 days; only workers write status and attempts
+- **preferences**: user_id PK, (category, channel) → on / off, timezone, quiet hours
+- **device**: (user_id, device_id) → platform, token, last_seen · **template**: (template_id, channel, locale) → body
+- **inbox** (in-app): (user_id, created_at) → notification_id, read
+
+**Used by the deep dives**
+
+- **notification_id** (DD1) = hash(sender, idempotency_key) · **send claim** (Redis): id:channel → sending / sent
+- **scheduled** (Notification DB): (minute bucket, shard) → notification ids, used by produce retry (DD1), send_at, quiet hours, digests (DD3)
+- **campaign + chunk** (DD4): campaign_id, status, chunk_n → user-id range, done
+
+## Part 2 · Design, step by step
+
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
+### Step 0 · Baseline (high-level design)
+
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
+
+#### Step 0: works, but has problems
+
+**Core 1 · send:** a service calls POST /notifications → Notification service looks up preferences and device tokens in Notification DB, renders the template, calls the provider (APNs / FCM, SMS vendor, email vendor) and writes the status row; in-app = a row in the user's inbox
+
+**Core 2 · preferences:** opted-out channels are skipped before sending
+
+**Core 3 · scheduled / bulk:** send_at rows are polled every minute; a campaign loops over the segment calling the same path
+
+**Why start here:** one service and one DB cover every requirement; make it clear first, then fix problems one at a time
+
+**Problems:**
+
+1. Sending is synchronous: a slow provider blocks callers, and a caller's retry sends twice
+2. Providers time out, throttle and go down; failed sends are simply lost
+3. Users get marketing at 3 a.m. and 20 pushes an hour
+4. A 100M-user campaign fills every worker, so OTPs wait behind it
+
+**Next:** each deep dive fixes one problem; new or changed components get an orange outline
+
+### Step 1 · DD1 Queue per channel, idempotency keys
+
+![Step 1 · DD1 Queue per channel, idempotency keys](diagrams/step-1.png)
+
+#### DD1 · Accept fast, send from a queue, never twice
+
+**Problem:** \~60k/s at peak; providers take 50 ms–2 s; callers retry on timeouts, so the same request arrives twice
+
+**Added:** Kafka (one topic per channel), Channel workers, Redis
+
+- Accept: notification_id = hash(sender, idempotency_key); upsert one row per channel, every column except status and attempts (missing status = queued), produce one message per channel keyed by user_id → 202. A retry rewrites the same rows without touching status and produces again; the send claim drops the duplicate
+- With the row, write a (now + 1 min) entry in the scheduled table and delete it when Kafka acks; the minute poller re-produces any left
+- Workers per topic (push-apns, push-fcm, SMS, email, in-app) consume, render, send and set status; each scales on its own topic's lag
+- Kafka is at-least-once, so before sending a worker SETs claim id:channel = sending NX EX 1 min, then sent EX 24h. A copy that sees sent is skipped; one that sees sending goes to a 30 s retry topic
+- Push uses apns-collapse-id / FCM message id = notification_id, so a duplicate that slips through is collapsed on the device
+
+**Size:** 60k msgs/s × \~1 KB ≈ 60 MB/s into Kafka: \~100 partitions per busy topic. Redis: 1B claims/day × \~80 B ≈ 80 GB, a small cluster
+
+**When things fail:** a worker dies mid-send → the redelivered copy waits in the retry topic until the claim expires, then sends (rare duplicate); Redis lost → dedup falls back to the (id, channel) row's status
+
+**Trade-off:** I chose Kafka topics per channel and Redis SET NX because both handle 60k/s easily and keep channels isolated. A DB-backed queue (SKIP LOCKED) is simpler and better below \~1k/s; I'd use it for a small product.
+
+**In the interview:** "The API derives notification_id from the idempotency key, upserts the row and enqueues per channel. Channel workers claim each send in Redis before calling the provider, so Kafka's redeliveries don't reach the user twice."
+
+### Step 2 · DD2 Retries, provider outages, failover
+
+![Step 2 · DD2 Retries, provider outages, failover](diagrams/step-2.png)
+
+#### DD2 · Providers fail: retry, back off, fail over
+
+**Problem:** providers return 5xx, time out, throttle (429) and sometimes go down for an hour; one bad provider must not block a channel
+
+**Changed:** workers classify errors, retry topics in Kafka, per-provider circuit breakers, a second SMS and email vendor
+
+- Permanent errors (invalid token, unsubscribed address) → status = failed, no retry; dead tokens are deleted, hard bounces suppress the address
+- Transient errors → DEL the claim, then retry topics with growing delay (30 s, 5 min, 30 min), then a DLQ; the message carries attempts and expires_at, and an expired OTP is dropped, not sent late
+- Each worker keeps a circuit breaker per provider: > 20% errors over 30 s → open, probe every 10 s
+- SMS (Twilio + a second vendor) and email (SES + a second vendor) route by weight; an open breaker moves traffic to the other one. APNs / FCM have no alternative: an open breaker pauses only that provider's topic (no retries burned); messages wait in Kafka (3 days)
+- Provider account limits are token buckets in Redis; when empty the worker pauses its partitions instead of failing sends
+
+**Size:** a 1-hour FCM outage at \~30k/s = \~100M messages ≈ 100 GB waiting in Kafka; drained at 2× rate in \~1 h after recovery
+
+**When things fail:** a timeout may hide a send that actually went through, so failing over can duplicate an SMS; accepted, it's rare and safer than losing an OTP
+
+**Trade-off:** I chose Kafka retry topics and in-worker breakers because they reuse Kafka and need no new service. A delay queue (SQS) gives per-message delays and is better when backoff must be exact; I'd switch if retry topics multiplied.
+
+**In the interview:** "Workers split permanent from transient errors, retry transient ones through delay topics until expires_at, and a per-provider breaker fails SMS and email over to a second vendor; push to a down provider just waits in its own topic."
+
+### Step 3 · DD3 Preferences, quiet hours, per-user limits
+
+![Step 3 · DD3 Preferences, quiet hours, per-user limits](diagrams/step-3.png)
+
+#### DD3 · Respect the user: preferences, quiet hours, limits
+
+**Problem:** users opt out per category, sleep in many time zones, and leave apps that spam them; security alerts must still get through
+
+**Changed:** Notification service checks preferences, quiet hours and per-user limits before enqueue; Redis counters; a scheduled table in Notification DB
+
+- Category decides the rules: security and OTP bypass quiet hours and limits; transactional respects opt-outs; marketing also needs explicit opt-in (email unsubscribe, SMS consent)
+- Preferences come from Notification DB with a 1-min local cache; an opt-out applies within a minute
+- Quiet hours (user's time zone): non-urgent → a row in the scheduled table for when they end; the minute poller re-runs it through the same checks
+- Per-user limits: INCR user:channel:hour and user:marketing:day in Redis (e.g. ≤ 5 pushes/hour, ≤ 3 marketing/day); over the limit → suppressed, or folded into a digest
+- Digest: low-value events (likes) append to the user's digest list; the first one schedules one send in 1 h that renders "12 new likes"
+
+**Size:** 500M preference rows × \~200 B ≈ 100 GB; counters \~60k INCR/s at peak, trivial for Redis
+
+**When things fail:** Redis down → limits fail open for transactional, closed for marketing; preferences unreadable → send only security, delay the rest
+
+**Trade-off:** I chose checking once at accept time plus a re-check when scheduled rows fire because it keeps workers simple and the window is about a minute. Checking in the worker right before sending is better when queues back up for hours; I'd add it if lag regularly passed minutes.
+
+**In the interview:** "Before enqueue I apply the category's rules: opt-outs, quiet hours in the user's time zone and Redis per-user counters. Quiet or over-limit sends go to a scheduled table or a digest; security alerts always go."
+
+### Step 4 · DD4 100M-user campaigns in their own lane
+
+![Step 4 · DD4 100M-user campaigns in their own lane](diagrams/step-4.png)
+
+#### DD4 · Bulk campaigns without starving OTPs
+
+**Problem:** a 100M-user campaign = 100M sends in minutes; on shared topics, an OTP sits behind millions of marketing messages
+
+**Changed:** campaign fan-out in Notification service; topics per channel × lane (critical, normal, bulk); a worker pool per lane
+
+- A campaign row is split into \~1,000 chunks of 100k user ids (segment file from the segment service); fan-out instances claim chunks, run the DD3 checks per user and produce to the bulk topics
+- Each chunk keeps its own cursor, so a crash resumes mid-chunk; notification_id = hash(campaign_id, user_id), and its upsert leaves status alone, so a re-run chunk never double-sends
+- Lanes: critical (OTP, security), normal (transactional), bulk (campaigns). Separate consumer pools, so bulk backlog never queues in front of an OTP
+- Bulk gets at most \~50% of each provider's token bucket and a total cap (e.g. 50k/s), leaving headroom for the other lanes
+- Cancel sets status = cancelled; fan-out stops at the next batch and bulk workers drop that campaign's queued messages
+
+**Size:** 100M pushes at 50k/s ≈ 35 min; 100M rows × \~500 B ≈ 50 GB in Cassandra
+
+**When things fail:** a fan-out instance dies → its chunk's claim expires and another resumes from the cursor; a provider slows → only the bulk lane backs up
+
+**Trade-off:** I chose separate topics and worker pools per lane because isolation is guaranteed and easy to reason about. One shared topic with weighted fair consumption uses capacity better when bulk is rare; I'd switch if idle lane pools became costly.
+
+**In the interview:** "Campaigns fan out in 100k-user chunks with cursors and per-user deterministic ids into a bulk lane. Critical, normal and bulk have their own topics and workers, and bulk only gets half of each provider's quota."
