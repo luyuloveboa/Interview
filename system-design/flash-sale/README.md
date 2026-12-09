@@ -1,0 +1,177 @@
+# Flash Sale · system design, step by step
+
+Whiteboard (Claude artifact): https://claude.ai/artifact/WHKJ6kAmq2QAU2WooHRjYS · PDF: [flash-sale.pdf](flash-sale.pdf)
+
+> Part 2 · Design: a Redis free list gates reserves, Postgres unit rows guarantee no oversell, holds expire and money settles after
+
+## Part 1 · Requirements, API and data model
+
+### Functional requirements
+
+Core requirements:
+
+1. Users can view the flash sale item
+2. Users can secure/reserve an available unit for a limited time while the sale is active
+3. Users who secure a unit can complete payment to purchase it
+
+Note: the reservation step matters. Payment runs through a third party and takes seconds, so we can't hold inventory in an open DB transaction; the reservation takes a unit off the table immediately and money settles afterward
+
+Below the line: browse/search the broader catalog; shipping, returns, refunds, order history; admins creating/configuring/managing flash sales
+
+### Non-functional requirements
+
+- **Never oversell:** at most 10k units held or sold, even when caches or Redis fail
+- **Fair-ish:** in effect a random draw among first-second arrivals; one unit per user
+- **Latency:** reserve p99 < 200 ms at peak, including fast "sold out" / "try again" answers
+- **Availability:** the item page stays up under the spike (served from a CDN)
+- **Scale (assumed):** 10k units of one item; \~1M users arrive in the first seconds, each retrying 2–3× → \~100k–1M reserve req/s at peak; hold = 10 min; payment takes a few seconds at a third-party provider
+
+### API
+
+**Core**
+
+- GET /sales/{id} → item, price, starts_at, server time, status (upcoming / live / sold_out), units left (approx.)
+- POST /sales/{id}/reservations → {reservation_id, expires_at} · 409 sold out · 429 try again (Retry-After)
+- POST /reservations/{id}/payment → provider client secret (idempotent per reservation)
+- GET /reservations/{id} → held / paying / sold / expired
+- POST /webhooks/payments (provider → us, signed)
+
+**Below the line**
+
+- catalog search, orders, refunds UI, admin sale setup
+
+Auth: logged in to reserve and pay (session token); viewing is anonymous
+
+### Entities
+
+**Core**
+
+- **sale** (Postgres): sale_id PK, item_id, total_units (10k), price, starts_at, ends_at
+- **unit** (Postgres, one row per unit, created with the sale): (sale_id, unit_no) PK, status (available / held / paying / sold), holder_user_id, reservation_id, expires_at, payment_intent_id, card_fingerprint; partial UNIQUE (sale_id, holder_user_id) WHERE status ≠ available; partial UNIQUE (sale_id, card_fingerprint) WHERE status = sold
+
+**Used by the deep dives**
+
+- **free list** (DD1, Redis): free:{sale} = list of available unit_nos; buyers:{sale} = hash of user id → time joined
+- **sold-out flag** (DD2): in Sale service memory, \~1 s; status JSON cached 1 s at the CDN
+- **payment intent** (DD3, at the provider): idempotency key = reservation_id
+
+## Part 2 · Design, step by step
+
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
+### Step 0 · Baseline (high-level design)
+
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
+
+#### Step 0: works, but has problems
+
+**Core 1 · view:** client → API gateway → Sale service reads sale + item from Postgres and returns price, start time, units left
+
+**Core 2 · reserve:** in one short transaction, decrement the sale's available counter WHERE available > 0, then insert a hold row (user, expires_at = now + 10 min); DD1 replaces both with one row per unit
+
+**Core 3 · pay:** Sale service creates a payment at the provider; the provider's webhook marks the reservation sold
+
+**Why start here:** the shortest path that covers all three; the transaction ends before payment starts, so no lock is held during the slow third-party step
+
+**Problems:**
+
+1. Every reserve locks the same sale row: \~1k/s at best, while 100k+/s arrive
+2. Millions load the page and keep hitting reserve, even after it's sold out
+3. Unpaid holds never return; a webhook can be lost or arrive after the hold expired
+4. Bots and multi-account users grab most units
+
+**Next:** each deep dive fixes one problem; new or changed components get an orange outline
+
+### Step 1 · DD1 Reserve without overselling: Redis gate + unit rows
+
+![Step 1 · DD1 Reserve without overselling: Redis gate + unit rows](diagrams/step-1.png)
+
+#### DD1 · Reserve without overselling
+
+**Problem:** 10k units, 100k+ reserve attempts/s; one hot counter row serializes them, yet we must never oversell
+
+**Added:** Redis as the gate; Postgres unit rows stay the truth
+
+- When the sale is created, Postgres gets 10k unit rows and Redis a list free:{sale} of their unit_nos
+- Reserve = one Lua script: HSETNX user → now in buyers:{sale}, LPOP a unit_no; empty → HDEL, 409 sold out. Already in → look up their hold in Postgres; no row and joined > 5 s ago (an earlier attempt crashed) → HDEL and retry; younger → 429 try again (a double-click is still writing)
+- Then a conditional write on that unit's row: UPDATE unit SET status = held, holder, reservation_id, expires_at WHERE unit_no = n AND status = available. Each winner touches a different row, so no lock contention
+- 0 rows updated (a replayed or duplicate unit) → pop again (pop-only script). Write error or UNIQUE violation (the partial UNIQUE blocks a 2nd unit per user) → RPUSH the unit back, HDEL the user
+- Losers never reach Postgres: \~10k winner writes plus one per released unit
+
+**Size:** Lua \~1 ms + row update \~5 ms ≈ 10 ms per winner; one Redis shard runs \~100k scripts/s; free list = 10k ints
+
+**When things fail:** Redis down → reserve returns 503 (fail closed) and a replica is promoted; list and buyers set are rebuilt from rows. Sale service crashes after a pop → the DD3 sweeper re-adds the unit within 10 s
+
+**Trade-off:** I chose a Redis list + conditional row update because the gate is O(1) in memory and Postgres still guards every unit. Postgres alone with FOR UPDATE SKIP LOCKED on unit rows also works and is better for small sales (≤ \~5k req/s); I'd use it when no Redis is available.
+
+**In the interview:** "Redis hands out unit numbers with an atomic LPOP in a Lua script, then I flip that unit's row to held with a conditional update. Redis absorbs contention; Postgres guarantees no oversell."
+
+### Step 2 · DD2 The spike: CDN, admission, early sold-out
+
+![Step 2 · DD2 The spike: CDN, admission, early sold-out](diagrams/step-2.png)
+
+#### DD2 · Survive the spike
+
+**Problem:** \~1M users arrive within seconds; page loads and reserve retries far exceed what the Sale service and one Redis shard should take
+
+**Added:** CDN for the page; admission and early reject in the existing gateway and Sale service
+
+- The item page is static at the CDN; GET /sales/{id} is cached with s-maxage = 1 s, so origin sees \~1 req/s per edge location. It carries server time; the button enables at starts_at
+- Gateway token bucket per sale on reserve: admit \~20k req/s in total (each node a local share, burst ≈ 1/50 s of it, no coordination); the rest get 429 with a jittered Retry-After of 1–3 s
+- Sold out: when LPOP returns empty, the Sale service keeps a local flag for 1 s and answers 409 without calling Redis; the cached status flips to sold_out within \~1 s and clients stop
+- Expired holds return units (DD3), so the flag is rechecked every second and the button re-enables
+
+**Size:** 1M users × 2–3 tries over \~5 s ≈ 500k req/s at the gateway (\~50 nodes × 10k/s); 20k/s admitted → 10k units claimed in \~0.5 s; Redis at 20% of one shard
+
+**When things fail:** CDN down → page served by Sale service behind the same gateway limits; a gateway node lost → its share of tokens goes unused for a moment
+
+**Trade-off:** I chose a token bucket plus a cached sold-out state because they reuse the gateway and CDN and units go in under a second; in effect a random draw among first-second arrivals. A waiting room (queue tickets, admitted in arrival order) is better when fairness must be strict; I'd add one if users complain or units ≫ 10k.
+
+**In the interview:** "The CDN serves the page and a 1-second status. The gateway admits \~20k reserves/s and 429s the rest with jitter; once sold out, Sale servers answer locally without touching Redis."
+
+### Step 3 · DD3 Hold expiry and payment
+
+![Step 3 · DD3 Hold expiry and payment](diagrams/step-3.png)
+
+#### DD3 · Hold expiry and payment
+
+**Problem:** a hold must expire after 10 min; payment is async at a third party; webhooks are retried, late or lost; payment can race the expiry
+
+**Changed:** a sweeper in the Sale service, idempotent payment, webhook + reconciliation
+
+- Pay: UPDATE status held → paying WHERE reservation_id = r AND status = held AND expires_at > now(); then create a payment intent with idempotency key = reservation_id; a retry returns the same intent
+- Webhook succeeded → UPDATE unit SET status = sold, card_fingerprint WHERE reservation_id = r AND status IN (held, paying). 0 rows: same reservation already sold → duplicate; unit now has another reservation → refund right away
+- Sweeper (cron in the Sale service, every 10 s): rows past expires_at → cancel the intent at the provider first. Canceled → status = available WHERE reservation_id and status are unchanged, holder cleared, RPUSH unit_no to free:{sale}, HDEL buyer. Already succeeded → mark sold. No intent found by idempotency key (crash before create) → unpaid, release. Each run also re-adds available units missing from the list (duplicates are harmless)
+- Reconciliation (hourly): provider's succeeded payments vs sold rows; fixes lost webhooks, refunds orphans
+
+**Size:** ≤ 10k holds; the sweeper reads an index on (status, expires_at): a few ms per run
+
+**When things fail:** provider down → stay paying; the sweeper retries cancel and never releases a unit it can't confirm unpaid
+
+**Trade-off:** I chose a 10 s sweeper over expires_at because the index is tiny and it reuses the Sale service. Redis key expiry or a delayed queue releases closer to the second; I'd switch if the hold dropped to under a minute.
+
+**In the interview:** "A hold is a row with expires_at. A sweeper cancels the intent before releasing the unit back to Redis; webhooks flip held to sold conditionally and refund a payment that lost the race; an hourly reconciliation catches lost webhooks."
+
+### Step 4 · DD4 Bots, fairness, limits
+
+![Step 4 · DD4 Bots, fairness, limits](diagrams/step-4.png)
+
+#### DD4 · Bots, fairness, limits
+
+**Problem:** bots and multi-account users fire thousands of reserves at second 0 and resell; fair-ish means one unit per real person
+
+**Changed:** existing gateway limits and account rules; no new component
+
+- Reserve needs a logged-in account that existed before the sale was announced, with a verified phone; checked from the session token, no extra call
+- One unit per user: the Redis buyers set (fast path) and the partial UNIQUE on holder (guarantee)
+- Gateway rate limits per user (2 reserve req/s) and per IP (\~20/s in total, higher for known carrier NATs); excess → 429 before the token bucket, so bots don't burn shared admission
+- The succeeded webhook checks the provider's card fingerprint: a card already used in this sale (UNIQUE on sold rows) → refund, unit released
+- A CAPTCHA only for flagged traffic (datacenter IPs, brand-new devices), and only if the business asks
+
+**Size:** buyers set ≤ \~10k ids ≈ 1 MB; limit counters in gateway memory: the load balancer hashes user id to one node; per IP, each node enforces 1/50 of the limit (like the token bucket's local share)
+
+**When things fail:** a gateway node lost → its users rehash and their counters restart; a real user misflagged → 429s only, never a wrongly sold unit
+
+**Trade-off:** I chose account rules plus per-user and per-IP limits because they reuse the gateway and stop the cheap attacks; multi-account bots can still hold units until the card check refunds them. Bot-scoring services or invite-only lotteries are better for high-resale drops; I'd add one if most winners turn out to be linked accounts.
+
+**In the interview:** "Only aged, phone-verified accounts can reserve; the gateway limits per user and IP before admission, Redis plus a unique index enforce one per user, and the card fingerprint catches multi-account buyers."
