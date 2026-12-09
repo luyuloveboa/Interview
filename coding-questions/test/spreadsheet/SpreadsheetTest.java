@@ -1,3 +1,6 @@
+package spreadsheet;
+
+import spreadsheet.fu1.Spreadsheet;
 import testutil.Check;
 
 /**

@@ -127,10 +127,10 @@ sheet.getCell("B1");            // Returns the cached value 2.0. B1 = A1 + 1 = 1
 
 | File | Contents |
 |---|---|
-| `src/spreadsheet/Spreadsheet.java` | Starter: follow-up API signatures only, TODO bodies |
-| `test/spreadsheet/SpreadsheetTest.java` | Tests: both worked examples verbatim + corner cases (cycles, cache, overwrites) |
-| `test/AllTests.java` | Registers the `Spreadsheet` suite (run everything with `./run-tests.sh`) |
-| `solutions/spreadsheet/Spreadsheet.java` | Reference solution (follow-up API). Do not copy into `src/` — the starter stays a TODO. |
+| `src/spreadsheet/base/Spreadsheet.java` | Base implementation: void setCell, getCell evaluates on demand (per-call memo) |
+| `src/spreadsheet/fu1/Spreadsheet.java` | Follow-up implementation: boolean setCell with cycle rejection, cached O(1) getCell |
+| `test/spreadsheet/SpreadsheetBaseTest.java` | Base tests: Example 1 verbatim + corner cases |
+| `test/spreadsheet/SpreadsheetTest.java` | Follow-up tests: both worked examples verbatim + corner cases (cycles, cache, overwrites) — 74 checks |
+| `test/AllTests.java` | Registers the `Spreadsheet base` and `Spreadsheet` suites (run everything with `./run-tests.sh`) |
 
-Run just this suite: `java -cp out SpreadsheetTest` (after compiling with `./run-tests.sh`,
-or `javac -d out $(find src test -name '*.java')` from `coding-questions/`).
+Run just these suites: `java -cp out AllTests "Spreadsheet base"` and `java -cp out AllTests "Spreadsheet"` (after compiling with `./run-tests.sh`, or `javac -d out $(find src test -name '*.java')` from `coding-questions/`).

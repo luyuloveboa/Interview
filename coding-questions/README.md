@@ -38,7 +38,7 @@
 | Cloud Storage System（文件存储 + 用户容量 + 压缩，base + FU1–FU3） | `src/cloudstorage/{base,fu1,fu2,fu3}/CloudStorage.java` | [problems/cloud-storage.md](problems/cloud-storage.md) |
 | Design Cluster Message Aggregation（树形集群上的计数与拓扑重建，base） | `src/clusteraggregation/base/Cluster.java` | [problems/cluster-message-aggregation.md](problems/cluster-message-aggregation.md) |
 | Design In-Memory SQL（建表、插入时推断类型、多条件过滤 + 多列排序，base） | `src/inmemorysql/base/SQLManager.java` | [problems/in-memory-sql.md](problems/in-memory-sql.md) |
-| Design a Spreadsheet with Formula Evaluation（电子表格公式求值，base + FU1 循环检测与缓存） | `src/spreadsheet/Spreadsheet.java`（starter，TODO） | [problems/spreadsheet.md](problems/spreadsheet.md) |
+| Design a Spreadsheet with Formula Evaluation（电子表格公式求值，base + FU1 循环检测与缓存） | `src/spreadsheet/{base,fu1}/Spreadsheet.java` | [problems/spreadsheet.md](problems/spreadsheet.md) |
 
 ## Multithreading practice
 
