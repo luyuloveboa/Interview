@@ -1,6 +1,6 @@
 # coding-questions
 
-三十二道面试题（大多带 follow-up），Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
+三十三道面试题（大多带 follow-up），Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
 新增 / 改动的代码用注释标出来：`// [FU2 NEW]`、`// [FU2 CHANGED]`。
 对比相邻两个版本，就能看到这一步到底改了什么。
 
@@ -38,6 +38,7 @@
 | Cloud Storage System（文件存储 + 用户容量 + 压缩，base + FU1–FU3） | `src/cloudstorage/{base,fu1,fu2,fu3}/CloudStorage.java` | [problems/cloud-storage.md](problems/cloud-storage.md) |
 | Design Cluster Message Aggregation（树形集群上的计数与拓扑重建，base） | `src/clusteraggregation/base/Cluster.java` | [problems/cluster-message-aggregation.md](problems/cluster-message-aggregation.md) |
 | Design In-Memory SQL（建表、插入时推断类型、多条件过滤 + 多列排序，base） | `src/inmemorysql/base/SQLManager.java` | [problems/in-memory-sql.md](problems/in-memory-sql.md) |
+| Design a Spreadsheet with Formula Evaluation（电子表格公式求值，base + FU1 循环检测与缓存） | `src/spreadsheet/Spreadsheet.java`（starter，TODO） | [problems/spreadsheet.md](problems/spreadsheet.md) |
 
 ## Multithreading practice
 
