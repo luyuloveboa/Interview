@@ -1,6 +1,6 @@
 # LLM Inference Serving · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/5wnWVLJeXPFD5kEfdUGKcx · PDF: [llm-inference-serving.pdf](llm-inference-serving.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/X2mw1khyPhVST9k7ggKyfX · PDF: [llm-inference-serving.pdf](llm-inference-serving.pdf)
 
 > Part 2 · Design: continuous batching on GPU replicas, a router sticky by conversation, admission control by priority
 
@@ -19,7 +19,7 @@ Below the line: fine-tuned adapters (LoRA), an offline batch API, multimodal inp
 
 ### Non-functional requirements
 
-- **Latency:** first token on screen (after the guard) \~0.6 s typical (2k prompt) and < 1.5 s p95 up to \~8k tokens; then ≥ 30 tokens/s per stream
+- **Latency:** first token on screen (after the guard), p95 by prompt length: ≤ 2k tokens < 0.7 s (typical \~0.6 s), ≤ 4k < 1.0 s, ≤ 8k < 1.5 s (8k prompts are a small share; their path needs \~0.9 s before queueing, leaving \~0.6 s for queueing); then ≥ 30 tokens/s per stream
 - **Efficiency:** GPUs are the main cost, so keep them busy (high tokens/s per GPU) without breaking the latency targets
 - **Availability:** 99.9%; a failed GPU node must not fail the requests running on it
 - **Scale:** \~10k requests/s at peak; on average \~2k prompt and \~500 output tokens each, so \~5M output tokens/s
@@ -114,9 +114,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Router per model; replicas report load; prefix caching on replicas
 
 - Prefix caching: a replica keeps recent prompts' KV blocks keyed by a hash chain of 16-token blocks (salted by tenant); a request starting with the same blocks skips their prefill
-- Prefill is \~80% of the compute of a 2k-in / 500-out request and sets time to first token; a chat's next turn re-sends the whole conversation, so reuse matters
+- Prefill is \~80% of a 2k-in / 500-out request's compute and sets first-token time; a chat's next turn re-sends the whole conversation
 - Routing: the Router consistent-hashes conversation_id (or the first message) over the model's replicas, so every turn lands where its prefix is cached. If that replica is above \~1.25× the pool's average load, pick the less loaded of two random replicas (power of two choices)
 - Replicas report free KV blocks, queue and running batch every \~100 ms; Routers keep this in memory (soft state). Several Routers per model compute the same hash, so any of them can take a request
+
+**Size:** Routers per model = ceil(streams ÷ 2,000), min 2 (cap to confirm by load test): \~12 KB per stream (prompt + released ids) → \~24 MB, \~1,700 guard RPC/s (2,000 × 30 tok/s ÷ \~35 per batch). \~170k streams → \~85 Routers; found via service discovery
 
 **When things fail:** a Router misses a replica's reports for \~1 s → stops sending there; the ring moves its conversations, which costs one re-prefill each
 
@@ -136,7 +138,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Per-tenant limits at the gateway: tokens per minute and concurrent requests (Redis token buckets), so one tenant can't take a model's capacity
 - Priority from the tenant's plan: interactive > batch. Each replica's engine keeps the only queue, ordered by class; batch runs on spare capacity and is preempted first
-- Deadline-aware: the Router estimates the wait from the replica's queue and throughput; if no replica can start an interactive request within its first-token budget, it returns 429 with Retry-After at once
+- Deadline-aware: the Router estimates the wait from the replica's queue and throughput; if no replica can start an interactive request within its prompt length's first-token budget (NFR table: \~0.1 s of queueing for 2k, \~0.6 s for 8k), it returns 429 with Retry-After at once
 - Autoscaling on KV usage and queue time (not CPU): keep \~20% headroom; new replicas load weights from local NVMe (\~1–2 min) before taking traffic
 
 **When things fail:** a whole pool saturated → batch is shed first, then new interactive requests are rejected per tenant fairly; running streams continue
@@ -160,9 +162,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Cancel, client disconnect or a guard failure → the replica drops the sequence at the next step and frees its KV blocks
 - Unhealthy GPUs (ECC or XID errors, slow steps) and deploys are drained: no new requests, running ones finish or move
 
-**Size:** a failure re-admits \~250 streams, spread over several replicas, each a \~0.5 s re-prefill
+**Size:** a failure re-admits \~250 streams (\~560k re-prefill tokens); spread over \~25 replicas (\~17k prefill tok/s each) the last one's first token is back in \~1.5–2 s (\~0.5 s for a stream admitted alone)
 
-**When things fail:** a gateway or Router dies → its streams end with a retryable error and the client re-sends; the replica cancels sequences whose Router connection dropped. Both are stateless CPU processes, so this is rare
+**When things fail:** a gateway or Router dies → its streams end with a retryable error and the client re-sends; the replica cancels sequences whose Router connection dropped. Routers are not stateless: they hold reconstructible per-stream state (\~12 KB, \~2 GB fleet-wide) that dies with them; gateways hold only the SSE connection
 
 **Trade-off:** I chose resuming from the Router's in-memory released tokens because the Router already holds them for the guard, it needs no new store, and it covers the common failure (GPU nodes). A replicated stream log with Last-Event-ID replay also survives Router or gateway crashes; I'd switch if those, or mobile reconnects, became a frequent complaint.
 
