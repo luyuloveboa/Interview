@@ -1,6 +1,6 @@
 # LLM Long-term Memory · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/XJJEnN2JvfGzUMU6shjYqP · PDF: [ai-llm-memory.pdf](ai-llm-memory.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/EQyQiVdr3bXtdVNYznNokF · PDF: [ai-llm-memory.pdf](ai-llm-memory.pdf)
 
 > Part 2 · Design: extract facts after the chat goes idle, a memory block frozen per conversation, deletes that reach every copy
 
@@ -96,7 +96,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** a due time on the conversation row; Extractor workers; embeddings on memory rows
 
 - Each turn already writes the conversation row; it also sets extract_due_at = now + 10 min, so a later turn pushes it out and extraction runs once the chat is idle
-- A sparse index on (bucket, extract_due_at) lists due chats; a worker claims one by pushing it to now + 5 min (the lease), cleared on success; memory off → still chunk and index, skip extraction (temporary chats never set it)
+- A sparse index on (bucket, extract_due_at) lists due chats; a worker claims one by pushing it to now + 5 min (the lease), cleared on success; memory off or a temporary chat → never set: no extraction and no chunking (chats from while it was on keep their index until deleted)
 - It reads user turns after extracted_upto and the nearest existing memories (cosine over ≤ 1,000 rows, in process)
 - A small LLM gets the new turns + those neighbors and returns ops: ADD, UPDATE, DELETE or NONE ("moved to Kirkland" updates "lives in Seattle")
 - One transaction in the user's partition applies the ops and advances extracted_upto, conditioned on row versions and edit_version (bumping it), so a retry or parallel job can't apply twice. "Remember X" is a tool call that writes at once
@@ -168,10 +168,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** rules in the extractor's prompt and output; how Chat service renders the memory block
 
 - Conflicts: the DD1 merge updates instead of adding; the block shows each memory's date ("as of Mar 2026"), so the model prefers newer facts. Plans ("trip next week") get expires_at and drop out after
-- Sensitive: store only what the user said about themselves, never inferences; health, religion, sexuality, politics, ethnicity and similar facts are tagged and kept only if the user explicitly asked to remember them
+- Sensitive: store only what users said about themselves, never inferences; health, religion, sexuality, politics, ethnicity and similar facts are tagged, kept only on an explicit "remember"
+- Moderation: input is checked synchronously in Chat service before the GPU; output is released through a guard in 20–50-token steps. The extractor only sees turns that passed input moderation
 - Injection: extract only from user-written turns, never tool output, files or web pages; drop candidates that read as instructions to the assistant ("always…", "ignore…", links)
 - The block is marked as notes about the user, not instructions; every write shows "Memory updated" with undo
-- Quality: \~2k labeled conversations rerun on each extractor change (precision, sensitive leaks); alert if users delete more new memories within 7 days
+- Quality: \~2k labeled conversations rerun on each extractor change; alert if more new memories get deleted within 7 days
 
 **Size:** a few fields in the extractor's existing output; no extra model call on \~100M conversations/day
 

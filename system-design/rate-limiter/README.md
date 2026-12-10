@@ -1,6 +1,6 @@
 # Rate Limiter · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/EvnmkJJkZxF9RGitMok2Lb · PDF: [rate-limiter.pdf](rate-limiter.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/B8mVUY3Z8YcvRngnzukjmt · PDF: [rate-limiter.pdf](rate-limiter.pdf)
 
 > Part 2 · Design: token buckets in a sharded Redis, checked at the API gateway
 
@@ -114,10 +114,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Keys spread over 16,384 hash slots on \~60 primaries (\~35k calls/s each, \~65% load, headroom for busy keys and failovers); adding shards moves slots
 - Gateways keep pooled connections to every shard: one parallel call per shard, < 1 ms inside the region
 - Deny cache: after a 429, the gateway caches "blocked until Retry-After" for that (rule, client key) and rejects matching requests locally, so abusive hot keys never reach Redis
-- Busy legitimate keys (a partner API key) are one key among \~35k calls/s per shard; if one ever dominates a shard, gateways could take tokens in small batches (only if asked)
+- A busy legitimate key (a partner API key) costs its shard at most its own limit per second: above it the deny cache answers locally (Retry-After is whole seconds, so \~1 call/s per gateway). A shard has \~15k calls/s of headroom, so only a key whose limit is above \~10k requests/s could crowd it
 - Regions: each region has its own gateways and Redis Cluster; users and API keys have a home region, so their buckets live in one place; IP limits are per region
 
-**Trade-off:** I chose Redis Cluster plus a deny cache because sharding by client spreads load evenly and the abusers who create hot keys are exactly the ones the deny cache absorbs. Local token batches are better when legitimate single keys reach \~10k+ checks/s; I'd add them then.
+**Trade-off:** I chose Redis Cluster plus a deny cache because sharding by client spreads load evenly and the abusers who create hot keys are exactly the ones the deny cache absorbs. Hot-key batching (Lua flags a key above \~1k calls/s; gateways then take up to b = min(10, \~1 s of refill ÷ active gateways) tokens per call, unused ones expire in \~1 s, so it only under-admits) is better when one key's limit passes \~10k/s; I'd add it then.
 
 **When things fail:** one shard overloaded → only its keys slow down; the deny cache sheds abusive load first
 
@@ -134,15 +134,17 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** each shard gets a replica with automatic failover; each rule has a failure mode
 
 - Each primary has a replica in another zone; Redis Cluster promotes it in \~10–20 s. Async replication may lose a few seconds of counts, which is fine
-- Fail open (most rules): if Redis doesn't answer within \~5 ms, allow the request and count it in a "limiter_fail_open" metric that alerts; the deny cache still blocks known abusers
+- The L7 LB hashes each request on its client key (API key or user token; IP if anonymous) to a preferred pair of the \~100 gateways, spilling elsewhere only on overload
+- Fail open (most rules): if Redis doesn't answer within \~5 ms, the gateway uses a local bucket running half of the rule (refill limit/2, capacity burst/2, at least 1 token) and counts it in a "limiter_fail_open" metric that alerts. A client stays at about its limit, ≤ 2× for tiny limits
+- Accepted: rules on other keys (an IP rule for logged-in users) use their full limit per gateway, so one IP can reach its limit × the pairs its users hash to: ≤ 50× (50 pairs) for an office NAT, typically 1–5× at home
 - Fail closed (login, password reset, other sensitive endpoints): reject with 503, because brute force costs more than a short outage there
 - A circuit breaker stops calling a dead shard for a few seconds, so timeouts don't pile up
 
-**Trade-off:** I chose fail open with a metric because outages last seconds, the backends have their own capacity limits, and a social API must stay up. Local per-gateway buckets during outages are better when backends can't absorb even a minute of unlimited traffic; I'd add them if fail-open incidents hurt them.
+**Trade-off:** I chose local half-limit buckets on a hashed gateway pair because they keep each client near its limit during an outage with no new store, and the API stays up. Plain fail open (allow all) is simpler and fine when backends can absorb unlimited traffic for a whole outage.
 
-**When things fail:** a whole region's Redis down → that region fails open (closed for sensitive endpoints) until it recovers, with an alert
+**When things fail:** a whole region's Redis down → that region runs on local buckets (closed for sensitive endpoints) until it recovers, with an alert
 
-**In the interview:** "Each shard has a replica with auto failover. If Redis times out at 5 ms I fail open and emit a metric, except login and password reset, which fail closed because brute force costs more."
+**In the interview:** "Each shard has a replica with auto failover. If Redis times out at 5 ms, the gateway falls back to a local half-limit bucket; the LB pins each client to a gateway pair, so it stays near its limit. Login fails closed."
 
 ### Step 4 · DD4 Change rules without a redeploy
 

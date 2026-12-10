@@ -1,6 +1,6 @@
 # Batch Inference API · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/5ye1QtZtXPurQS1HuXp2Yh · PDF: [ai-batch-inference.pdf](ai-batch-inference.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/MVpJZjwE4FtZoqRst5VFqU · PDF: [ai-batch-inference.pdf](ai-batch-inference.pdf)
 
 > Part 2 · Design: batches are split into durable shards that workers lease; they run on the online fleet's spare capacity at low priority, ordered by deadline, and every request's result is recorded and billed exactly once
 
@@ -130,7 +130,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** workers claim shards earliest-deadline-first from the claim GSI; a backlog-due alert and autoscale rule adds capacity hours ahead
 
-- Order: the claim Query returns open shards sorted by deadline (with equal 24 h windows, oldest batch first); a worker picks at random among the first \~20 to avoid racing; a per-tenant leased-shard counter, checked and incremented in the claim transaction, keeps one huge batch from taking every worker
+- Order: the claim Query returns open shards sorted by deadline (with equal 24 h windows, oldest batch first); a worker picks at random among the first \~20 to avoid racing; a per-tenant leased-shard counter, checked and incremented in the claim transaction, keeps one huge batch from taking every worker; closing a shard decrements it in the same transaction, and taking over an expired lease keeps its slot (no increment), so a dead worker never leaks one
 - Backlog due: a metric of estimated tokens due in the next \~6 h (deadline minus a \~30 min finalization margin) vs recent batch throughput; when it projects a miss, an autoscale rule adds reserved batch replicas and an alert pages
 - Prefix grouping: requests sharing a long prefix are in the same shard; workers route by prefix hash to one replica, so its KV cache is computed once and reused
 - Expiry: at 24 h unfinished requests become expired, not charged (DD4)
@@ -153,7 +153,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Exactly once: a request becomes succeeded only in the transaction that checks the shard lease and writes its ledger entry, so it is charged once; failed, expired and cancelled requests are not charged
 - Output: the finalizer streams the request rows, reads each line from its chunk, and writes results.jsonl and errors.jsonl by S3 multipart upload (seconds for 50k); partial results are built the same way
-- Completion: after a shard closes (done, cancelled or expired), the worker queries the (batch_id, status) local index, strongly consistent; if no shard is open or leased, it moves the batch to finalizing with a conditional write, so the finalizer runs once. A sweep over in_progress batches every \~5 min covers a crash in between
+- Completion: after a shard closes (done, cancelled or expired), the worker queries its batch's shards (same partition key batch_id) via the (batch_id, status) LSI, strongly consistent; if no shard is open or leased, it moves the batch to finalizing with a conditional write, so the finalizer runs once. A sweep over in_progress batches every \~5 min covers a crash in between
 - Cancel and expiry: bump each shard's epoch (late commits fail), close the shards, mark pending and running rows cancelled or expired (uncharged), then finalize as usual
 - Retention: files, chunks and request rows 30 days; ledger rolled up per batch and exported for finance
 

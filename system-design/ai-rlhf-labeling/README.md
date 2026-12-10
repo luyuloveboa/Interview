@@ -1,6 +1,6 @@
 # RLHF Labeling Platform · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/K4PpwSTCw3ffbseMppRqRt · PDF: [ai-rlhf-labeling.pdf](ai-rlhf-labeling.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/TLaapdciMJxUAGsTxPYbMu · PDF: [ai-rlhf-labeling.pdf](ai-rlhf-labeling.pdf)
 
 > Part 2 · Design: one Postgres holds tasks, leases and labels; labelers claim tasks with SKIP LOCKED, gold questions and overlap score every labeler, and exports are immutable, lineage-tagged snapshots in S3
 
@@ -55,7 +55,7 @@ Auth: SSO for researchers and employees; vendor labelers via their own IdP, scop
 **Used by the deep dives**
 
 - **assignment** (DD1): (labeler_id, item_id) UNIQUE → task_id, lease_until, status
-- **gold item** (DD2): task with an expert answer, per skill and language
+- **gold item** (DD2): task with an expert answer, per skill and language; own pool, no open_slots
 - **dataset version** (DD3): name, v, parent, manifest path in S3, content hash, filter policy
 - **exposure** (DD4): (labeler_id, day) → sensitive tasks seen, per category
 
@@ -100,7 +100,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Insert assignment (labeler_id, item_id) with lease_until = now + 30 min and decrement open_slots. The UNIQUE key means no labeler ever gets the same item twice, even from another campaign
 - Overlap: when tasks are created, \~10% (overlap_rate) get labels_needed = 3, picked at random; the unique key makes those 3 different people
 - Submit: accepted only while the lease is held (409 otherwise); a cron in the Labeling service expires leases every minute and gives the slot back
-- The UI prefetches the next task while the labeler works on the current one
+- No claiming ahead: the UI calls /tasks/next right after submit (\~5 ms), so a labeler who logs off holds at most one lease
 
 **Size:** \~10 claims/s at peak; a partial index (language, skill, priority) WHERE open_slots > 0 keeps a claim \~5 ms
 
@@ -120,10 +120,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** gold questions mixed into the claim; a scoring cron in the Labeling service; trust scores per labeler and skill
 
-- Gold: \~5% of claims return a gold item (expert answer) of the same skill and language, looking like any other task; probation labelers get \~20% gold and only overlap tasks. Gold skips the open_slots decrement but keeps the unique key and the DD4 filters
+- Gold: \~5% of claims return a gold item (expert answer) of the same skill and language, looking like any other task; probation labelers get \~20% gold and only overlap tasks. Gold items are a separate pool with no slot accounting; the unique key lets each labeler get one at most once; DD4 filters apply
 - Agreement: on overlap tasks each label is compared with the other two; per campaign we report Krippendorff's alpha, and items where labelers split are sent to expert review as ambiguous, not counted as errors
 - Trust score (cron every \~10 min): a Beta estimate of gold accuracy, recent weeks weighted more, blended with agreement with peers. Flags: median time far below others, or always choosing the same position (responses are shown in random order); skips never count toward trust or flags
-- Below a threshold → paused for that skill; labels since their last good score are marked excluded (never deleted) and the tasks reopened
+- Below a threshold → paused for that skill; labels since their last good score are marked excluded (never deleted); the same transaction adds 1 to each such task's open_slots, so it is claimable again until labels_needed valid labels exist
 
 **Size:** \~200 labels/labeler/week → \~10 gold/week, so gold confirms within \~1–2 weeks; speed and position flags catch spammers within a day (\~40 labels); \~50k gold labels/week
 

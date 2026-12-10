@@ -1,6 +1,6 @@
 # News Feed · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/H5bZN9XSBxhU4uqG9Na2SY · PDF: [news-feed.pdf](news-feed.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/Cs6Kw511wFcK4ScNLUmb2j · PDF: [news-feed.pdf](news-feed.pdf)
 
 > Part 2 · Design: fan out each post to followers' precomputed feeds in Redis, but pull celebrities' posts at read time; hydrate posts from a cache that survives viral posts
 
@@ -94,12 +94,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Posting stays one write: Posts DB's change stream (DynamoDB Streams → Kafka, keyed by author_id) carries new posts to the fan-out workers; posting never waits on fan-out
 - A splitter pages the author's followers (GSI, keys only) into tasks of 1,000 ids across workers. Each task pipelines one Lua call per follower: if feed:{u} exists, ZADD (score = created_at ms, member = packed post_id + author_id) and trim to \~200 (idempotent, order-free)
 - Feed load = one ZRANGE … BYSCORE REV from the cursor (\~1 ms), then hydrate \~30 posts through the Post service (one BatchGetItem): \~10–30 ms
-- Only users active in 30 days have a feed (TTL). A load that finds none rebuilds it: a capped Step 0 pull (newest posts of ≤ \~500 followees, a few hundred ms), then ZADD
-- Size: \~1.5B feeds × 200 × \~30 B ≈ 9 TB → \~200 Redis shards of 64 GB (+ replicas). Peak fan-out ≈ 20k posts/s × \~150 active followers ≈ 3M adds/s
+- Only users active in 30 days have a feed (TTL). A load that finds none rebuilds it: a capped Step 0 pull over my 500 most-recently-followed accounts (a few hundred ms), then ZADD; if I follow more, a background task pages the rest in within \~1 min. Two concurrent cold loads may both pull (idempotent ZADDs; a user has \~1–2 at once)
+- Size: zset-max-listpack-entries 256 keeps 200-entry feeds compact (\~35 B/entry): \~1.5B × 200 × 35 B ≈ 10.5 TB → \~235 Redis shards of 64 GB at 70% fill (+ replicas). Peak fan-out ≈ 20k posts/s × \~150 active followers ≈ 3M adds/s
 
 **When things fail:** workers fall behind → feeds are stale but load; Kafka lag alerts at \~1 min
 
-**Trade-off:** I chose Redis sorted sets because every load reads them in \~1 ms, trimming to \~200 is one command, and a lost feed is rebuilt by pull. A feed table (DynamoDB/Cassandra) also works and is better when feeds must be long or durable; I'd switch if the 9 TB of RAM cost more than the latency is worth.
+**Trade-off:** I chose Redis sorted sets because every load reads them in \~1 ms, trimming to \~200 is one command, and a lost feed is rebuilt by pull. A feed table (DynamoDB/Cassandra) also works and is better when feeds must be long or durable; I'd switch if the \~10.5 TB of RAM cost more than the latency is worth.
 
 **In the interview:** "I precompute each feed as a Redis sorted set of \~200 post ids, filled by fan-out workers off the post change stream; a missing feed is rebuilt by the old pull, so the cache never holds truth."
 
@@ -113,15 +113,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** hybrid fan-out: celebrities are pulled at read time, from a Post cache (Redis) owned by the Post service
 
-- Celebrity = more than \~100k followers. A daily job counts followers (Follows DB GSI), sets is_celebrity and publishes the \~500k celebrity ids (\~4 MB) as a small file that every Feed service instance and fan-out worker loads into memory. Workers skip celebrity posts
+- Celebrity = more than \~100k followers. The Follow service keeps user.follower_count (±1 in the follow row's transaction, so retries can't double count); a daily job scans the 2B user rows (\~23k/s, not the \~400B-row GSI), sets is_celebrity and publishes the \~500k celebrity ids (\~4 MB) as a file every Feed instance and fan-out worker loads. Workers skip celebrity posts
 - On demotion an id stays in the file \~3 days marked demoted: workers push its new posts and Feed still pulls it (the merge dedups by post_id), so its older posts don't drop out
-- The Post service keeps each celebrity's newest \~50 post ids in a recent-posts sorted set, adding right after it writes the post (only if the set exists; a missing set is rebuilt from the author index). One write per post, not 100M
+- The Post service keeps each celebrity's newest \~50 post ids in a recent-posts sorted set, adding right after it writes the post (retried 3×; only if the set exists). Sets expire after \~10 min and are rebuilt from the author index (\~800 Queries/s), so a ZADD lost to a crash delays a post ≤ \~10 min
 - Feed load also reads my followee ids: one keys-only Query on Follows DB (\~200 keys, \~5 ms). The followees in the celebrity set → their recent-posts sets, merged with my feed by score. A cursor older than a set's oldest post reads the author index
 - Size: \~500k × 50 × \~30 B ≈ 750 MB, hot sets cached in-process (DD3)
 
-**When things fail:** a recent-posts set is lost → the Post service rebuilds it from the author index on the next read
+**When things fail:** a recent-posts set is lost → rebuilt on the next read
 
-**Trade-off:** I chose a fixed \~100k threshold recomputed daily because 100k adds is < 1 s of worker time, it needs no streaming counters, and with the \~3-day overlap a flip only shifts where posts come from. A live follower counter with hysteresis also works; I'd switch if accounts went viral within hours and their followers saw minutes of fan-out lag.
+**Trade-off:** I chose a fixed \~100k threshold recomputed daily because 100k adds is < 1 s of worker time and with the \~3-day overlap a flip only shifts where posts come from. Flipping live off follower_count with hysteresis also works; I'd switch if accounts went viral within hours and their followers saw minutes of fan-out lag.
 
 **In the interview:** "Accounts over \~100k followers, flagged by a daily job, aren't fanned out. At read time I query who I follow and merge those celebrities' last \~50 posts from a small cache into my feed."
 
@@ -138,7 +138,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Hydration reads the Post cache first (one MGET of \~30 ids); misses go to Posts DB in one BatchGetItem and are written back (TTL \~3 days). \~95%+ hit rate: feeds keep showing the same recent posts
 - Hot keys: each Post service instance keeps an in-process cache (a few seconds TTL, \~100k entries) of post bodies and celebrity sets, so a viral key costs each instance one Redis read every few seconds
 - Single-flight: concurrent misses for the same post wait for one fetch, so a post that just went viral doesn't stampede Posts DB
-- Edits and deletes write Posts DB, then delete the cache key; in-process copies expire within seconds. Hydration drops posts marked deleted
+- Edits and deletes write Posts DB, then delete the cache key, and again \~1 s later, so a miss in flight can't write back the old body for \~3 days; in-process copies expire within seconds. Hydration drops posts marked deleted
 - Size: \~3 days ≈ 1.5B posts × \~1 KB ≈ 1.5 TB, but sized by load: \~9M key reads/s → \~150 shards (+ replicas)
 
 **When things fail:** a Post cache shard dies → its replica takes over; misses meanwhile go to Posts DB, bounded by single-flight and the in-process cache
@@ -157,9 +157,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** cursor paging with filtering, follow-change events, rebuild by pull
 
-- Cursor = (created_at, post_id) of the last post examined; a page reads \~30 candidates older than it, drops deleted posts and authors not in my followee list (the per-load Query, DD2), and returns up to 20. Only an exhausted feed ends paging; past the \~200 cached entries the Feed service falls back to the Step 0 pull
-- Follow changes: the fan-out workers read the Follows DB change stream (in order per pair). Unfollow removes that author's entries from my feed; follow adds the followee's newest \~20 posts; both only if my feed exists
-- The page filter still matters: a fan-out in flight can re-add an unfollowed author's post
+- Cursor = (created_at, post_id) of the last post examined; a page reads \~30 candidates older than it, drops deleted posts and authors not in my followee list (the per-load Query, DD2; a fan-out in flight can re-add an unfollowed author), and returns up to 20. Only an exhausted feed ends paging; past the \~200 cached entries the Feed service falls back to the Step 0 pull with the same cursor (posts strictly older than it)
+- Follow changes: the fan-out workers read the Follows DB change stream (DynamoDB Streams → a Kafka topic keyed by follower_id). Unfollow removes that author's entries from my feed; follow adds the followee's newest \~20 posts, via the Post service (author index, or a celebrity's recent-posts set), repeated 10 s later to catch posts made before the GSI showed the follow; both only if my feed exists
 - Delete: the post is marked deleted in Posts DB; hydration drops it, feeds aren't touched (the entry ages out)
 - Lost Feed cache shard: its replica is promoted and the fan-out consumers rewind a few seconds of Kafka (adds are idempotent). If both are lost, users' feeds are rebuilt on their next load by the capped pull, rate-limited so Posts DB isn't stampeded
 

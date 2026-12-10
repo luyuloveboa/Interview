@@ -1,6 +1,6 @@
 # Vector Database · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/SUJbG2Dun3iSyGZVqygisG · PDF: [ai-vector-database.pdf](ai-vector-database.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/CENe56Br7bgxCY7XxWYvuQ · PDF: [ai-vector-database.pdf](ai-vector-database.pdf)
 
 > Part 2 · Design: IVF-PQ segments on sharded index nodes, a Kafka write log, small mutable segments for freshness, filter bitmaps
 
@@ -30,7 +30,7 @@ Below the line: keyword / hybrid search, computing embeddings, cross-region repl
 **Core**
 
 - PUT /collections/{c}/vectors {vectors: [{id, values[], metadata}]} → {offsets: {shard: offset}} (upsert, ≤ 1,000 per batch)
-- POST /collections/{c}/delete {ids[] | filter} → {offsets} (the Router resolves a filter to ids)
+- POST /collections/{c}/delete {ids[] | filter} → {offsets} (filter on indexed fields; each shard resolves it, DD4)
 - POST /collections/{c}/query {vector, top_k, filter?, min_offsets?} → [{id, score, metadata}]
 
 **Below the line**
@@ -44,7 +44,7 @@ Auth: API key → tenant_id; every collection belongs to one tenant
 **Core**
 
 - **tenant** (Metadata DB, Postgres): tenant_id PK, api_key hash, quotas (queries/s, writes/s, vectors)
-- **collection** (Metadata DB): collection_id PK, tenant_id, dims, metric, indexed metadata fields
+- **collection** (Metadata DB): collection_id PK, tenant_id, dims, metric, indexed metadata fields, nprobe, re-rank depth (DD1)
 - **vector** (inside segments): id (unique per collection), values (768–1536 floats), metadata (indexed fields as columns), seq (log offset)
 
 **Used by the deep dives**
@@ -96,7 +96,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - PQ: each vector is cut into dims/8 pieces of 8 dims, each coded as 1 byte → 128 B at 1024 dims (32× smaller)
 - Query: compare with the centroids, scan the nearest \~64 lists (\~200k codes, 26 MB) with lookup tables (\~5 ms on one core), keep the best \~200
 - Re-rank those 200 with full vectors read from local NVMe (200 × 4 KB in parallel ≈ 1–2 ms), return the top k
-- Tune lists probed and re-rank depth per collection against recall measured on sampled queries
+- Weekly, the seal lease holder (DD3) replays a probe set of sampled queries per collection against exact search: recall@10 < 0.95 → raise lists probed / re-rank depth; > 0.98 with p99 headroom → lower them. Values live in the Metadata DB; the Router sends them with each query
 
 **Size:** 10B × (128 B code + 8 B id) ≈ 1.4 TB RAM per copy (vs \~41 TB for HNSW); 40 TB of full vectors on NVMe
 
@@ -160,14 +160,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD4 · Filters that still return k, tenants isolated
 
-**Problem:** a filter like lang = 'de' AND year ≥ 2024 may keep 0.1% of a shard: post-filtering the top 200 returns nothing; one tenant's heavy scans slow its neighbors
+**Problem:** a filter like lang = 'de' AND year ≥ 2024 may keep 0.1% of a shard: post-filtering the top 200 returns nothing; one tenant slows its neighbors
 
 **Changed:** metadata bitmaps per segment, filtering during the scan, tenant partitions, quotas in the Router
 
 - Each segment keeps an inverted index on indexed fields (value → roaring bitmap of rows); a filter becomes one bitmap, ANDed with the delete bitmap
 - Pre-filter in the scan: IVF skips codes whose bit is 0 and probes more lists until it has \~200 candidates
 - Very selective (< \~1%) → skip IVF, scan the matching PQ codes, then re-rank; in the mutable HNSW, brute-force the matching rows (< \~1.5k at < 1%): k results whenever k exist
-- Shared shards: the Router always adds collection_id = X from the API key; past \~5M vectors a collection gets its own segments (past 50M its own shards: built from S3 + the log, then the shard map flips)
+- Shared shards: the Router always adds collection_id = X from the API key; past \~5M vectors a collection gets its own segments (past 50M its own shards, then the shard map flips)
+- Delete by filter: the Router logs one filter tombstone per shard; each replica applies it at that offset via the bitmaps (+ mutable rows), setting delete bits: same result on every replica
 - Per-tenant query and write quotas in the Router (429 when exceeded); the largest tenants get dedicated nodes
 
 **Size:** a 50M-row bitmap is ≤ \~6.3 MB; exact scan of 500k codes = 64 MB ≈ 12 ms on one core (\~5 GB/s), \~3 ms over 4

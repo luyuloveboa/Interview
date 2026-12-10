@@ -1,6 +1,6 @@
 # LLM Web Search Tool · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/GFsmnFahnNvH31RFgY9SzX · PDF: [ai-llm-web-search.pdf](ai-llm-web-search.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/DmtJUBH9s57DRtdGhVYunN · PDF: [ai-llm-web-search.pdf](ai-llm-web-search.pdf)
 
 > Part 2 · Design: parallel fetches under one deadline, a shared page cache, passages packed to a token budget, web text treated as untrusted
 
@@ -96,7 +96,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Over-fetch instead of hedging a site: return once 5 pages are ready (+ 100 ms grace) or at the deadline
 - Pages not ready → their provider snippet is used, status = snippet, partial = true; the fetch keeps running (≤ 5 s cap) so DD2's cache can reuse it
 
-**Size:** no cache yet: 400k fetches/s × \~0.6 s avg (incl. late ones) ≈ 240k in flight; \~2k per node → \~120 nodes, \~300 with headroom; 400k × 150 KB ≈ 60 GB/s (DD2 cuts this to 40%)
+**Size:** no cache yet: 400k fetches/s × \~0.6 s ≈ 240k in flight, plus \~10% running on to the 5 s cap (\~40k/s × \~4 s ≈ 160k) ≈ 400k; \~2k per node → \~200 nodes, \~300 with headroom; 400k × 150 KB ≈ 60 GB/s (DD2 cuts this to 40%)
 
 **When things fail:** provider down in both regions → a second provider, else an error the model can explain; all fetches fail → snippets only
 
@@ -115,7 +115,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** a page cache (Redis cluster); fetchers routed by domain
 
 - Search tool service GETs the search result (provider on a miss), then one pipelined batch of GETs for the 8 normalized URLs (lowercase host, drop tracking params and #fragments), \~2 ms; only misses go to Fetchers
-- TTL by type: search results 15 min (5 min with freshness = day); news / home pages 5 min; articles 12 h; docs / wiki / PDFs 3 days; capped by the page's Cache-Control; errors (404, timeouts) 5 min
+- TTL by type: search results 15 min (5 min with freshness = day: a last-24-h result list churns fastest); news / home pages 5 min; articles 12 h; docs / wiki / PDFs 3 days; capped by the page's Cache-Control; errors (404, timeouts) 5 min
 - Expired but < 2 × TTL (news ≤ 10 min, articles ≤ 1 day): serve it now, refresh in the background. Refresh sends If-None-Match / If-Modified-Since; a 304 just extends the TTL
 - Misses are routed to a fetcher by hash(domain), so the same URL lands on one fetcher, which keeps one fetch in flight per URL (single-flight); others wait on it. Hot domains are split over N fetchers by hash(URL), each with limit / N
 

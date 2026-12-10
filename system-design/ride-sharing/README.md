@@ -1,6 +1,6 @@
 # Ride-sharing (Uber) · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/UBXKkfdEN7Cq5oKQPMTPhj · PDF: [ride-sharing.pdf](ride-sharing.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/VfHukUhj7UavrJa6umGwCQ · PDF: [ride-sharing.pdf](ride-sharing.pdf)
 
 > Part 2 · Design: latest driver positions in Redis H3 cells; one offer at a time, a conditional accept in Postgres
 
@@ -90,7 +90,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** Location store moves to a Redis cluster; Location service maps each update to an H3 cell
 
-- Only the latest position is kept: HSET drv:{id} lat, lng, heading, cell, status, ts (TTL 30 s), and ZADD cell:{H3 res 8} ts id; the two commands are pipelined
+- Only the latest position is kept: HSET drv:{id} lat, lng, heading, cell, status, ts (TTL 30 s), and, only while free, ZADD cell:{H3 res 8} ts id (ZREM on accept); pipelined
 - A res-8 cell is \~0.7 km²; nearby = the pickup cell + its ring (7 cells, \~1.2 km radius), widening to 19 cells if fewer than \~5 free drivers
 - Reads ZREMRANGEBYSCORE cell -inf (now − 10 s) (writes do the same on the old cell when a driver changes cell), then HMGET current positions; a mover may sit in two cells ≤ 10 s, so dedup by driver_id
 - Dispatch ranks the \~5 closest by straight-line distance, then by Maps ETA
@@ -137,14 +137,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** Dispatch prices by cell and batches hot cells; Location service counts demand and keeps airport queues in the existing Redis
 
-- Dispatch has Location service INCR demand:{H3 res 7}:{minute} once per new request (not per nearby lookup); supply = drivers with status free in the cell's res-8 sets
+- Dispatch has Location service INCR demand:{H3 res 7}:{minute} once per new request (not per nearby lookup); supply = sum of ZCOUNT (last 10 s) over the \~7 res-8 sets inside the res-7 cell (free drivers only, DD1)
 - Every 30 s a loop in Dispatch (one owner per city, a lease in Redis) sets surge:{cell} = demand/supply mapped to 1.0–3.0×, smoothed, TTL 2 min
 - The quote is a signed token (price, surge, expires_at 2 min): the rider pays what they saw, with no lookup
 - Hot cells (demand > supply): requests are held \~1 s (first offer still < 2 s) and matched as a batch by ETA, so each driver is offered once; DD2's conditional UPDATEs still guard
 - Airports: drivers inside the geofence join airport:{id} (ZADD NX entered_at), ZREM on leaving, accept or offline; pickups go to the first free head
 - Per-rider request limits; no driver within 19 cells → answer at once
 
-**Size:** a big city has \~2k res-7 cells (\~5 km² each) → \~70 surge writes/s; a stadium cell with 3k drivers is a 3k-entry set, easy for one shard
+**Size:** a big city (\~1,000–1,300 km²) has \~200 res-7 cells (\~5 km² each) → \~200 cells / 30 s ≈ 7 surge writes/s and \~1,400 ZCOUNTs per 30 s; a stadium cell with 3k drivers is a 3k-entry set, easy for one shard
 
 **When things fail:** the surge owner dies → its lease moves in ≤ 30 s; multipliers expire to 1.0× after 2 min, never stuck high
 
@@ -168,10 +168,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - At request, Payments holds the quote. completed and a payment outbox row commit together; a loop in Ride service sends the charge with idempotency key ride_id until Payments confirms
 - Shard by city (city in ride_id, so GET /rides/{id} finds it); a driver row moves to the new city only when free (current_ride_id IS NULL), so trip steps never commit across shards; one sync standby each
 
-**Size:** \~8k step + \~3k offer + \~3k lease writes ≈ 14k writes/s; \~2 KB/ride → \~40 GB/day; monthly partitions, old ones archived
+**Size:** \~6k step (1k rides/s peak × \~6 steps) + \~3k offer + \~3k lease writes ≈ 12k writes/s peak; \~2 KB/ride → \~40 GB/day; monthly partitions, old ones archived
 
 **When things fail:** a shard primary dies → standby promoted in \~30 s, no committed step lost; phones replay. Payments down → outbox rows wait and retry. A 1 min sweep flags in_trip rides whose drv hash is gone (driver offline) for 10 min
 
-**Trade-off:** I chose conditional updates plus an outbox in Postgres because \~14k writes/s fit, steps must commit with the driver row, and the outbox makes the charge happen once. A workflow engine (Temporal) is better when trips gain many long steps (tolls, splits, disputes); I'd switch then.
+**Trade-off:** I chose conditional updates plus an outbox in Postgres because \~12k writes/s fit, steps must commit with the driver row, and the outbox makes the charge happen once. A workflow engine (Temporal) is better when trips gain many long steps (tolls, splits, disputes); I'd switch then.
 
 **In the interview:** "The ride row is the state machine: each step is a conditional UPDATE plus an event row. Completion and a payment outbox row commit together, and a retry loop charges with key ride_id, so nothing is charged twice."
