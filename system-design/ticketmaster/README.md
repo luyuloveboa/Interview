@@ -1,6 +1,6 @@
 # Ticketmaster · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/SSSYXoA3KjZWUWY33HLD5b · PDF: [ticketmaster.pdf](ticketmaster.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/1Ja9eFY1qk4bqm4XvpF1xX · PDF: [ticketmaster.pdf](ticketmaster.pdf)
 
 > Part 2 · Design: browse and search favor availability; booking favors consistency
 
@@ -92,20 +92,21 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD1 · No double booking: hold, then confirm
 
-**Problem:** booking takes minutes (choosing, paying). The same seat must never be sold twice, and a seat shouldn't stay blocked by someone who walked away
+**Problem:** booking takes minutes (choosing, paying). A seat must never be sold twice, nor stay blocked by someone who walked away
 
-**Added:** two-phase booking (hold, then confirm), with a booking row created at hold time
+**Added:** two-phase booking (hold, then confirm); the booking row is created at hold time
 
-- Hold: one transaction inserts a booking (held, expires_at = now + 15 min, Idempotency-Key) and UPDATEs the tickets to `held` only where they're `available` or their hold expired. Fewer rows than seats → roll back. Walking away just lets the hold expire
-- Confirm: booking held → `paying` (conditional), holds extended past the payment timeout. 1. Authorize the card (key booking_id:auth, so a retry never authorizes twice)
-- 2. One transaction: tickets → `sold` WHERE held by this booking (row count must be N) and booking → `confirmed`. 3. Capture (key booking_id:capture)
-- Step 2 fails → booking `failed`, authorization voided. A reconciler (every \~1 min) captures confirmed-but-authorized bookings and fails + voids `paying` ones older than \~5 min
+- Hold: one transaction inserts a booking (held, expires_at = now + 15 min) and UPDATEs the tickets to `held` only where `available` or hold expired. Fewer rows than seats → roll back
+- Confirm: already `confirmed` → return it. Else held|paying → `paying` (conditional), holds extended past the payment timeout. 1. Authorize (key booking_id:auth)
+- 2. One transaction: tickets → `sold` WHERE held by, or already sold to, this booking (N rows, else roll back), and booking → `confirmed` WHERE `paying` or `confirmed` (a retry passes; a `failed` one can't revive). 3. Capture (key booking_id:capture)
+- Step 2 fails or times out → conditional paying → `failed`; only if it matched, void (key booking_id:void). Else re-read: `confirmed` → capture; `failed` → its failer voids
+- Reconciler (\~1 min): captures confirmed-but-authorized; fails + voids `paying` older than \~5 min, same way
 
-**When things fail:** payment times out → booking stays `paying`; the webhook or a lookup by idempotency key says whether the authorization exists: continue at step 2, or mark failed. The client polls GET /bookings/{id}
+**When things fail:** capture fails after the sale → the reconciler retries with the same key; near the authorization's expiry it alerts for manual handling, seats stay sold. The client polls GET /bookings/{id}
 
-**Trade-off:** I chose a conditional UPDATE with a hold TTL in Postgres because the DB is already the source of truth, nothing is locked during payment, and expiry needs no cleanup to be correct. A Redis lock per seat with a TTL also works but adds a second source of truth; past \~10k holds/s I'd shard Postgres by event_id (DD5), not move locks to Redis.
+**Trade-off:** I chose a conditional UPDATE with a hold TTL in Postgres because the DB is already the source of truth and nothing is locked during payment. A Redis lock per seat also works but adds a second source of truth; past \~10k holds/s I'd shard Postgres by event_id (DD5).
 
-**In the interview:** "A hold is one conditional UPDATE from available to held with a 15-minute expiry, so two users can't both win a seat and nothing is locked while they pay. Confirm authorizes, marks sold, then captures, all keyed by booking_id."
+**In the interview:** "A hold is one conditional UPDATE to held with a 15-minute expiry. Confirm authorizes, flips seats and booking conditionally in one transaction, then captures; a failed flip voids only if its own conditional fail matched."
 
 ### Step 2 · DD2 Fast search: add Elasticsearch
 
@@ -185,7 +186,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - \~2k holds/s fits one primary when transactions are tiny: hold = one INSERT + one conditional UPDATE, sale = one transaction; the payment call is outside any transaction
 - Best available: for "2 seats in section 102", Booking reads blocks of adjacent free seats from Redis and picks one at random among the top few (spreads contention)
-- It claims the block with SELECT ... FOR UPDATE SKIP LOCKED on rows still free; if it gets fewer rows than asked, it tries the next block. Locked rows are skipped, not waited on
+- It claims the block with SELECT ... FOR UPDATE SKIP LOCKED on rows still free (`available` or hold_expires_at < now); then, same transaction, INSERT the booking (held, expires_at = now + 15 min) and UPDATE those rows to `held` WHERE still free. Commit releases the locks with the seats held. Fewer rows than asked → roll back, try the next block
 - A user picking an exact seat gets an instant "taken" from the seat states if it's held, no DB retry
 - "My bookings" is an index on booking.user_id in the same DB
 
@@ -193,4 +194,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose one primary + sync standby because \~2k tiny transactions/s fit, and hold and confirm stay single-database transactions. Sharding Postgres by event_id also works and is better when several big on-sales run at once; I'd shard past \~10k holds/s.
 
-**In the interview:** "2k holds a second of tiny transactions fits one Postgres primary with a sync standby. I pick a random free block among the best few and claim it with FOR UPDATE SKIP LOCKED, so nobody waits on another's lock."
+**In the interview:** "2k holds a second of tiny transactions fits one Postgres primary with a sync standby. I claim a random free block among the best few with SKIP LOCKED, so a contended claim skips to the next block instead of waiting."

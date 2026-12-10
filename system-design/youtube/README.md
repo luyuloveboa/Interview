@@ -1,6 +1,6 @@
 # YouTube · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/7MgheAnfL8kufEBJpoC15Q · PDF: [youtube.pdf](youtube.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/53DcdcBqCsdD5MxfMCpMQ3 · PDF: [youtube.pdf](youtube.pdf)
 
 > Part 2 · Design: clients upload in resumable parts straight to S3; a workflow transcodes segments in parallel into an adaptive bitrate ladder; players stream segments from a CDN
 
@@ -31,7 +31,7 @@ Below the line: sharing controls beyond public / unlisted / private, search, rec
 - POST /videos {title, description, visibility, size} → video_id, upload_id
 - POST /videos/{id}/upload-urls {parts: [{n, checksum}]} → a presigned S3 URL per part (\~1 h) that signs that part's checksum
 - GET /videos/{id}/upload-status → parts already received (to resume)
-- POST /videos/{id}/complete {parts: [{n, etag}], checksum} → status = processing (the client hashes the file while uploading)
+- POST /videos/{id}/complete {parts: [{n, etag}]} → status = processing
 - GET /videos/{id} → title, description, uploader, status, manifest_url (CDN URL when ready; for a private video also a signed CDN cookie, the CDN being a subdomain of the API's, or a path token for apps)
 - The player then GETs the manifest and media segments from the CDN
 
@@ -115,15 +115,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Processing workflow (Temporal), Transcode workers, Processed S3 bucket
 
-- On complete, the Video service starts one workflow per video (workflow id = video_id, so a retried complete never starts a second one), with a child workflow per \~5 min of video
-- Check and split: the first task verifies the whole-file checksum (a mismatch fails the video) and indexes keyframes. Chunks are 10 s spans; a task range-reads from the keyframe just before its span; audio separately
+- On complete, the Video service starts one workflow per video (workflow id = video_id with reuse policy AllowDuplicateFailedOnly: a retried complete never starts a second run; a new run only after a failure), with a child workflow per \~5 min of video
+- Split: S3 already checked each part's signed checksum on UploadPart, and complete fails on a mismatch, so no whole-file pass; the first task indexes keyframes. Chunks are 10 s spans; a task range-reads from the keyframe before its span; audio is one task per video (single track)
 - Transcode in parallel: each chunk × rendition (144p … 1080p H.264) is one task that writes its five 2 s segments as their own S3 objects. Same frame rate and 2 s closed GOPs, so segments line up across renditions. Tasks are stateless and retry-safe (same keys)
 - Package: a final task writes the HLS and DASH playlists listing the segment objects, plus thumbnails. Then status = ready (or failed after retries)
-- Size: a 1-hour video ≈ 360 chunks × 6 ≈ 2,000 tasks: minutes, not hours. \~1M uploads/day ≈ 360M tasks/day (\~4k/s); workers autoscale on backlog
+- Size: a 1-hour video ≈ 360 chunks × 6 ≈ 2,000 tasks: minutes, not hours. \~1M uploads/day × \~60 chunks × 6 ≈ 360M tasks/day (\~4.2k/s); workers autoscale on backlog
 
 **When things fail:** a worker dies mid-task → Temporal times the task out and runs it elsewhere; the video waits, nothing is lost
 
-**Trade-off:** I chose Temporal because thousands of tasks per video, retries and fan-in are exactly what it tracks, so I write no state machine. SQS plus a job table with a per-video done counter also works and is lighter for a short fixed pipeline; I'd switch if running a Temporal cluster at \~4k tasks/s became the operational burden.
+**Trade-off:** I chose Temporal because thousands of tasks per video, retries and fan-in are exactly what it tracks, so I write no state machine. SQS plus a job table with a per-video done counter also works and is lighter for a short fixed pipeline; I'd switch if running a Temporal cluster at \~4.2k tasks/s became the operational burden.
 
 **In the interview:** "On complete I start one Temporal workflow per video that cuts it into 10 s chunks and transcodes every chunk × rendition in parallel, so a 1-hour video is \~2,000 small retryable tasks, ready in minutes."
 
@@ -160,9 +160,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** a Redis cache in front of the metadata DB (drawn inside it); storage tiers by popularity
 
 - The Video service reads video rows through Redis (cache-aside, TTL \~10 min, \~99% hit rate for hot videos); a change deletes the key. The DB is Postgres sharded by video_id, with read replicas
-- Hot keys: a viral video's row is cached in-process in each Video service instance for a few seconds, so one Redis shard doesn't take every request
+- Hot keys: each Video service instance caches a viral video's row in-process for a few seconds, so one Redis shard doesn't take every request
 - Storage by popularity: processed segments sit in S3 Intelligent-Tiering, which moves objects nobody reads to cheaper tiers on its own. Raw originals move to Glacier Instant Retrieval after \~30 days (still readable in ms)
-- Extra renditions (4K, AV1) only for popular videos: when the view-count pipeline sees a video cross a threshold, it starts one upgrade workflow for it (workflow id video_id:upgrade, so it runs once)
+- Extra renditions (4K, AV1) only for popular videos: a daily Temporal cron reads the existing view-count pipeline and starts an upgrade workflow per video over \~10k views/day (id video_id:upgrade:<4k|av1>, AllowDuplicateFailedOnly). \~10k × \~70 MB saved ≈ 700 GB ≈ \~$7/day egress vs a one-time \~$0.50–1 encode
 - Size: \~1 PB raw/day + \~0.7 PB of renditions/day; tiering moves most of it to cheaper storage within a month
 
 **When things fail:** Redis is down → reads go to the DB replicas (they take the load for minutes); the in-process copies absorb the hottest rows

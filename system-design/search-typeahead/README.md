@@ -1,6 +1,6 @@
 # Search Typeahead · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/3ybP9tMCSHW9eY7nTWtvY2 · PDF: [search-typeahead.pdf](search-typeahead.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/XtnNckV3MHsUPYTXyvRRJG · PDF: [search-typeahead.pdf](search-typeahead.pdf)
 
 > Part 2 · Design: a daily Spark job builds a prefix trie with each prefix's top 10 precomputed; every server holds it in memory; a streaming job publishes boosted trending queries that servers merge in within minutes
 
@@ -51,7 +51,7 @@ Auth: none for suggestions (public); results never include anything tied to one 
 **Used by the deep dives**
 
 - **prefix index** (DD1): a trie per locale, built daily; each node keeps its top \~12 query ids with scores (10 shown); one immutable snapshot file in S3, with a version
-- **boosted set** (DD2): (locale, prefix) → a few trending queries, each with a score in the trie's units and an expiry
+- **boosted set** (DD2): (locale, prefix) → a few trending queries, each with a score in the trie's units and an expiry (emission + 10 min)
 - **blocklist** (DD4): a file in S3 of queries and patterns that are never suggested
 
 ## Part 2 · Design, step by step
@@ -90,15 +90,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** the batch job builds a prefix index with the answers precomputed; every Suggestion server holds all of it in memory
 
 - Scoring: distinct searchers per query per day, exponentially decayed (half-life \~7 days), so last month's hot query fades
-- The Index builder (Spark, daily) keeps \~100M queries above a minimum of distinct searchers (DD4) and builds a trie per locale; each node stores its \~12 best query ids (12 so a takedown or two still leaves 10). Each query is offered to its first \~20 prefixes only
+- The Index builder (Spark, daily) keeps \~100M queries above a minimum of distinct searchers (DD4) and builds a trie per locale; each node stores its \~12 best query ids (12 so a takedown or two still leaves 10). Each query is offered to all its prefixes, so lookup is correct at any length (queries over \~20 chars, assumed \~5% at \~10 extra chars, add only their tail nodes: ≈ +15M)
 - Output: an immutable, versioned snapshot in S3 (array-packed trie, top-\~12 lists, query strings and scores)
-- Size: largest locale (\~30M queries) ≈ \~150M nodes × (12 × 4 B + overhead) + strings ≈ 10–15 GB: fits in RAM. Servers are grouped by locale with RAM for 2× the snapshot; no sharding inside a group
+- Size: largest locale (\~30M queries) ≈ \~165M nodes × (12 × 4 B + overhead) + strings ≈ 11–17 GB: fits in RAM. Servers are grouped by locale with RAM for 2× the snapshot; no sharding inside a group
 - Lookup = walk the trie by the prefix and return the node's 10: microseconds
 - Deploy: load the new snapshot beside the old one and swap a pointer; roll back by pointing at the previous version
 
 **When things fail:** the daily build fails → servers keep the last good snapshot; suggestions are a day older, nothing breaks
 
-**Trade-off:** I chose a precomputed in-RAM trie because ranking changes daily but is read 1.5M times/s, it needs no extra hop or cluster, and 15 GB fits per server. Elasticsearch completion suggesters also work and are better when the data changes per second or doesn't fit in RAM; I'd switch if a locale grew past \~50 GB.
+**Trade-off:** I chose a precomputed in-RAM trie because ranking changes daily but is read 1.5M times/s, it needs no extra hop or cluster, and \~17 GB fits per server. Elasticsearch completion suggesters also work and are better when the data changes per second or doesn't fit in RAM; I'd switch if a locale grew past \~50 GB.
 
 **In the interview:** "Ranking changes daily but is read 1.5M times a second, so I precompute each prefix's top 12 in a daily Spark job and every server holds the whole trie in RAM. A failed build just keeps yesterday's snapshot."
 
@@ -113,7 +113,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Trending job (Flink) reading the search log; it publishes a small boosted set per prefix that servers merge with the trie at read time
 
 - The job counts distinct searchers per query in 5-min windows (HyperLogLog); a query far above its usual rate gets a score in the trie's units (decayed count + a boost fading over hours). It needs ≥ \~50 distinct searchers and a classifier pass (DD4)
-- For each of a boosted query's prefixes (≤ \~20) the job publishes that prefix's boosted set (a few queries, scores, expiry; empty when none is left) to a Kafka topic compacted by (locale, prefix)
+- For each of a boosted query's prefixes the job publishes that prefix's boosted set (a few queries, scores; empty when none is left) to a Kafka topic compacted by (locale, prefix). Windows slide each minute, so every active boosted prefix is re-emitted each minute with decay applied then; each entry has TTL = emission + 10 min, so a decayed rank is re-scored or dropped within 10 min
 - Each server keeps prefix → boosted set in a map. Per request: take the trie node's \~12, add the unexpired boosted entries (a query in both keeps the higher score), return the top 10 by score
 - Size: ≤ \~1M boosted prefixes × \~200 B ≈ 200 MB per server
 - Freshness: 5-min windows sliding each minute + \~1 min to propagate + CDN 1 min and client \~2 min caches (DD3) ≈ \~10 min at worst
@@ -158,7 +158,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Privacy: a query is suggested only if ≥ \~50 distinct users searched it (k-anonymity)
 - Gaming: scores count distinct searchers; accounts under \~7 days don't count and each hashed ip_prefix counts at most a few times, so one bot repeating a query doesn't move it; spikes from new or similar accounts get no boost
 - Content: a blocklist and a classifier (offensive, adult, violent, hateful, defaming a person) run when building the snapshot and before any boost is published
-- Takedown: trust and safety add a query or pattern to the blocklist file in S3; servers poll it every \~30 s and drop matches from each response, the CDN's 1–3 character keys are purged, client caches expire within \~2 min. A broad pattern may leave some lists short of 10 until the next daily build
+- Takedown: trust and safety add a query or pattern to the blocklist file in S3; servers poll it every \~30 s and drop matches from each response, the query's own 1–3 character prefixes are purged from the CDN (≤ 3 keys per locale, e.g. 'b', 'ba', 'bad'), client caches expire within \~2 min. A broad pattern may leave some lists short of 10 until the next daily build
 
 **When things fail:** the classifier is down → the Trending job stops publishing boosts (fails closed); the snapshot keeps serving. S3 unreachable → servers keep the last blocklist they loaded
 

@@ -1,6 +1,6 @@
 # Code Execution Sandbox · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/B5EfuGQkisSsdjK8719qVY · PDF: [code-execution-sandbox.pdf](code-execution-sandbox.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/HXYskHVzea32BeggVYtqAw · PDF: [code-execution-sandbox.pdf](code-execution-sandbox.pdf)
 
 > Part 2 · Design: Firecracker microVMs from a warm pool, sticky sessions, hard limits on everything
 
@@ -28,7 +28,7 @@ Below the line: GPUs, GUI or browser sandboxes, persistent workspaces beyond a d
 **Core**
 
 - POST /sessions {image: "python-3.12", size: small | medium | large, egress?: false} → session_id
-- POST /sessions/{id}/exec {exec_id, code | command, timeout_s} → {stdout, stderr, exit_code, duration} (streamed for long runs); a repeated exec_id returns the first result (or its running status), never runs twice
+- POST /sessions/{id}/exec {exec_id, code | command, timeout_s} → {stdout, stderr, exit_code, duration} (streamed for long runs); a repeated exec_id returns the first result or its status (unknown if a crash left it unclear), never runs twice
 - GET /sessions/{id}/executions/{exec_id} → status and result (after a dropped connection)
 - PUT / GET /sessions/{id}/files/{path} (upload inputs, fetch outputs) · DELETE /sessions/{id}
 
@@ -43,7 +43,7 @@ Auth: API key or the agent platform's service token; each session belongs to one
 **Core**
 
 - **session**: session_id PK, tenant_id, image, size class (vCPU, memory, disk), egress on/off, host_id, vm_id, state (starting / ready / busy / idle / gone), last_used_at
-- **execution**: (session_id, exec_id) PK (exec_id from the client), code hash, status (queued / running / done / failed), exit_code, stdout / stderr (capped, large output to S3), started_at, finished_at
+- **execution**: (session_id, exec_id) PK (exec_id from the client), code hash, status (queued / running / done / failed / unknown), lease_until (DD3), exit_code, stdout / stderr (capped, large output to S3), started_at, finished_at
 
 **Used by the deep dives**
 
@@ -129,22 +129,23 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD3 · Send each call to its session's VM
 
-**Problem:** a session lives on one VM on one host; every call must reach it, hosts must fill evenly, retries must not run code twice, and a lost host must be handled cleanly
+**Problem:** every call must reach its session's VM, hosts must fill evenly, retries must not run code twice, a lost host must be handled cleanly
 
 **Added:** Session store (Postgres); placement and routing as functions inside the Execution API
 
-- Placement: hosts heartbeat capacity and warm VMs into the host table (cached by the API). On create, pick two random hosts with a warm VM of that key, take the less loaded; the agent claims a VM atomically (a failed claim tries another pair)
-- Routing: session_id → (host, vm) is written to Postgres once and never changes, so API servers cache it in memory
-- Idempotent exec: before running, INSERT (session_id, exec_id) ON CONFLICT DO NOTHING; if the row existed, return its result or status instead. The agent writes the result into the row (> 64 KB to S3)
-- One exec at a time per session (a second is queued, or 409); sessions idle \~10 min are destroyed, 24 h cap
+- Placement: hosts heartbeat capacity and warm VMs into the host table. On create, pick two random hosts with a warm VM of that key, take the less loaded; the agent claims a VM atomically (fails → another pair)
+- Routing: session_id → (host, vm) never changes, so API servers cache it
+- Idempotent exec: INSERT (session_id, exec_id) ON CONFLICT DO NOTHING before running (synchronous_commit on, so a failover can't lose it); an existing row returns its result or status
+- Stuck rows: the agent renews lease_until every \~10 s; an API sweeper re-drives expired rows. Queued → resend. Running → ask the guest (it keeps its own exec record): result → write it; never started → run; can't tell → unknown, never re-run; VM gone → failed
+- One exec at a time per session (next queued, or 409); idle \~10 min → destroyed; 24 h cap
 
-**Size:** CPU: 5k execs/s × \~2 s ≈ 10k busy vCPUs ≈ \~100 hosts of 96 cores; memory: 100k mostly idle sessions × \~0.5–1 GB ≈ 50–100 TB ≈ \~100–200 hosts of 512 GB; memory decides, so \~200 hosts; Postgres \~10k exec writes/s, partitioned by day: one primary + standby
+**Size:** CPU 5k execs/s × \~2 s ≈ 10k vCPUs ≈ \~100 hosts of 96 cores; memory 100k sessions × \~0.5–1 GB ≈ 50–100 TB ≈ \~200 hosts of 512 GB, so \~200; Postgres \~10k writes/s, by-day partitions, one primary + sync standby (\~1 ms/write)
 
-**Trade-off:** I chose placement inside the API and a Postgres row per exec because hosts are few (\~100), routes are immutable and Postgres is already there. A separate scheduler service is better for bin-packing many resource types; I'd add one past \~1k hosts or for GPU sandboxes.
+**Trade-off:** I chose placement inside the API and a Postgres row per exec because hosts are few (\~200), routes are immutable and Postgres is already there. A separate scheduler is better for bin-packing many resource types; I'd add one past \~1k hosts or for GPUs.
 
-**When things fail:** host lost (no heartbeats) → its sessions are marked gone, the next call returns "session lost". Postgres failover (\~30 s) → clients retry with the same exec_id, nothing runs twice
+**When things fail:** host lost → its sessions are marked gone ("session lost"). Postgres failover (\~30 s) → clients retry with the same exec_id; the standby has every row, so nothing runs twice
 
-**In the interview:** "Placement is just a function in the API: two random warm hosts, take the less loaded, the agent claims atomically. Before running I insert (session_id, exec_id), so a retry reads that row instead of rerunning."
+**In the interview:** "Placement is just a function in the API: two random warm hosts, take the less loaded. Each exec_id gets a synchronously replicated row with a lease, so retries and a sweeper reuse that row and code never runs twice."
 
 ### Step 4 · DD4 Abuse and noisy neighbors
 

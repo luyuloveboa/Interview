@@ -1,6 +1,6 @@
 # Distributed Cache · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/Bv5NKGMZNpeh4AQ5UoSmHb · PDF: [distributed-cache.pdf](distributed-cache.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/Xga3ookGNqhnhhRW9oUUMM · PDF: [distributed-cache.pdf](distributed-cache.pdf)
 
 > Part 2 · Design: an LRU hash map per node, sharded by consistent hashing, replicated for availability
 
@@ -19,7 +19,7 @@ Out of scope: configuring the cache size
 ### Non-functional requirements
 
 - **Highly available:** eventual consistency is acceptable
-- **Low latency:** < 10 ms for get and set (p99), measured at the client
+- **Low latency:** < 10 ms p99 for get, set and delete, measured at the client; a miss returns at once (the application's database refill isn't counted)
 - **Scale:** up to 1 TB of data and 100k requests/s at peak
 - Out of scope: durability across restarts, strong consistency, complex queries, transactions
 
@@ -113,9 +113,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Consistent hashing: each shard owns \~200 virtual nodes on a hash ring; a key goes to the first virtual node clockwise from hash(key). Adding or removing a shard moves only \~1/N of the keys
 - The client library caches the ring, so a request goes straight to the right shard in one hop (no proxy)
 - Config service (etcd, 3–5 nodes) stores the ring with a ring_version; clients watch it and pick up changes within a second
-- Adding a shard: no data migration and no handoff protocol. Keys that moved miss once at their new owner and are refilled from the source of truth; the old owner deletes the ranges it gave up in the background
+- Adding a shard: no data migration and no handoff protocol. Keys that moved miss once at their new owner and are refilled from the source of truth; the old owner deletes the ranges it gave up in the background. Accepted gap: a set sent on a stale ring within \~1 s of a change can land on the old owner and be lost with that range; the next get misses and refills
 
-**Trade-off:** I chose client-side routing with miss-and-refill because it's one hop, no proxy tier and no migration code. A proxy tier with live key migration also works and is better with many client languages or when the database can't absorb \~1/N of keys missing at once; I'd switch if a resize visibly overloaded the source of truth.
+**Trade-off:** I chose client-side routing with miss-and-refill because it's one hop, no proxy tier and no migration code. A proxy tier with live key migration also works and is better with many client languages or when the database can't absorb \~1/N of keys missing at once; I'd switch if a resize visibly overloaded the source of truth. If lost sets ever mattered, a "moved" reply (old owner returns the new ring_version, the client retries once) closes the \~1 s gap.
 
 **When things fail:** Config service unavailable → clients keep routing with their cached ring; membership changes and failovers (DD3) wait until it's back
 
@@ -131,18 +131,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** each shard gets two replicas in other zones; the Config service promotes one on failure
 
-- Writes: set and delete are applied by the primary, acked, then streamed async to the replicas in sequence order; evictions stream as deletes (replicas don't see reads)
+- Writes: the primary applies a set, acks, then streams it async to the replicas in sequence order; evictions stream as deletes. A client delete waits for one replica's ack (\~1 ms; deletes are rare), so a single failure never loses one
 - Reads and writes go to the primary; replicas exist only for failover, so nobody reads a lagging copy
-- Failover: shards heartbeat to the Config service; after \~3 s without the primary's, it promotes the most caught-up replica and bumps shard_epoch and ring_version. Clients switch via the ring watch
+- Failover: shards heartbeat to the Config service; after \~3 s without the primary's, it promotes the most caught-up replica (it has every acked delete) and bumps shard_epoch and ring_version. Clients switch via the ring watch
 - The stream carries shard_epoch and replicas reject an older one, so a partitioned old primary can't overwrite the new one's copies; it rejoins as a replica with a fresh copy
 - New replicas copy a snapshot, then follow the stream
-- Cost: a failover can lose the last few hundred ms of writes; readers may see the older value until it's overwritten or expires (≤ 24 h)
+- Cost: a failover can lose the last few hundred ms of sets; readers may see the older value until it's overwritten or expires (≤ 24 h). A deleted key never resurrects, which would be worse than staleness
 
-**Trade-off:** I chose async replication because a cache can lose a few hundred ms of writes and it keeps every set at one round trip. Synchronous or quorum writes also work and are better for data where a stale or resurrected value is costly (sessions, permissions); I'd switch if a client needed read-your-writes across failover.
+**Trade-off:** I chose async replication because a cache can lose a few hundred ms of writes and it keeps every set at one round trip. Synchronous or quorum sets also work and are better for data where a stale value is costly (sessions, permissions); I'd switch if a client needed read-your-writes across failover.
 
 **When things fail:** a zone down → its shards promote replicas elsewhere; a third of the 96 nodes (32 shards × 3) is lost until replaced
 
-**In the interview:** "Each shard has two async replicas in other zones. After \~3 s without heartbeats, the Config service promotes the most caught-up one and bumps the epoch. Losing a few hundred ms of writes is fine for a cache."
+**In the interview:** "Each shard has two async replicas in other zones; after \~3 s without heartbeats, etcd promotes the most caught-up one. Losing a few hundred ms of sets is fine; deletes wait for one replica, so they're never lost."
 
 ### Step 4 · DD4 Hot keys and tail latency
 
@@ -154,7 +154,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the primary flags hot keys; clients keep them in a small near cache for a few seconds
 
-- Detection: each primary counts accesses in a small top-K sketch and flags keys above \~2k req/s; the flag rides back on get responses, and clears only after \~30 s under \~50 req/s (below the \~250 req/s near-cache refresh rate), so it doesn't flap
+- Detection: each primary counts accesses in a small top-K sketch and flags keys above \~2k req/s; the flag rides back on get responses. Clients piggyback their near-cache hit counts on the next get, and the flag clears only after true demand (gets + reported hits) stays under \~1k req/s for \~30 s, so it neither flaps nor sticks
 - Near cache: the client library keeps flagged keys in local memory for \~1–5 s, never past expires_at; a client's own set or delete clears its entry. Other clients may see the old value for those few seconds
 - Size: with \~500 app hosts each refreshing a hot key every \~2 s, its shard sees \~250 req/s instead of 50k
 - Hot writes (a counter updated constantly): the application splits it into k sub-keys and sums them on read

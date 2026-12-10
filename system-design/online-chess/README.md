@@ -1,6 +1,6 @@
 # Online Chess · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/9f5hoWw9U6Ug6yVTUTYxod · PDF: [online-chess.pdf](online-chess.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/SysF749vjhn2aRcQqBo3Ld · PDF: [online-chess.pdf](online-chess.pdf)
 
 > Part 2 · Design: one server owns each game and its clock; everything else is eventually consistent
 
@@ -55,7 +55,7 @@ Auth: user session for HTTP; the WebSocket uses the short-lived game_token
 
 **Used by the deep dives**
 
-- **ticket** (Redis hash): ticket_id → player, time_control, rating, deviation, region, enqueued_at, status, game_id; plus one sorted set per time control: player → rating
+- **ticket** (Redis hash, TTL \~10 min): ticket_id → player, time_control, rating, deviation, region, enqueued_at, status, game_id; player_ticket:{player_id} → ticket_id (SET NX, same TTL, deleted on match / cancel); one sorted set per time control: player → rating
 - **active_game** (Game DB): player_id PK → game_id, so nobody is in two games
 - **shard_owner** (etcd): shard (= hash(game_id) mod \~4k) → game server, epoch
 - **leaderboard** (same Redis as the queue): sorted set per time control + rating hash {rating, deviation}
@@ -97,23 +97,19 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** pair players of similar skill quickly, never put one player in two games; \~800 games start per second at peak
 
-**Added:** Match queue in Redis: a sorted set per time control, scored by rating; ticket details in a hash
+**Added:** Match queue in Redis: a sorted set per time control scored by rating; tickets in hashes
 
-- Join: ZADD queue:{time_control} rating player_id. A player is one member, so joining twice doesn't create a second entry
-- One matchmaker per time control (leader lease in Redis) ZRANGEs its queue every \~100 ms and pairs neighbors whose windows fit, same region first
-- The window widens with waiting time: ±50, ±100 after 10 s, ±200 after 30 s; new (high-deviation) players start wider
-- Both players are claimed atomically with a Lua script (ZREM both, only if both are still queued)
-- The game is created in Game DB with an active_game row per player (idempotent by the ticket ids), deleted when the game ends. If a player already has one, the other is re-queued: the final guard, even after a Redis failover
-- Size: \~1,600 joins/s × \~2 s wait ≈ 3k waiting players; a ZRANGE of a few hundred ≈ 1 ms
+- Join: SET player_ticket:{player} NX EX 600; if set already, return that ticket, else ZADD the player. Tickets expire after \~10 min; the matchmaker drops members whose ticket is gone
+- One matchmaker per time control (Redis leader lease) scans every \~100 ms and pairs neighbors whose windows fit, same region first: ±50, ±100 after 10 s, ±200 after 30 s (new players start wider)
+- A Lua script claims both atomically (ZREM both only if both queued). The game is created with an active_game row per player; if one exists, the other is re-queued: the final guard
+- Size: \~1,600 joins/s. Assumed split blitz 50% / bullet 30% / rapid 20% → \~1.6k / \~1k / \~640 waiting (Little's law, \~2 s mean)
+- Wait: \~3 blitz players per rating point centrally, so ±50 holds \~300 and a central player matches on the first sweep; \~90% in \~0.5 s, \~10% \~15 s → ≈ 2 s. Split and wait: assumptions to check in match logs
 
-**When things fail:**
+**When things fail:** no-show → aborted after \~20 s without a first move, the other re-queued at the original enqueued_at. Redis primary lost → a replica takes over; clients re-send their ticket
 
-- No-show → aborted after \~20 s without a first move; the other is re-queued with their original enqueued_at
-- Redis primary lost → a replica takes over; clients re-send their ticket
+**Trade-off:** I chose the Lua claim plus one active_game row because the guard sits where it must be right and Redis loss only means re-queueing. Claiming players in a DB transaction per pairing is stricter but costs a round trip per attempt; I'd switch if failovers caused many re-queues.
 
-**Trade-off:** I chose the Lua claim plus one active_game row because the guard sits where it must be right and Redis loss only means re-queueing. A per-player Redis lock (SET NX) with ticket TTLs rejects duplicates earlier; I'd add it if stale tickets caused many aborted games.
-
-**In the interview:** "I keep the queue in a Redis sorted set per time control and pair neighbors every 100 ms with a widening window; a Lua script claims both players, and an active_game row in the DB is the real guard against double games."
+**In the interview:** "A Redis sorted set per time control, paired every 100 ms with a widening window; a repeat join returns the same ticket, a Lua script claims both players, and an active_game row in the DB is the real guard."
 
 ### Step 2 · DD2 One server per game: add etcd, connect clients straight to it
 
