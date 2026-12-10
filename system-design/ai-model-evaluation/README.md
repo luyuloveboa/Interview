@@ -1,6 +1,6 @@
 # Model Evaluation Platform · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/8d2rSgmQFTj7hGPkiZyWHT · PDF: [ai-model-evaluation.pdf](ai-model-evaluation.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/AqjNMitvmDaxHWSKQtcGqc · PDF: [ai-model-evaluation.pdf](ai-model-evaluation.pdf)
 
 > Part 2 · Design: every eval run is a versioned manifest expanded into per-sample work items; one worker pool generates and grades them, results are stored per sample, and release gates use paired statistics, not single scores
 
@@ -136,7 +136,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Hand-off: after writing the output to S3, the worker enqueues a grade item holding only the output reference, so a crash loses nothing; the grade lands in the same row, tied to that output hash
 - Cheap graders (exact match, regex, numeric tolerance) run inline in milliseconds, with no extra item
-- Code graders: the worker sends code and tests to the sandbox (microVM, no network, CPU and time limits); hitting the CPU limit or crashing is a failing grade; a wall-clock or infrastructure timeout is a grader error and is retried
+- Code graders: the worker sends code and tests to the sandbox (microVM, no network, CPU and time limits); only the sandbox's explicit cpu_limit_exceeded (5 s CPU) or a crash is a failing grade; the worker's own timeout is 30 s (≥ 5× the CPU limit), and any worker-side timeout is an infra error and is retried
 - Judge graders call a pinned judge model on a separate judge pool (a different model family) with a rubric; pairwise items (candidate vs baseline) swap positions; each judge version is calibrated on a human-labelled set
 - Size: \~600 grades/s, 2–3× at peak; \~10% code at \~5 s CPU ≈ 300–900 sandbox slots; judge suites add about one generation per sample on the judge pool
 
@@ -158,12 +158,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Error bars: bootstrap over prompts (averaging a prompt's n samples first); with 1k samples at 70% pass rate the standard error is \~1.4 points, so a 1-point move on one run is noise
 - Paired comparison: candidate and baseline are differenced per sample, removing easy-vs-hard variance, so fractions of a point become visible
-- Gate rule (non-inferiority): a suite passes only if the CI's lower end on the paired difference is above −(allowed drop) and the score is above a floor; each suite is tested at 95%, and an all-must-pass gate needs no correction to bound shipped regressions; allowed drops are sized from each suite's standard error so an unchanged model rarely fails any
+- Gate rule (non-inferiority): a suite passes only if the CI's lower end on the paired difference is above −(allowed drop) and the score is above a floor; gate suites are tested at 99.95% each (Šidák α = 1 − 0.95^(1/100) ≈ 0.05%), so across \~100 suites an unchanged model falsely fails the gate only \~5% of the time
 - Dashboards flag significant drops with Benjamini–Hochberg; suites that move across reruns more than their CI are marked flaky and block until fixed or overridden
-- Release gate: names required suites, allowed drops and a baseline; the baseline is re-run on the candidate's suite versions (mostly cache hits) so manifests differ only in the model; the result is recorded in the model registry
+- Release gate: names required suites, allowed drops and a baseline; the baseline is re-run only on suites whose version changed since its last run (budget ≤ 2× those suites' generations), so manifests differ only in the model; the result is recorded in the model registry
 
 **Trade-off:** I chose an in-process library computing on demand because a suite is at most \~500k rows and a bootstrap takes seconds. A separate stats service with precomputed results also works and is better for dashboards over thousands of runs; I'd switch if compare or gate queries took over \~10 s.
 
-**When things fail:** a suite in a gate errors out → the gate fails closed and names the suite; a human can override with a recorded reason
+**When things fail:** a suite in a gate errors out → the gate fails closed and names the suite; a human can override with a logged reason that expires after one release
 
 **In the interview:** "A stats library in the Eval API computes bootstrap CIs and paired per-sample differences against a re-run baseline; the gate uses a non-inferiority rule on paired CIs, so it blocks real regressions, not noise."

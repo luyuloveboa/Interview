@@ -1,6 +1,6 @@
 # RAG Document Q&A · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/EtP8ad4qo6Mgfp1PDuo7jZ · PDF: [rag-document-qa.pdf](rag-document-qa.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/3PxeFmiNtiUAr6nR6VjbXV · PDF: [rag-document-qa.pdf](rag-document-qa.pdf)
 
 > Part 2 · Design: an ingestion pipeline into a hybrid index, permission-filtered retrieval, cited answers
 
@@ -84,21 +84,21 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD1 · Keep the index in step with the sources
 
-**Problem:** documents change and get deleted; a 500-page PDF takes minutes; any step can fail; queries must never see half a document
+**Problem:** documents change and get deleted; big PDFs take minutes; any step can fail; queries must never see half a document
 
 **Added:** Connectors, a job table in the Document store (Postgres), Ingestion workers, S3
 
-- Uploads and connectors (webhooks + a delta sync every few minutes) insert a job row (doc_id, version, op, priority). Workers claim with FOR UPDATE SKIP LOCKED and a \~10 min lease, so a slow document blocks nothing
+- Uploads and connectors (webhooks + delta sync every few minutes) insert a job row (doc_id, version, op, priority); workers claim with SKIP LOCKED and a \~10 min lease
 - Versions = source modified time + our sequence; a job older than the live version is dropped
-- Worker: fetch to S3, parse (big files as page-range jobs; flip only when the parent's remaining-parts counter hits 0), \~500-token chunks, embed in GPU batches, upsert
-- Idempotent by (doc_id, version): chunk ids are doc_id#version#n, so a retry rewrites the same rows. Once the index acknowledges the write, flip with a compare (WHERE live_version < v); the worker then deletes the old version's chunks; queries still drop non-live versions as a safety net
-- Delete = tombstone (status = deleted, live_version = the delete's version), filtered at once; the worker then deletes all its chunks. Re-embedding = a backfill inserting a low-priority job per live document
+- Worker: fetch to S3, parse, \~500-token chunks, embed in GPU batches, upsert. Big files run as page-range jobs: a part decrements the parent's remaining-parts counter in the same transaction that moves it to done (only on that transition, so a retry can't decrement twice); flip at 0
+- Idempotent by (doc_id, version): chunk ids are doc_id#version#n, so a retry rewrites the same rows. Once the index acks the write (every in-rotation replica has it, DD4), flip with a compare (WHERE live_version < v); then the worker deletes the old chunks; queries drop non-live versions
+- Delete = tombstone (status = deleted, live_version = its version), filtered at once; the worker then deletes its chunks
 
-**Size:** 10% of \~100M docs changing daily ≈ 100 jobs/s: easy for one Postgres
+**Size:** 10% of \~100M docs changing daily ≈ 100 jobs/s: easy for one Postgres; × \~10 chunks × \~500 tokens ≈ 500k tokens/s → \~10 GPUs at \~50k tokens/s (assumed), shared at low priority by re-embedding backfills (a job per live doc)
 
 **When things fail:** a crashed worker's lease expires and another claims the job; after \~5 tries status = failed; embedding down → jobs wait
 
-**Trade-off:** I chose a job table in our existing Postgres because \~100 jobs/s is trivial for it and jobs, versions and ACLs commit together. Kafka is better at 10k+ events/s or when many consumers need replay; I'd switch if job churn started hurting the Document store.
+**Trade-off:** I chose a job table in our existing Postgres: \~100 jobs/s is trivial and jobs, versions and ACLs commit together. Kafka suits 10k+ events/s or many replaying consumers; I'd switch if job churn hurt Postgres.
 
 **In the interview:** "Connectors insert job rows into Postgres and workers claim them with SKIP LOCKED; versioned chunk ids make retries idempotent, and live_version flips only after the index acknowledges, so queries never see half a document."
 
@@ -136,7 +136,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Permissions are ACL sets (one per folder or distinct permission set) in the Document store; each chunk carries its document's acl_set_id: a folder change updates one set, not millions of chunks
 - Permission and directory group changes arrive as high-priority job rows, applied before content jobs and also invalidate the affected principal cache entries, so revocation lands within \~1 min. Chunks of a moved document are re-tagged async
 - Per question, Query service expands the user into principals (user + groups, cached ≤ 1 min), then one Document store query returns the readable acl_set_ids, passed to the index as a filter, so restricted chunks can't crowd out allowed ones. If the user reads < \~2% of the org, an exact scan over those sets replaces filtered HNSW
-- Final check on the fused candidates against the Document store (same batched query as DD1): failures are dropped, so a lagging index can't leak
+- Final check: one batched Document store query fetches (live_version, acl_set_id) per candidate doc; a candidate whose version isn't live, whose acl_set_id differs from the doc's current set (moves, async re-tags) or isn't readable is dropped, so a lagging index can't leak
 - Every answer is logged with the user, chunks and ACL sets, for audit
 
 **Size:** a few hundred to a few thousand set ids per user; one indexed query, \~10 ms
@@ -153,19 +153,20 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD4 · 1B chunks under 500 ms
 
-**Problem:** \~1B chunks × 1024 dims × 4 bytes ≈ 4 TB of vectors, plus HNSW graphs; \~1k questions/s; one big firm's load must not slow small ones
+**Problem:** \~1B chunks × 1024 dims × 4 B ≈ 4 TB of vectors; \~1k questions/s; one big firm must not slow small ones
 
-**Changed:** the index is sharded by org, vectors compressed, replicas per shard
+**Changed:** index sharded by org, 8-bit vectors, replicas per shard
 
-- Shards hold many small orgs each (org_id is a partition within the shard), so a query touches one shard; large orgs (tens of millions of chunks) are split by doc_id hash over several shards, queried in parallel
-- Compression: 8-bit quantized vectors (\~1 TB) in memory, full vectors on disk to re-score the top candidates
-- Each shard has 2+ replicas across zones; the index engine replicates writes and queries go to the least-loaded replica
-- Per-org query quotas and separate replica pools for the biggest orgs, so one firm's burst doesn't affect others
+- A shard holds many small orgs (org_id partitions), so a query touches one shard; large orgs are split by doc_id hash over several shards, queried in parallel
+- 8-bit vectors in memory, full ones on disk to re-score the top candidates; per-org query quotas, own replica pools for the biggest orgs
+- Each shard has 2 replicas across zones. A write is acked only once every in-rotation replica has applied it; a replica that fails or stalls a write (> \~1 min) leaves rotation and rejoins only after catching up from its peer. Queries use the least-loaded in-rotation replica
 
-**Size:** retrieval ≈ embed \~30 ms + hybrid search \~100 ms + readable sets \~10 ms + Document store check \~20 ms + rerank \~50 ms ≈ 210 ms; \~5k prompt tokens per question → \~5M prompt tokens/s to the LLM at peak
+**Size:** per chunk ≈ 1,024 B (8-bit) + \~128 B HNSW links + \~100 B ids/ACL/BM25 ≈ 1.3 KB → \~1.3 TB. At \~80 GB per shard (128 GB nodes) → \~16 shards × \~62M chunks, 2 replicas → 32 index nodes; full vectors on disk ≈ 250 GB/shard; 1k q/s → \~60 q/s per shard
 
-**When things fail:** a shard's replica down → others serve; a whole shard down → its orgs' questions fail with a clear error, other orgs are unaffected
+**Latency:** retrieval ≈ embed \~30 ms + search \~100 ms + readable sets \~10 ms + store check \~20 ms + rerank \~50 ms ≈ 210 ms; LLM first token \~1–2 s for a \~5k-token prompt → ≈ 1.7 s typical, inside 3 s p95; \~5M prompt tokens/s at peak
 
-**Trade-off:** I chose sharding by org because queries never cross orgs and one org's load stays on its own shards. Sharding every org by chunk hash spreads load evenly and suits a few giant tenants, but every query fans out to all shards; I'd switch if most data belonged to a handful of orgs.
+**When things fail:** a whole shard down → its orgs' questions fail with a clear error; other orgs are unaffected
+
+**Trade-off:** I chose sharding by org: queries never cross orgs and an org's load stays on its shards. Sharding by chunk hash spreads load but every query fans out; I'd switch if a handful of orgs held most data. A per-shard Kafka log each replica applies at its own pace (flip on applied offsets) avoids slow-replica write stalls; I'd add it if index write p99 passed \~5 s.
 
 **In the interview:** "I shard the index by org, splitting only big orgs by doc hash, keep 8-bit vectors in memory with full ones on disk for re-scoring, and give the biggest firms their own replicas so one burst can't slow others."

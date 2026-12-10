@@ -1,6 +1,6 @@
 # AI Agent Platform · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/2BkDtktrJ1Pn7NXrNLvG4r · PDF: [ai-agent-platform.pdf](ai-agent-platform.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/9ufeoCA6TX4YKK3MzwpzsC · PDF: [ai-agent-platform.pdf](ai-agent-platform.pdf)
 
 > Part 2 · Design: stateless workers drive each run from a durable event log, tool calls carry idempotency keys and wait for approvals without holding a worker, and context is kept small and cache-friendly
 
@@ -118,7 +118,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** a Tool gateway every tool call goes through: idempotency, permissions, risk policy
 
 - The worker appends tool_call_started with key = hash(run_id, step, call index), then tool_call_result; the conditional append of tool_call_started already fences a stale worker. On replay, started without a result is the danger case
-- Keyed tools get the key (Idempotency-Key header; a sandbox returns the stored result) and, like read-only ones, are just retried. Others: ask the status endpoint if any, else record unknown: risky → a human, else the model sees "outcome unknown"
+- Keyed tools get the key (Idempotency-Key header) and dedup on it; like read-only ones they are just retried. Once tool_call_result is in the log, a retry returns it without re-running; sandboxes keep no state across calls. Others: ask the status endpoint if any, else record unknown: risky → a human, else the model sees "outcome unknown"
 - Permissions: short-lived credentials scoped to the run's tools; code runs in a Firecracker sandbox, released while the run waits
 - Approvals: risky by tool, or any send/pay/delete after untrusted web content entered the context (the prompt-injection defense). The worker appends approval_requested with an argument hash and releases its lease; first of approve, deny or \~24 h timeout (sweeper) wins; only the tenant's approvers decide
 - **When things fail:** a tool times out → keyed: retry; not keyed: check status or ask; never a silent repeat
@@ -140,7 +140,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Layout: system prompt + tools → summary of older steps → later steps → new input. Each step only appends, so \~85% of input is cached (\~10% of the fresh price): \~4× cheaper
 - Compaction: past \~70% of the window, one cheap call summarizes the older half into a context_summary event: one cache miss per compaction, not per step; replay rebuilds the same prompt
 - Large outputs: a tool result over \~4k tokens goes to S3; the prompt gets the first part plus a handle, and a read_blob tool pages the rest
-- Guards: the budget is checked before every model call; the same call \~3 times stops the run as a loop
+- Guards: the budget is checked before every model call; the same (tool, args) pair 3 times in a row (model text ignored) stops the run as a loop
 - Size: \~30M model calls/day × \~20k tokens ≈ 600B input tokens a day, \~85% from cache
 
 **When things fail:** the summarizer call fails → keep the steps and retry next step; a truly full window stops the run with a clear error
@@ -160,8 +160,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** the worker also pushes each event to a per-run stream in the platform's existing Redis cluster, which the API serves over SSE; queues and the LLM Gateway share capacity per tenant
 
 - Streaming: after each committed write the worker XADDs the event (with its seq) to the run's stream (last \~1k events). Any API server tails it; SSE id = seq, and on a reconnect or seq gap it reads the Run store by seq first
-- Tokens: best-effort \~100 ms chunks in the same stream carry no SSE id; a reconnect resumes from the last committed seq and gets the full model_output event when the call ends
-- Fair queueing: per-tenant queues (or SQS fair queues), pulled round-robin with per-tenant caps on running runs
+- Tokens: best-effort \~100 ms chunks in the same stream carry no SSE id and are never replayed; a reconnect replays committed events from its last seq, and the model_output event carries the full text to re-render
+- Fair queueing: one SQS fair queue, MessageGroupId = tenant_id, so a tenant's backlog doesn't delay others' messages; a worker claiming a run over its tenant's cap on running runs returns it with a delay
 - Model capacity: the LLM Gateway enforces per-tenant tokens/min; a run over its limit is parked and re-queued with backoff, not held on a worker
 - Size: \~20k active runs, \~25% in a model call × \~10 chunks/s ≈ 50k XADD/s peak → \~3–5 shards of the existing Redis cluster
 
@@ -169,4 +169,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose the worker pushing to Redis after each commit: one writer per run, no extra service, and the Run store fills any gap. A CDC relay (DynamoDB Streams → Redis) is better with many writers per run; I'd switch if gap reads became a real load.
 
-**In the interview:** "The worker pushes each committed event to a per-run Redis stream; any API server tails it over SSE. Token chunks are best-effort; a gap or reconnect reads the Run store by seq. Per-tenant queues and token quotas keep it fair."
+**In the interview:** "The worker pushes each committed event to a per-run Redis stream; any API server tails it over SSE. Tokens are best-effort; reconnects replay from the Run store. A tenant-keyed SQS fair queue and token quotas keep it fair."

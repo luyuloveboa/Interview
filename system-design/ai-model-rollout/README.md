@@ -1,6 +1,6 @@
 # Model Rollout Platform · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/Us66CgjxDKZw1mt2rCVJLE · PDF: [ai-model-rollout.pdf](ai-model-rollout.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/Y9imzc6Y1N8TKBYQWJt2PB · PDF: [ai-model-rollout.pdf](ai-model-rollout.pdf)
 
 > Part 2 · Design: weights fanned out over peers, in-place swaps, sticky per-version routing, automatic canary rollback
 
@@ -100,7 +100,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Each shard is checked against the manifest before it counts; a node is "staged" only when all shards verify, and only staged versions load
 - Pulls run while the node still serves the old version; peer upload is capped at \~8 GB/s per node so serving traffic keeps priority; NVMe keeps both versions, so rollback needs no download
 
-**Size:** a regional bucket serves \~160 GB/s. Per region 500 TB, only \~32 TB from the bucket (\~5 GB/s per seed); a parent's \~8 GB/s upload gives each of its 2 children \~4 GB/s, so 1 TB ≈ 250 s + \~4 levels × \~0.5 s per shard ≈ 4 min; all 500 nodes straight from the bucket ≈ 500 TB / 160 GB/s ≈ 52 min
+**Size:** a regional bucket serves \~160 GB/s. Per region 500 TB, only \~32 TB from the bucket (\~5 GB/s per seed); a parent's \~8 GB/s upload gives each of its 2 children \~4 GB/s, so 1 TB ≈ 250 s at \~4 GB/s, plus \~4 tree levels × \~0.5 s per shard of pipeline latency ≈ \~4.2 min total; all 500 nodes straight from the bucket ≈ 500 TB / 160 GB/s ≈ 52 min
 
 **When things fail:** parent dead or slow → the child takes the remaining shards from the bucket; checksum mismatch → refetch from the bucket; regional bucket down → another region's copy
 
@@ -118,7 +118,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the controller swaps replicas in place, in batches, under a capacity floor; replicas warm up before they're ready
 
-- Capacity floor: drain a batch only if ready replicas (both versions) minus the batch ≥ forecast demand for the next hour + 5%; otherwise wait. Big steps (25% → 100%) run off-peak, when demand is \~60% of peak
+- Capacity floor: floor_replicas = ceil(forecast req/s next hour ÷ per-replica req/s × 1.05); a batch drains only if ready replicas (both versions) − batch size ≥ floor_replicas; otherwise wait. Big steps (25% → 100%) run off-peak, when demand is \~60% of peak
 - The 1% canary runs on the existing headroom nodes, so the first step drains nothing
 - Swap: the router stops sending a replica new requests; in-flight streams finish (cap 5 min; longer ones resume on another replica from prompt + tokens sent); the engine restarts with the new version from local NVMe
 - Warmup: load (\~1 TB at \~20 GB/s ≈ 50 s), CUDA graphs from a compile cache (\~1 min), \~200 replayed prompts; ready only when golden prompts give the expected greedy outputs
@@ -151,7 +151,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** \~20k requests/s over \~100 routers; one hash per request
 
-**When things fail:** controller unreachable → routers keep the last split (never default to the new version); rollback → routers ignore hints for the rolled-back version (next turn goes to old, one prefix-cache miss); one pool saturated → its follow-up turns also spill to the other version (cold prefix cache)
+**When things fail:** controller unreachable → routers keep the last split (never default to the new version); rollback → routers ignore hints for the rolled-back version (next turn goes to old, one prefix-cache miss); follow-up turns never spill across versions: if their pool is saturated they queue ≤ 5 s there, then fail with a retryable error; only new conversations shed to the other version
 
 **Trade-off:** I chose hashing plus a version hint kept by the chat backend because routers stay stateless and every router makes the same choice. A session table (Redis) is better when clients can't carry the hint; I'd add one if many callers sent no conversation id.
 

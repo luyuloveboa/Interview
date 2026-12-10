@@ -1,6 +1,6 @@
 # Distributed Key-Value Store · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/Wg8kGggfTfxVbFyuTrWEU7 · PDF: [distributed-kv-store.pdf](distributed-kv-store.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/P1yYzunb2txDPqJsTdfR6Z · PDF: [distributed-kv-store.pdf](distributed-kv-store.pdf)
 
 > Part 2 · Design: hash-range shards, one Raft group per shard across 3 AZs, an LSM engine on every node
 
@@ -138,7 +138,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Get: memtable, then SSTables newest first; a bloom filter per file (10 bits/key, \~1% false positives) skips files without the key, so most gets read ≤ 1 data block
 - Leveled compaction merges files into levels each 10× larger, dropping overwritten values and old tombstones; it's rate-limited so it doesn't hurt p99
 - Index blocks and bloom filters stay in RAM; a block cache keeps hot data
-- The hash prefix makes a shard (a hash range) one contiguous key range: a split is just a new boundary, a move ships its SSTables, a drop is one range delete
+- The hash prefix makes a shard (a hash range) one contiguous key range: a split is just a new boundary, a move ships its SSTables, a drop is one range delete. The cost: key order is lost, so the store serves point get / put / delete only, no ordered range scans by key (out of scope); a client needing them keeps its own index
 
 **Size:** RAM per node: blooms 3B keys × 10 bits ≈ 4 GB + index 3 TB / 16 KB blocks ≈ 190M entries ≈ 8 GB, vs \~100 GB per node in Step 0; writes 6k/s × 1 KB × \~15 write amp ≈ 90 MB/s of disk per node
 

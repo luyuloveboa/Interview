@@ -1,6 +1,6 @@
 # Ad Click Aggregator · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/HqD8z8ddJnEcoLBQE2za1W · PDF: [ad-click-aggregator.pdf](ad-click-aggregator.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/6C1bQ17kPar3PToizzsqcf · PDF: [ad-click-aggregator.pdf](ad-click-aggregator.pdf)
 
 > Part 2 · Design: clicks stream through Kafka into per-minute counts; an hourly batch keeps them exact
 
@@ -20,7 +20,7 @@ Out of scope: ad targeting, ad serving, cross-device tracking, integration with 
 - **Scale:** 10M active ads; \~10k clicks/s at peak
 - **Fast queries:** an advertiser's metrics query answers in < 1 s
 - **Fresh:** a click shows up in metrics within \~1 minute
-- **Accurate and fault tolerant:** none is counted twice and a click Kafka acknowledged is never lost; a rare click Kafka can't take is redirected and counted on a loss metric (advertisers are billed on these counts)
+- **Accurate and fault tolerant:** none is counted twice and a click Kafka acknowledged is never lost; one Kafka can't take goes to S3 and is still billed (advertisers are billed on these counts)
 - **Fast redirect:** logging adds only a few milliseconds before the user reaches the advertiser's site
 
 ### API
@@ -42,7 +42,7 @@ Auth: the click URL carries a signed impression; metrics need an advertiser sess
 
 - **ad**: ad_id PK, advertiser_id, target_url
 - **click**: impression_id (unique per ad shown), ad_id, cookie_id, timestamp, IP, user agent, valid, invalid_reason
-- **click counts**: (ad_id, minute) PK, clicks, invalid_clicks, tier (stream / batch; batch wins) (1 h and 1 d are summed from minutes at query time)
+- **click counts**: (ad_id, minute) PK, clicks, invalid_clicks, version (highest wins; batch beats stream) (1 h and 1 d are summed from minutes at query time)
 
 **Used by the deep dives**
 
@@ -85,7 +85,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Click service publishes each click to Kafka (keyed by impression_id), waits for the broker's ack (a few ms), then returns the 302
 - Flink re-keys by ad_id and counts clicks per ad in 1-minute tumbling windows by event time: early partial counts every \~10 s, the final count when the watermark closes the window, so a click shows up within \~10–20 s
-- Flink upserts (ad_id, minute) → clicks into ClickHouse (ReplacingMergeTree: each write overwrites the row; queries read with FINAL)
+- Flink upserts (ad_id, minute) → clicks into ClickHouse (ReplacingMergeTree: the highest version wins; queries read with FINAL)
 - 1-hour and 1-day points are summed from minutes at query time: 30 days is at most \~43k rows for one ad, still milliseconds
 
 **When things fail:** Flink falls behind → metrics lag, but Kafka keeps every click and Flink catches up from its offset
@@ -105,16 +105,17 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** raw clicks archived to S3; an hourly Spark reconciliation job
 
 - Kafka is the durability story: RF 3 across zones, min.insync.replicas = 2, acks=all, unclean leader election off, 7 days of retention; the 302 goes out after that ack
-- Ack fails → retry briefly (\~50 ms), then redirect anyway and increment a loss metric that pages; the user is never stuck
+- No ack in \~50 ms → retry once on another partition (a broker failover stalls only its own partitions; dedup is by impression_id, not partition)
+- Still no ack (Kafka down cluster-wide) → the Click service batches clicks to S3 under the raw-clicks event-hour prefix (flushed every \~100 ms) and sends the 302 after the PUT; the recount bills them. Only if S3 also fails is a click redirected and counted on a loss metric that pages
 - Flink checkpoints its window state together with its Kafka offsets; after a crash it replays from the checkpoint
 - Kafka Connect copies every click to S3 by event hour. Spark recounts hour H after a \~2 h grace, re-runs hours that get late files, and does a final daily recount before billing
-- Rows carry a tier (stream 0, batch 1) as the ReplacingMergeTree version: Flink overwrites its own rows, and a Spark recount always wins; differences are logged and alerted on
+- Row version: Flink writes the window's events seen so far (valid + invalid), so it only grows and a replay rewrites the same value; Spark writes 2^56 + run number (a minute holds ≤ \~600k events ≪ 2^56), so a recount always wins; differences are alerted on
 
-**When things fail:** Kafka unavailable → clicks still redirect; the ones not stored are counted on the loss metric, which pages
+**When things fail:** Kafka down cluster-wide → redirects slow to \~150 ms and those clicks skip live counts, but S3 keeps them for the bill; lost only if S3 fails too
 
-**Trade-off:** I chose Kafka acks=all plus a loss metric because RF 3 across zones makes loss rare, the redirect never waits long, and Spark recounts everything Kafka stored. A local fallback log replayed into Kafka also works and is better when even rare loss costs real money; I'd switch if the loss metric ever showed billable loss.
+**Trade-off:** I chose acks=all plus an S3 overflow because S3 and the recount already exist, so a Kafka outage delays clicks instead of losing them. An EBS fallback log per instance with a Drainer per AZ replaying into Kafka is better when outage clicks must show live; I'd switch if Kafka outages grew frequent.
 
-**In the interview:** "Kafka with RF 3 and acks=all is the durability story; if the ack fails I retry briefly, redirect anyway and count it on a loss metric. An hourly Spark recount from S3 writes as the batch tier, so it always wins."
+**In the interview:** "Kafka with RF 3 and acks=all is the durability story; if Kafka is down, clicks go to S3 and the hourly Spark recount bills them. Spark writes a higher version than any Flink write, so it always wins."
 
 ### Step 3 · DD3 No double counting: signed impressions, dedup
 
@@ -130,11 +131,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Click service checks the signature and expiry; every click is still redirected and published, with valid = false and a reason when the check fails
 - Flink filters known bot user agents and data-center IPs inline, then dedups by impression_id: the first valid click counts, later repeats are marked invalid. A flagged click never claims the impression, so a bot click can't push out the real one
 - Seen ids stay in Flink state for 24 h (\~1B ids × \~16–32 B ≈ 16–32 GB in RocksDB), longer than signatures live
-- Bursts per IP are left to the hourly Spark recount, which applies the same dedup (reading the previous 24 h of impression_ids from S3, the same window as Flink) and wins. Counts use valid clicks; invalid ones are counted separately for review
+- Bursts per IP are left to the hourly Spark recount, which applies the same dedup (reading the previous 24 h of impression_ids from S3, the same window as Flink) and wins. Counts use valid clicks; invalid ones are counted separately for review. So a bot burst can inflate live counts for up to \~3 h (hour end + \~2 h grace), never the bill (daily recount)
 
 **When things fail:** dedup state lost → the hourly reconciliation corrects any double counts
 
-**Trade-off:** I chose dedup in Flink state plus inline UA/IP filters because the state is checkpointed with the stream, needs no extra store, and the hourly recount catches bursts. In-stream burst detection with corrections also works and is better when bot bursts distort minute counts advertisers watch live; I'd switch if stream–batch differences grew large.
+**Trade-off:** I chose dedup in Flink state plus inline UA/IP filters because the state is checkpointed with the stream, needs no extra store, and the hourly recount catches bursts. Flagging minutes where one IP gives > 50% of clicks for a Spark re-run within \~10 min is better when advertisers act on live counts; I'd switch if stream–batch differences grew large.
 
 **In the interview:** "Each impression is signed, and Flink keeps the first valid click per impression_id for 24 h; repeats and bots are flagged invalid, not dropped. Burst-style bots I leave to the hourly Spark recount, which overrides the stream."
 
@@ -151,7 +152,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Sizing: one Kafka partition takes \~10 MB/s (\~20k small messages/s) and one Flink task tens of thousands of events/s, so even all 10k clicks/s on one ad fits today
 - Kafka is keyed by impression_id, so a hot ad is already spread across all partitions; only its final per-ad count meets in one task
 - If one ad grows 10×, salt the key (ad_id, minute, salt) and sum the salts at query time
-- Click service is stateless behind a load balancer and autoscales; the redirect URL comes from a cached ad_id → URL map from the ad catalog (not drawn), which Query service also uses to check ownership
+- Click service is stateless behind a load balancer and autoscales; the redirect URL comes from a cached ad_id → URL map from the ad catalog (out of scope), which Query service also uses to check ownership
 - Query service caches recent answers for a few seconds; the OLAP store has replicas
 
 **When things fail:** a Flink task fails → the job restarts from its last checkpoint; Kafka holds the clicks meanwhile
