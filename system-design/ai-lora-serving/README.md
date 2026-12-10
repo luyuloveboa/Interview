@@ -1,6 +1,6 @@
 # Fine-tuning + LoRA Serving · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/7RNHun3EehC24r2sPUmmob · PDF: [ai-lora-serving.pdf](ai-lora-serving.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/MCF6PNMfvSFYyrZEqpdc2r · PDF: [ai-lora-serving.pdf](ai-lora-serving.pdf)
 
 > Part 2 · Design: tenants train LoRA adapters on a shared, preemptible GPU pool; thousands of adapters are served from shared base-model replicas, batched together, with adapter-aware routing and tiered adapter caches
 
@@ -115,9 +115,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Tiers: \~100 adapters in GPU slots, \~1k in host RAM (\~50–80 GB), LRU at each; a miss loads S3 → RAM (\~0.5–1 s for 50–80 MB) → GPU (\~10 ms over PCIe). Only the request that needs it waits; the batch keeps running
 - Deploy = warm-up: POST /deployments loads the adapter into its 2 replicas' RAM and marks it ready
 - Fairness: per-tenant rate limits at the Router and a per-tenant share in each replica's batcher
-- Size: in the 8B pool, \~4.5k adapters called per hour × 2 replicas / \~450 replicas ≈ \~20 adapters per replica per hour, well inside \~100 GPU slots, so most calls are warm
+- Size: working set ≈ \~4.5k 8B adapters called per hour × 2 replicas ÷ \~450 ≈ \~20 per replica, well inside \~100 GPU slots, so most calls are warm; deploys add \~85/hour (2k jobs/day) × 2 ÷ 450 ≈ 0.4 warm-ups per replica per hour
 
-**When things fail:** a replica dies → the ring moves its share to the next replica, which loads from S3 (\~1 s once); the Router retries a request that had not started streaming
+**When things fail:** a replica dies → its adapters' other replica keeps serving them warm; the ring's next live replica becomes their new second one and loads each from S3 on first use (\~1 s); the Router retries a request that had not started streaming
 
 **Trade-off:** I chose 2 hashed replicas + spill: the Router stays stateless, adapters stay warm, and spill absorbs a hot adapter. Load-aware placement that widens a hot adapter's set (or dedicated replicas) is better when a few adapters carry a large share of traffic; I'd add it if spill makes replicas thrash their GPU slots.
 
@@ -155,7 +155,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** an async validation step in the Fine-tune API before any GPU time; per-tenant encryption and ownership checks on every path
 
 - Validation (a background task in the Fine-tune API): on upload, schema and role checks, duplicates, a PII and safety scan; on job creation, token counts against the base model's context and a cost and time estimate. Failures return row-level errors and are recorded on the job; nothing is queued unchecked
-- Encryption: each tenant's datasets, checkpoints and adapters use that tenant's KMS key; replicas get short-lived data keys through per-tenant grants. Deleting an adapter purges its object and cached copies (GPU, RAM); deleting a tenant destroys its key (crypto-shredding)
+- Encryption: each tenant's datasets, checkpoints and adapters use that tenant's KMS key; replicas get short-lived data keys through per-tenant grants. Deleting an adapter purges its object and cached copies (GPU, RAM). Deleting a tenant: mark its models deleted (Router cache invalidated), evict them from every replica's GPU and RAM and wait for all acks, then destroy its key (crypto-shredding)
 - Ownership: model id → tenant in the Job DB, cached in the Router; the Router checks the caller owns the model, and the replica checks the adapter's tenant tag again
 - Training sandboxes: own container, no internet, only its dataset and its tenant's S3 prefix
 

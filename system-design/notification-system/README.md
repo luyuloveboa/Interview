@@ -1,6 +1,6 @@
 # Notification System · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/4PUDhyXcMDcTSWThf4HjAX · PDF: [notification-system.pdf](notification-system.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/MUiGSsJrrxgMdJu5S2VuFF · PDF: [notification-system.pdf](notification-system.pdf)
 
 > Part 2 · Design: accept once, queue per channel, workers that retry and fail over, preferences checked before enqueue, bulk in its own lane
 
@@ -92,7 +92,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Kafka (one topic per channel), Channel workers, Redis
 
 - Accept: notification_id = hash(sender, idempotency_key); upsert one row per channel, every column except status and attempts (missing status = queued), produce one message per channel keyed by user_id → 202. A retry rewrites the same rows without touching status and produces again; the send claim drops the duplicate
-- With the row, write a (now + 1 min) entry in the scheduled table and delete it when Kafka acks; the minute poller re-produces any left
+- With the row, write a (now + 1 min) entry in the scheduled table; the service's producer ack callback deletes it on Kafka ack. The minute poller re-produces only rows whose due_at has passed, so an in-flight produce (acked in seconds) is never re-produced
 - Workers per topic (push-apns, push-fcm, SMS, email, in-app) consume, render, send and set status; each scales on its own topic's lag
 - Kafka is at-least-once, so before sending a worker SETs claim id:channel = sending NX EX 1 min, then sent EX 24h. A copy that sees sent is skipped; one that sees sending goes to a 30 s retry topic
 - Push uses apns-collapse-id / FCM message id = notification_id, so a duplicate that slips through is collapsed on the device
@@ -167,7 +167,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Each chunk keeps its own cursor, so a crash resumes mid-chunk; notification_id = hash(campaign_id, user_id), and its upsert leaves status alone, so a re-run chunk never double-sends
 - Lanes: critical (OTP, security), normal (transactional), bulk (campaigns). Separate consumer pools, so bulk backlog never queues in front of an OTP
 - Bulk gets at most \~50% of each provider's token bucket and a total cap (e.g. 50k/s), leaving headroom for the other lanes
-- Cancel sets status = cancelled; fan-out stops at the next batch and bulk workers drop that campaign's queued messages
+- Cancel sets status = cancelled (fan-out stops at the next batch) and adds the campaign id to a Redis set cancelled:campaigns (TTL 7 days). Workers check it (locally cached, 1-min TTL) after claiming, before sending; on a hit they mark the row cancelled and drop it
 
 **Size:** 100M pushes at 50k/s ≈ 35 min; 100M rows × \~500 B ≈ 50 GB in Cassandra
 

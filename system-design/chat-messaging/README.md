@@ -1,6 +1,6 @@
 # Chat / Instant Messaging · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/VEdcNxKVsBCjzYqvv7D3EY · PDF: [chat-messaging.pdf](chat-messaging.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/81yzPHDZGSyqkYSzkfeJD3 · PDF: [chat-messaging.pdf](chat-messaging.pdf)
 
 > Part 2 · Design: WebSocket gateways routed via Redis, one message store ordered by a per-conversation seq, sync by cursor
 
@@ -147,7 +147,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Every device in route:{user_id} gets each message, the sender's other devices too; read_seq goes to them, so badges clear everywhere
 - Devices with no live socket → Push service → APNs / FCM, collapsed per conversation, badge = unread. Push is a hint: sync guarantees delivery
 
-**Size:** \~10 reconnects per user per day ≈ 60k syncs/s × \~200 conversations ≈ 12M head reads/s, pipelined + \~1.5M head writes/s; \~30% of \~6M deliveries/s to offline devices ≈ 2M pushes/s at peak before collapsing
+**Size:** \~10 reconnects per user per day ≈ 60k syncs/s × \~50 conversations ≈ 3M head reads/s (pipelined MGET on head:{conversation_id}) + \~1.5M head writes/s; \~30% of \~6M deliveries/s to offline devices ≈ 2M pushes/s at peak before collapsing
 
 **When things fail:** a Redis shard fails over → read heads from the store until refreshed; a push is lost → the message shows at next open
 
@@ -167,10 +167,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - The message is stored once, never copied per member. Member lists are cached in Redis and in Chat service memory, keyed by member_version; every send reads the head row anyway (DD2), which carries member_version, so a removed member is never sent to
 - One MGET of the members' routes, devices grouped by gateway → \~250 RPCs in parallel; offline members get a push, and groups > \~100 push only mentions and the first unread
-- Receipts: "delivered / read up to N" raises delivered_seq / read_seq in the member row; clients debounce to \~1 cursor write per 2 s per conversation, covering every older message
-- 1:1 and groups ≤ \~32 forward receipts to the sender live; bigger groups coalesce for \~2 s and show "read by 37"; the reader list is computed on demand (members with read_seq ≥ seq)
+- Receipts: "delivered / read up to N" raises delivered_seq / read_seq in the member row; the Chat service batches receipt writes per (group, member) in a 2 s window before writing delivered_seq / read_seq, covering every older message
+- 1:1 and groups ≤ \~32 forward receipts to the sender live; in bigger groups the Chat service sends the sender one count per \~2 s ("read by 37"); the reader list is computed on demand (members with read_seq ≥ seq)
 
-**Size:** a busy 500-member group at 1 msg/s → \~250 socket sends/s, ≤ 500 members ÷ 2 s ≈ 250 cursor writes/s on its partition, so it stays cool
+**Size:** a busy 500-member group at 1 msg/s → \~250 socket sends/s, ≤ 500 members ÷ 2 s ≈ 250 batched cursor writes/s on its partition, so it stays cool
 
 **When things fail:** a slow gateway → its RPC times out after \~1 s and its devices get the message on sync; the member cache is lost → reload by member_version from the store
 

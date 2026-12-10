@@ -1,6 +1,6 @@
 # Local Delivery Service · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/4GxRUDFiWuSZpKhEjQeAXv · PDF: [local-delivery.pdf](local-delivery.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/5AQD9CwxZAwFtAsJRnr5qv · PDF: [local-delivery.pdf](local-delivery.pdf)
 
 > Part 2 · Design: precomputed reachability for fast reads; one transaction per order
 
@@ -27,7 +27,7 @@ Out of scope: payments, driver routing and deliveries, search and catalog APIs, 
 **Core**
 
 - GET /availability?lat=&long=&item_ids= → [{item_id, quantity}], summed over the DCs that can deliver within 1 hour
-- POST /orders {lat, long, items: [{item_id, qty}]} + Idempotency-Key → order_id, status, dc_ids; 409 with the items that ran out
+- POST /orders {lat, long, items: [{item_id, qty}]} + Idempotency-Key → order_id, status, dc_ids; 409 with the items that ran out. A retry must reuse the same lat/long; a different address needs a new key (reusing a key with a different address returns the stored order)
 
 **Below the line**
 
@@ -82,11 +82,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** \~20k availability queries/s at peak, each summing 20–50 items over the nearest \~10 DCs (DD2), must answer in < 100 ms without slowing orders down
 
-**Added:** read replicas; a short in-process cache
+**Added:** read replicas; a short in-process cache; the gateway routes by coarse location
 
 - Availability service reads from Postgres read replicas: SELECT item_id, SUM(quantity) FROM inventory WHERE dc_id IN (…) AND item_id IN (…) GROUP BY item_id, served by the (dc_id, item_id) primary key
-- Each instance caches (dc_id, item_id) → quantity for \~5 s, sums cached values and fetches only the misses in one query
-- Size: \~20k queries/s × \~500 keys ≈ 10M key reads/s before the cache; popular items near busy DCs repeat, so at \~80% hits ≈ 2M index lookups/s, \~10–20 replicas (\~100–200k lookups/s each; 80% hit rate is an assumption to check)
+- The gateway routes by coarse location, so each instance group covers a few metros. Each instance caches (dc_id, item_id) → quantity for \~5 s (\~2M entries, \~400 MB: its metros' hot pairs), sums cached values and fetches only the misses in one query
+- Size: \~20k queries/s × \~500 keys ≈ 10M key reads/s before the cache; popular items near busy DCs repeat, so at \~80% hits ≈ 2M index lookups/s, \~10–20 replicas (\~100–200k lookups/s each). 80% holds if the top \~2k items × top \~100 DCs per metro dominate traffic; verify from query logs
 - Numbers shown may be up to \~10 s stale (cache + replica lag); the order step re-checks on the primary (DD3)
 - Orders use only the primary, so browsing load stays off it
 

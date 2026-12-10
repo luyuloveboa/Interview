@@ -1,6 +1,6 @@
 # Distributed Message Queue · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/V4UFFNYtL2YTXgK6qrk6WH · PDF: [distributed-message-queue.pdf](distributed-message-queue.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/XAXEpgkfMD1dBxacnLJTRK · PDF: [distributed-message-queue.pdf](distributed-message-queue.pdf)
 
 > Part 2 · Design: partitioned append-only logs, replicated with ISR, consumer groups that commit offsets
 
@@ -94,7 +94,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Writes go to the page cache, with no fsync per message; durability comes from replicas (DD2)
 - Consumers read from an offset; tail reads hit the page cache and go out with sendfile (zero-copy disk → socket)
 
-**Size:** \~200 brokers (12 × 16 TB HDD each) for 18 PB; 30 GB/s of writes incl. replicas ÷ 200 ≈ 150 MB/s sequential per broker (\~1.2 Gbps in, \~2 Gbps out: 25 GbE is plenty); \~200 GB of page cache ≈ the last \~20 min
+**Size:** \~200 brokers (12 × 16 TB HDD each) for 18 PB; 30 GB/s of writes incl. replicas ÷ 200 ≈ 150 MB/s sequential per broker (\~1.2 Gbps in, \~2 Gbps out: 25 GbE is plenty); \~200 GB page cache per broker ≈ the last \~22 min of its writes (200 GB ÷ 150 MB/s incl. follower copies)
 
 **When things fail:** a broker crash loses unflushed pages: on restart it truncates at the last batch with a valid CRC and refetches the rest from the leader. A consumer far behind reads cold segments sequentially from disk
 

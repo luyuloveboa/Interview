@@ -1,6 +1,6 @@
 # Metrics Monitoring · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/JNtc2gr86zk4JhbyWbaa62 · PDF: [metrics-monitoring.pdf](metrics-monitoring.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/9xtcpEfnipKyJWj5XV2kre · PDF: [metrics-monitoring.pdf](metrics-monitoring.pdf)
 
 > Part 2 · Design: Kafka buffers ingest; recent data from the TSDB, long ranges from S3 rollups
 
@@ -49,7 +49,7 @@ Auth: API keys for agents; user session for the UI
 - **series**: series_id PK (hash of metric name + sorted labels), name, type (counter / gauge / histogram), labels
 - **point**: (series_id, timestamp) → value, stored compressed in TSDB chunks
 - **alert_rule**: rule_id PK, owner_id FK, query, condition, for_duration, severity, channel_ids
-- **alert_state**: (rule_id, label set) PK, state (ok / pending / firing / resolved / no_data), pending_since, last_change, claimed_at, notified_at (NULL = notification still to send); **evaluator shard**: lease epoch, evaluated-through window end
+- **alert_state**: (rule_id, label set) PK, state (ok / pending / firing / resolved / no_data), pending_since, last_change, claimed_at, notified_at (NULL = notification still to send), notified_event (episode + event last sent); **evaluator shard**: lease epoch, evaluated-through window end
 - **channel**: channel_id PK, type, target
 
 **Used by the deep dives**
@@ -99,10 +99,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Kafka between ingestion and storage; series limits in Ingestion and the TSDB
 
-- Agents batch \~5 s of points, compress and retry (disk buffer for short outages)
-- Ingestion checks the API key, validates, applies per-tenant rate limits, produces to Kafka, answers 202 once in-sync replicas have it (acks=all, RF 3 across zones)
+- Agents batch \~5 s of points, compress, retry (disk buffer)
+- Ingestion checks the API key, validates, rate-limits per tenant, produces to Kafka, answers 202 once in-sync replicas have it (acks=all, RF 3 across zones)
 - Partitioned by series_id (hash of name + sorted labels), so each series stays in order
-- Cardinality (a label like user_id creates millions of series): agents are routed by host hash to the same Ingestion instance, which caps each tenant's new series per second (series not in its recently-seen cache; only after a short warm-up after restart); the TSDB enforces each tenant's active-series limit and drops series over it, counted in a per-tenant refused-series metric
+- Cardinality (a user_id label → millions of series): agents are routed by host hash to one Ingestion instance, which caps each tenant's new series/s (not in its recently-seen cache) at ceil(tenant's global cap ÷ instance count), the count re-read from service discovery every \~30 s. A starting instance takes no traffic until its cache is warmed from a TSDB snapshot of active series (no unguarded warm-up). The TSDB drops series over a tenant's active-series limit, counted in a refused-series metric
 
 **Size:** \~250 MB/s (5M × \~50 bytes) → a few hundred partitions; 24 h retained ≈ 21.6 TB, \~65 TB with RF 3
 
@@ -111,7 +111,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - TSDB slow or down → points wait in Kafka; dashboards and alerts lag (DD5), nothing is lost
 - Kafka unavailable → agents buffer on disk and retry
 
-**Trade-off:** I chose Kafka plus limits in Ingestion and the TSDB shards because the shards already track every series, no extra store is needed, and Kafka replays after any crash. A separate series guard (Bloom filters + Redis) also works and is better when tenants must be refused inside the 202; I'd switch if silent post-ack drops caused support tickets.
+**Trade-off:** I chose Kafka plus limits in Ingestion and the TSDB shards because the shards already track every series (no extra store) and Kafka replays after any crash. A shared series guard (Bloom filters + Redis) is better when tenants must be refused inside the 202 or exactly at the global cap; I'd switch if post-ack drops caused support tickets.
 
 **In the interview:** "I put Kafka between ingestion and the TSDB so bursts and storage outages never drop points. Cardinality stays simple: a new-series rate cap in Ingestion and an active-series limit in the shards, drops counted in a metric."
 
@@ -223,14 +223,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** alert_state rows in Rule DB act as the outbox; a Notifier polls, claims → sends → marks
 
-- Every state change (firing / resolved) is written with notified_at NULL in the same row (DD4), so nothing sits between "state changed" and "to send"
+- Every state change (firing / resolved) is written with notified_at NULL in the same row (DD4): one write
 - Notifiers poll for rows with notified_at NULL and claim one with a conditional UPDATE (set claimed_at where notified_at is NULL and claimed_at is empty or > \~30 s old), noting last_change, so one Notifier sends it
-- Send with the provider's idempotency key (PagerDuty dedup_key = rule + label set + episode + event), then set notified_at WHERE last_change = :claimed, so a newer change (e.g. resolved) isn't cleared. A crash before the mark → the claim ages out and another Notifier resends; PagerDuty dedups it, email and Slack may rarely duplicate
+- It sends every event between notified_event and the current state, in order: a firing that resolved before any send (or during a \~30 s claim timeout) still pages, then resolves; a new episode first resolves the old one
+- Each send uses the provider's idempotency key (PagerDuty dedup_key = rule + label set + episode + event); then set notified_at, notified_event WHERE last_change = :claimed, so a newer change stays unsent. A crash before the mark → the claim ages out, another Notifier resends; PagerDuty dedups, email / Slack may rarely duplicate
 - Grouping: a rule's first alert goes out at once; more within \~30 s are batched into one follow-up ("api p99 high on 47 hosts")
-- Reminders, silences, per-channel rate limits and retries with a fallback channel; all from Rule DB
+- Reminders, silences, per-channel rate limits, fallback channels; all from Rule DB
 
 **When things fail:** a Notifier dies or a provider is down → rows stay unsent and the next poll picks them up; evaluation never waits on providers
 
-**Trade-off:** I chose the alert_state row as the outbox because the state change and the "to send" record are one write, there's no extra queue or log, and a few hundred notifications a minute is light for Postgres. A Kafka event queue plus a notification log also works and is better at much higher volume; I'd switch if polling loaded Rule DB.
+**Trade-off:** I chose the alert_state row as the outbox because state change and "to send" are one write with no extra queue, and a few hundred notifications a minute is light for Postgres. A notification_log (one row per event, same transaction) is better if every event must be kept as its own row; I'd switch if the catch-up rule grew or polling loaded Rule DB.
 
 **In the interview:** "I don't add a queue: the alert_state row with notified_at empty is the outbox. Notifiers claim it with a conditional UPDATE, send with PagerDuty's dedup_key and mark it sent, so a crash resends but never loses a page."

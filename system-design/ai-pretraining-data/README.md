@@ -1,6 +1,6 @@
 # LLM Pretraining Data Pipeline · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/4Fkerq6XpXitJh8H2bB4W1 · PDF: [ai-pretraining-data.pdf](ai-pretraining-data.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/Szi1YShBvnHv13ittAtMm2 · PDF: [ai-pretraining-data.pdf](ai-pretraining-data.pdf)
 
 > Part 2 · Design: idempotent per-file stages on S3, MinHash dedup, versioned manifests, a stateless resumable loader
 
@@ -43,7 +43,7 @@ Auth: internal; only the data team can write the manifests prefix
 **Core**
 
 - **document** (Parquet rows): doc_id (hash of source + url/path + snapshot), source, url, text, lang, scores
-- **token shard** (S3): fixed-length sequences (4,096 uint32 token ids each), sha256
+- **token shard** (S3): fixed-length sequences (4,096 uint32 token ids each) + a footer of per-sequence CRC32s; sha256
 
 **Used by the deep dives**
 
@@ -93,7 +93,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Task = one input file (\~1 GB WARC, \~30k pages) → \~1M tasks per stage; Spark/Ray schedules and retries them on a spot CPU fleet
 - Output key = stage / code_version / input_version / part-<file_id>; a whole-object PUT is atomic, and a retry or speculative copy writes the same bytes, so tasks are idempotent
-- Resume = list the output prefix and schedule only missing parts; no task database
+- Resume = one listing of the output prefix at job (re)start (\~1M parts ≈ 1k paged LIST calls, \~1 min) to schedule only missing parts; task retries never list; no task database
 - Per-file steps (extract, language ID, heuristics, PII scrub) are fused into one pass; only dedup and the final mix (which tokenizes, per recipe) need a shuffle
 - A record that crashes the parser goes to a quarantine file with the reason; a task fails only if > 1% of its records do
 
@@ -121,11 +121,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Shuffle by (band, band hash); in each bucket emit an edge from every doc to the bucket's smallest doc id (a star, so a 1M-doc bucket is 1M edges, not 10¹²)
 - Union-find over the edges with dense integer ids; keep one doc per component (newest snapshot; ties → smallest doc_id) and write a versioned drop list; later stages anti-join it, nothing is rewritten
 
-**Size:** signatures 10B × 112 × 4 B ≈ 4.5 TB; band keys 14 × 10B = 140B rows ≈ 2.2 TB shuffle, a few hours on \~2k cores; union-find 10B ids × 8 B = 80 GB RAM
+**Size:** signatures 10B × 112 × 4 B ≈ 4.5 TB; band keys 14 × 10B = 140B rows ≈ 2.2 TB shuffle, a few hours on \~2k cores; union-find 10B ids × 8 B = 80 GB RAM; star edges ≤ 140B (≤ \~2.2 TB streamed) at \~10M/s ≤ \~4 h, typically \~1 h
 
-**When things fail:** union-find machine dies → rerun from the edge files (tens of billions of edges, \~1 h); a huge boilerplate bucket → star edges keep it linear
+**When things fail:** union-find machine dies → rerun from the edge files; a huge boilerplate bucket → star edges keep it linear
 
-**Trade-off:** I chose MinHash LSH with single-machine union-find because it's one Spark shuffle and 10B ids fit in 80 GB. Exact-substring dedup (suffix arrays) also removes repeated paragraphs inside docs, better when boilerplate within pages matters; I'd switch to distributed components past \~50B docs.
+**Trade-off:** I chose MinHash LSH with single-machine union-find because it's one Spark shuffle and 10B ids fit in 80 GB. Exact-substring dedup (suffix arrays) also removes repeated paragraphs inside docs, better when boilerplate within pages matters; past \~50B docs, or if \~4 h no longer fits, I'd partition union-find by hash(doc_id) and merge component ids in a second pass.
 
 **In the interview:** "After exact dedup I compute MinHash signatures for the \~10B survivors, band them 14 × 8 so \~0.8-similar docs collide, emit star edges per bucket, and run union-find on one big machine to write a versioned drop list."
 
@@ -166,12 +166,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Every sequence is 4,096 tokens (16 KB) and shards are pre-shuffled, so the manifest defines one global order: sample g → shard (prefix sum of counts) + byte offset
 - Step s uses samples [s·B, (s+1)·B); data-parallel rank r reads its B/D slice; tensor- and pipeline-parallel peers share their rank's slice
 - State = run-level consumed_samples, saved with the model checkpoint; resume recomputes each rank's slice. B stays fixed when D changes (D must divide B; grad accumulation fills in), so the order holds
-- Each node prefetches \~50 steps ahead with S3 range GETs into RAM and checks each read's length; shard sha256 is verified once when the mix job writes it
+- Each node prefetches \~50 steps ahead with S3 range GETs into RAM. Each 16 KB sequence has a CRC32 in the shard's footer (fetched once per shard); every read is checked. Per-node whole-shard sha256 would mean 512 nodes each pulling every shard: \~7 GB/s to use 13 MB/s
 - Phases: the run config maps sample ranges to manifests (e.g. annealing mix for the last 10%)
 
 **Size:** 16.8M tokens × 4 B ≈ 67 MB per step; at \~5 s/step ≈ 13 MB/s for the whole job, \~130 KB per node per step
 
-**When things fail:** a node dies → restart from the last checkpoint at its consumed_samples; S3 error → retry, never skip; short read → retry, then stop loudly
+**When things fail:** a node dies → restart from the last checkpoint at its consumed_samples; S3 error → retry, never skip; CRC mismatch or short read → re-fetch, then stop loudly
 
 **Trade-off:** I chose fixed-length pre-shuffled shards with one integer of state because resume is arithmetic and works on any number of ranks. Stateful streaming loaders (shuffle buffers, per-worker cursors) suit on-the-fly mixing of variable-length docs; I'd switch if we moved to on-the-fly mixing.
 

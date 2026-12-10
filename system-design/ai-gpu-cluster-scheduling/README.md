@@ -1,6 +1,6 @@
 # GPU Cluster Scheduling + Checkpointing · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/U4jsnFaknAwT1Q6NCB4jSL · PDF: [ai-gpu-cluster-scheduling.pdf](ai-gpu-cluster-scheduling.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/XqbWeUMRp1aAVNeJoxgsxa · PDF: [ai-gpu-cluster-scheduling.pdf](ai-gpu-cluster-scheduling.pdf)
 
 > Part 2 · Design: a gang scheduler places whole jobs on topology-close GPUs, health agents report to it and it restarts failed runs on spare nodes in minutes, async sharded checkpoints keep lost work small, and quotas with preemption share the cluster
 
@@ -117,7 +117,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Health agents watch GPU Xid and ECC errors, NVLink and InfiniBand links, thermals and PCIe errors, and report within seconds; the job reports its step counter
 - Hangs: many failures crash nothing (a stuck NCCL collective), so the watchdog restarts a job whose step counter hasn't moved for \~10× its normal step time; NCCL's own timeout is set to match, as a backstop
-- Restart: the scheduler stops the whole gang, cordons the suspect node, swaps in the nearest free spare from one pool (\~3% of nodes, burned in and pre-tested) and restarts every rank from the last complete checkpoint, in \~5 min
+- Restart: the scheduler stops the whole gang, cordons the suspect node, swaps in the nearest free spare from one pool (\~3% ≈ 75 nodes, burned in, \~1 per scalable unit, so a leaf-switch failure that takes out a unit leaves spares in nearby units; freed nodes refill it) and restarts every rank from the last complete checkpoint, in \~5 min
 - Triage: cordoned nodes get diagnostics; repeat offenders go to repair, the rest back to the spare pool
 - Goodput: per interruption (\~every 3 h), \~5 min to restart plus \~5–6 min of lost work (half the \~10-min checkpoint interval, DD3) ≈ 11 of 180 min ≈ 6%, plus \~1–2% checkpoint pauses: \~92% goodput
 
@@ -163,7 +163,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Priority classes: production pretraining > research > opportunistic; within a class, teams are ordered by weighted fair share of recent usage
 - Preemption order: lowest priority first, then borrowed jobs, then the fewest GPUs, so a 2,000-node gang is almost never the victim
 - Graceful: victims get SIGTERM with a grace period sized to their upload (\~2–3 min for the largest), finish a checkpoint to object storage (they'll restart on other nodes, so NVMe doesn't follow) and requeue with their place
-- Big jobs: their wait is bounded by reservations (DD1), max_runtime capped per queue (e.g. 7 days) and reclaiming borrowed GPUs within a few minutes (the victim's grace period); admins pin reservations for flagship runs
+- Big jobs: their wait is bounded by reservations (DD1), max_runtime per queue, above its longest run (production pretraining 60 days, research 7, opportunistic 1; at the cap a job is checkpointed and requeued, never killed mid-step) and reclaiming borrowed GPUs within a few minutes (the victim's grace period); admins pin reservations for flagship runs
 
 **Trade-off:** I chose a fixed order (priority, borrowed, fewest GPUs) because it is predictable, easy to explain to teams, and spares big gangs (\~100k GPU-minutes per restart). Cost-based victim selection (GPUs × drain + restart + requeue) also works and is better with many mid-size jobs; I'd switch if preemption waste exceeds \~2% of cluster hours.
 
