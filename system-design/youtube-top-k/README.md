@@ -1,6 +1,6 @@
 # YouTube Top K · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/PuP7bxjwnuxg1FLsGQ5oyA · PDF: [youtube-top-k.pdf](youtube-top-k.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/N4AqDTb8Eyd7aLHqqBXNPz · PDF: [youtube-top-k.pdf](youtube-top-k.pdf)
 
 > Part 2 · Design: an exactly-once Flink job counts views per video and window; per-task top-1000 heaps merge into precomputed lists served from Redis
 
@@ -113,12 +113,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Each task keeps a min-heap of its 1,000 highest-count videos plus a video → heap-position map. Counts only grow, so per update: a video already in the heap is re-sifted; otherwise it replaces the minimum if it beats it. Exact, O(log K)
 - The global top 1,000 is inside the union of the task heaps (each video lives in one task). At each checkpoint barrier a task emits its heap (\~16 KB); the single merger waits for all 128 and picks the top 1,000 of 128k candidates in milliseconds (ties: lower video_id)
-- When the checkpoint completes, the merger writes the list with as_of to topk:all with a plain SET. It is the only writer and publishes in checkpoint order, so a newer list never loses to an older one; lists pending at a restart are kept in merger state
+- A list is published only when its checkpoint completes: the merger SETs it with as_of to topk:all. It is the only writer and publishes in checkpoint order, so a newer list never loses to an older one. A heap from a checkpoint that never completes is discarded; after a restore, tasks re-emit at the next barrier
 - The Top-K service reads that one key and returns the first k (< 5 ms); a few Redis replicas serve tens of thousands of reads/s
 
 **When things fail:** the merger or job is down → Redis keeps serving the last list, and as_of shows its age
 
-**Trade-off:** I chose per-task heaps and one merger because the hot path stays inside Flink, a publish is one \~16 KB SET, and reads are a single GET. Counts in Postgres + CDC into a Redis sorted set (ZREVRANGE) also works and is simpler at moderate rates; I'd switch below \~10k count changes/s, where one sorted set per window keeps up.
+**Trade-off:** I chose per-task heaps and one merger because at \~1M count changes/s the source of truth is Flink checkpointed state, not Postgres; a publish is one \~16 KB SET, a read one GET. Lower-rate alternative, the settled shape below \~10k count changes/s: Postgres holds counts as SoT, CDC streams each change into a per-window ZSET with version-guarded ZADD, a query is one ZREVRANGE.
 
 **In the interview:** "Each task keeps an exact top-1,000 heap; the global top 1,000 must be in their union. On each checkpoint one merger combines 128 heaps and SETs the list in Redis, so a query is one GET."
 
@@ -154,9 +154,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** closed windows stay in state through a grace period; repair is restore and replay from Kafka
 
 - Allowed lateness: a closed window's counts and heaps stay in state for 24 h (hours) or 3 days (days and months). A late view updates them, its task re-emits that window's heap at the next barrier, and the merger SETs the window's key again (and the latest copy if it's the current one)
-- When the grace timers fire, each task sends a final marker and drops the window; once all 128 have, the merger SETs the list with final = true. Later views count in all-time only; the late share is a dashboard metric (assumed ≪ 0.1%)
+- When the grace timers fire, each task sends a final marker and drops the window. Once all 128 markers arrive, or 10 min after the grace timer, the merger SETs the window's key with final = true and, in the same MULTI, the :latest copy if it holds this window. A missing task adds nothing (its heap went out at its last barrier). Later views count in all-time only (late share assumed ≪ 0.1%)
 - Extra state: 24 × \~5 GB + 3 × \~16 GB + last month's \~48 GB ≈ 220 GB; \~350 GB in RocksDB in all (\~3 GB per task)
-- Repair: a crash restores the last checkpoint (≤ 30 s replay). A counting bug: fix it, restart from a savepoint taken before the bug (daily, kept 7 days) and replay from Kafka (7-day retention); lists are republished from state, never patched by hand
+- Repair: a counting bug → fix it, restart from a savepoint taken before the bug (daily, kept 7 days), replay Kafka (7-day retention); lists are republished from state, never patched by hand
 
 **When things fail:** Redis fails → its replica (AOF on) takes over; async replication can lose a final SET, so the merger keeps each window type's last final list in state and rewrites them all after a failover
 

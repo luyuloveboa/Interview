@@ -76,7 +76,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 
 - Intent = the order; attempt = each PSP call (several after declines)
 - States — intent: requires_payment_method → (requires_action) → processing → succeeded, or failed on a non-retryable error; a decline or rollback returns it to requires_payment_method; attempt: pending → (requires_action / unknown) → succeeded / failed / abandoned
-- Idempotency record: (merchant_id, Idempotency-Key), 24 h, with a body hash. Same key again: done → stored response; in progress → 409; other body → 422
+- Idempotency record: (merchant_id, Idempotency-Key), 24 h, with a body hash. Same key again: done → stored response; in progress → 409; other body → 422. An async result (3DS webhook, Recovery resend, 5-min sweep) that makes the attempt terminal also overwrites the stored response with it, so a late retry gets the final status
 - The first request inserts it as `in_progress` with a lease (lease_id, 60 s, longer than the 20 s PSP timeout) and picks the attempt_id right away
 - Confirm moves the intent requires_payment_method → processing with a compare-and-set that also records the attempt_id, so a second confirm, even with a new key, can't start another charge
 - Crash mid-request → the lease runs out and the retry takes over. Same attempt_id: a succeeded or failed attempt is returned (after the matching intent CAS); abandoned → the rollback CAS, return that state; else rerun the forward CAS (another attempt_id → 409) and continue (attempt IF NOT EXISTS, same PSP key; an abandoned row → no PSP call); pending → `processing`, requires_action → next_action. Responses are written only `WHERE lease_id = mine`
@@ -152,7 +152,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 - Events carry the attempt's version, and Payment ignores older ones. If Payment crashed after Transaction succeeded, the intent shows `processing` for a few seconds; a GET on a `processing` intent also asks Transaction for the latest attempt
 - Partition by intent_id so each payment's events stay in order
 - History: read model in DynamoDB with cursor pagination; single-payment status is still read from Payment
-- Hot merchants: pk = merchant_id#shard, shard = hash(intent_id) % N. N is 1 for most merchants and grows with volume; a page reads the N shards in parallel and merges by created_at. A GSI on status serves filters
+- Hot merchants: pk = merchant_id#shard, shard = hash(intent_id) % N. N is fixed per merchant at onboarding by volume tier (1 for most, 16 for large ones) and never changes; a page reads the N shards in parallel and merges by created_at. A GSI on status serves filters
 - Webhook: HMAC-SHA256 signature + timestamp, sent to the merchant (line not drawn)
 
 **Why Kafka:** several consumer groups each read the same events, events can be replayed, and Debezium integrates natively; RabbitMQ deletes messages once consumed, so no replay

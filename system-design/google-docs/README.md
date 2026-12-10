@@ -1,6 +1,6 @@
 # Google Docs · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/3FyPc8apgrdoaNvmah2hx1 · PDF: [google-docs.pdf](google-docs.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/RKALk24MchyEFeeTNrAeW2 · PDF: [google-docs.pdf](google-docs.pdf)
 
 > Part 2 · Design: one sequencer per doc orders every edit; clients apply their own edits instantly
 
@@ -102,7 +102,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Cursors are positions too, so they're transformed with every op and stay on the right character
 - Cost: a transform is O(ops since base_rev); a client far behind re-syncs from a snapshot (DD3)
 
-**When things fail:** a transform bug makes copies diverge silently → every 200 revs (and on idle) the server sends (rev, hash of its copy); a client at that rev compares its confirmed state and reloads on mismatch
+**When things fail:** a transform bug makes copies diverge silently → every 200 revs (and on idle) the server sends (rev, hash of its copy); a client at that rev compares its confirmed state and reloads on mismatch. A background task hashes, not the ack path: one hash per 200 revs per doc, ≤ \~25k/s fleet-wide (5M ops/s ÷ 200)
 
 **Trade-off:** I chose OT because there is already one server per doc to order edits, and documents stay compact (no per-character ids or tombstones). A CRDT (Yjs, Automerge) also works and is better for peer-to-peer or long offline editing; I'd switch if offline-first became a core requirement.
 
@@ -143,17 +143,16 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Op log in DynamoDB; Snapshot store (S3), written by the doc's owner
 
-- Every op: transform and apply in memory, write to the op log, and only then ack and broadcast. Nobody sees an op that isn't stored
-- The write is one DynamoDB transaction: put (doc_id, rev) if absent, and update doc_head only if latest_rev = rev − 1 and epoch ≤ mine, so ordering and fencing come from the DB. Hot docs (> \~50 ops/s) write ops within \~10 ms as one item covering a rev range, under the \~1k writes/s per partition
-- Every \~1,000 ops or when a doc goes idle, the owner writes the full doc from memory to S3 (with its client_id → last seq map) and records snapshot_rev in doc_head: \~5–8k PUTs/s at peak. Opening = latest snapshot + ops after it
-- Size: \~1.5M ops/s daily average × \~300 B ≈ 40 TB/day; DynamoDB keeps \~3 days (idle snapshots mean every doc has a newer snapshot); S3 keeps each doc's latest few snapshots plus one a day, which is version history. \~20M write units/s at peak is the biggest bill: reserved capacity
+- Every op: apply in memory, write to the op log, only then ack and broadcast, so nobody sees an unstored op
+- The write is one DynamoDB transaction: put (doc_id, rev) if absent, and update doc_head only if latest_rev = rev − 1 and epoch ≤ mine, so ordering and fencing come from the DB. Hot docs (> \~50 ops/s) batch \~10 ms of ops into one item covering a rev range, under the \~1k writes/s per partition
+- Every \~1,000 ops or on idle, the owner writes the full doc from memory (with its client_id → last seq map) to S3 and records snapshot_rev in doc_head. Opening = latest snapshot + later ops
+- Snapshots: \~5–8k PUTs/s at peak (5–8/s on each of \~1k owners) × 100 KB–1 MB ≈ 0.5–8 GB/s into S3; ≤ \~$3.5k/day in PUTs (691M/day × $0.005/1k)
+- Size: \~1.5M ops/s average × \~300 B ≈ 40 TB/day; DynamoDB keeps \~3 days (every idle doc has a newer snapshot); S3 keeps each doc's latest few snapshots plus one a day (version history)
+- Cost, the biggest bill: 5M two-item transactions/s ≈ 20M write units/s (transactions cost double) ≈ $2.16M/day on demand at peak, $0.65M/day at the 1.5M ops/s average ($1.25/M WRU), so reserved capacity, several times cheaper
 
-**When things fail:**
+**When things fail:** op-log write fails → nothing was acked; the owner reloads from the log and the client resends the same (client_id, seq). Owner dies before a snapshot → the new owner replays ≤ \~1,000 ops
 
-- Op-log write fails → nothing was acked; the owner reloads the doc from the log and the client resends the same (client_id, seq)
-- Owner dies before a snapshot → the new owner replays at most \~1,000 ops after the last one
-
-**Trade-off:** I chose snapshots from the owner's memory because it already holds the exact doc at a known rev, so a snapshot is one S3 PUT with no extra reads. A separate snapshot worker reading the log is better for large docs whose serialization would steal owner CPU; I'd split it out if snapshots showed up in owner p99 latency.
+**Trade-off:** I chose owner-memory snapshots because the owner holds the exact doc at a known rev: one S3 PUT, no reads. A snapshot worker reading the log is better when serializing big docs steals owner CPU; I'd split it out if snapshots hit owner p99.
 
 **In the interview:** "Each op is a conditional DynamoDB write keyed by doc and rev before I ack it; every \~1,000 ops or on idle the owner dumps the doc from memory to S3, so opening is a snapshot plus a few ops."
 
@@ -192,7 +191,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The client saves unacknowledged ops in IndexedDB, each with (client_id, seq)
 - On reconnect it sends its last rev; the server returns the ops it missed; the client transforms its pending ops against them and resends
 - The server keeps the last applied seq per client_id (after a failover, rebuilt from the snapshot's map plus later ops); a repeat is acked again, not applied. A missed op with the client's own (client_id, seq) counts as its ack
-- Long offline, within the \~3 days of op log: the server composes the missed ops into one op and the client transforms against it once. Offline longer: the client's version is saved as a copy of the doc
+- Long offline, within the \~3 days of op log: ≤ \~1,000 missed ops are composed into one op the client transforms against once; a bigger gap (\~1 op/s for 3 days ≈ 259k ops) loads the latest snapshot + later ops (DD3) and resends pending ops with their old base_rev for the server to transform. Offline longer: the client's version is saved as a copy of the doc
 - Edits can still clash in meaning (both rewrote one paragraph); OT keeps the text consistent and version history lets users restore either
 
 **When things fail:** browser data cleared before reconnecting → those edits are lost; the UI warns when edits haven't synced for a while
@@ -207,18 +206,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD6 · Access control and multi-region
 
-**Problem:** only allowed users may open or edit a doc, also when access changes mid-session; editors of one doc can be anywhere in the world
+**Problem:** only allowed users may open or edit a doc, even if access changes mid-session; a doc's editors can be worldwide
 
 **Added:** doc tokens; a home region per doc
 
-- Opening a doc (GET /docs/{id}) checks the ACL in Document service and returns a short-lived doc token with the user's role and the doc's home region; the WebSocket gateway verifies it without calling anything
-- The owner rejects ops from viewers. When access is removed, Document service finds the owner the same way the gateway does and tells it to close that connection (via the gateway's routing)
-- Each doc has a home region where its owner runs; etcd runs per region. Users far away connect to their nearest gateway, which reads the home region from the token and forwards there; their own typing still shows instantly, others' edits arrive \~100–200 ms later
+- Opening a doc checks the ACL in Document service and returns a short-lived doc token with the user's role and the doc's home region; the WebSocket gateway verifies it without calling anything
+- The owner rejects viewer ops; when access is removed, Document service finds the owner (shard map) and tells it to close that connection
+- Each doc has a home region where its owner runs; etcd runs per region. Remote users connect to their nearest gateway, which forwards to the home region in the token; their own typing still shows instantly, others' edits arrive \~100–200 ms later
 - When most editors are elsewhere, the doc's home moves there while it's idle; the old region redirects to the new home (or the client re-opens for a fresh token)
-- The op log and snapshots replicate to a second region; the owner reads doc_head.latest_rev there \~once a second and sends it as replicated_rev in acks; clients keep acked ops (in IndexedDB) until they are replicated
+- Op log and snapshots replicate async to a second region. Acks carry replicated_rev = highest rev acked ≥ \~1 s ago, checked by one sampled doc_head probe per server per second (\~1k reads/s, not a \~5M/s per-doc poll ≈ $108k/day); if lag exceeds 1 s, it is held back by the lag. Clients keep acked ops in IndexedDB until replicated
 
-**When things fail:** region loss → the doc resumes in the second region from its last replicated rev; clients resend their acked-but-unreplicated ops, and clients that had seen newer revs reload and reapply their pending ops
+**When things fail:** region loss → DNS moves clients to the second region's gateways; the new owner loads the latest replicated snapshot + ops and resumes from the last replicated rev; clients resend acked-but-unreplicated ops (those that saw newer revs reload and reapply pending ops)
 
-**Trade-off:** I chose one home region per doc because OT needs a single sequencer and local apply hides the extra \~100–200 ms for remote editors. Region-local writers merged with CRDTs also work and are better when one doc's editors are spread across continents all day; I'd switch if remote-editor latency complaints became common.
+**Trade-off:** I chose one home region per doc because OT needs a single sequencer and local apply hides the extra \~100–200 ms for remote editors. Region-local CRDT writers are better when a doc's editors span continents all day; I'd switch if remote editors often complained about latency.
 
 **In the interview:** "The doc token carries role and home region, so gateways check access without a call; each doc's sequencer runs in its home region, and clients keep acked ops until replicated_rev shows they reached the second region."

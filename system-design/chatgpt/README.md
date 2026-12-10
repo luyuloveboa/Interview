@@ -323,7 +323,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Model router: a small classifier scores how hard a prompt is and picks the small or large model. Users who chose a model explicitly keep it
 - Ties into tiers (DD3): under load, free traffic is routed down first; paid traffic keeps the large model
 - Semantic cache: embed the prompt and look for near-duplicates in a vector index; above a high similarity threshold (e.g. cosine > 0.95), return the stored answer without touching a GPU
-- Only cache prompts with no personal context (first turn, no memory, no files). The key also includes the model and system-prompt version, so a model change invalidates it
+- Only cache prompts that pass a personal-context screen (no names, locations or other personal entities; the guard's entity screen), with no memory and no files. The key also includes the model and system-prompt version, so a model change invalidates it
 - This is different from vLLM's prefix caching (DD2), which skips recomputing a shared prompt prefix but still generates the answer
 
 **Why Redis + a vector index:** sub-millisecond lookups and TTLs for freshness; the embedding model is tiny next to the LLM

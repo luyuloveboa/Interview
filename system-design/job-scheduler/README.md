@@ -1,6 +1,6 @@
 # Job Scheduler · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/8P9JtzoqrfZDMXfbX78De7 · PDF: [job-scheduler.pdf](job-scheduler.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/RFKbrpXHKZc3B8C2CjKaJT · PDF: [job-scheduler.pdf](job-scheduler.pdf)
 
 > Part 2 · Design: executions in a time-bucketed table, handed to a delayed queue, run at least once
 
@@ -19,10 +19,10 @@ Out of scope: cancelling or rescheduling jobs
 
 ### Non-functional requirements
 
-- **On time:** a job starts within \~2 s of its scheduled time
+- **On time:** a job starts within \~2 s of its scheduled time (strict cron jobs at hh:00: within \~3 s); for jittered cron jobs the scheduled time includes the jitter
 - **At least once:** every job runs even if a worker or the scheduler dies; tasks are written to be idempotent
 - **Highly available:** scheduling and execution keep working through node and zone failures
-- **Scale:** up to 10k job executions/s sustained, \~40k/s for the first \~3 s of an hour and \~23k/s for the next \~30 s (cron bursts); most run for seconds, some for minutes
+- **Scale:** up to 10k job executions/s sustained, \~73k starts in the first second of an hour and \~23k/s for the next \~30 s (cron bursts, with jitter); most run for seconds, some for minutes
 
 ### API
 
@@ -30,7 +30,7 @@ Out of scope: cancelling or rescheduling jobs
 
 - POST /jobs {task_id, schedule: {type: now | at | cron, value, timezone}, params} + Idempotency-Key → job_id
 - GET /jobs/{id} → the job, its next run and recent executions (status, attempts, last error)
-- GET /jobs?status=&from=&to=&cursor= → the user's executions (one GSI query; the cursor is its last key)
+- GET /jobs?status=&from=&to=&cursor= → the user's executions (10 GSI shards read in parallel, merged by scheduled_time; the cursor holds the last key per shard)
 
 **Below the line**
 
@@ -49,7 +49,7 @@ Auth: user session; tasks are registered ahead of time by developers
 
 **Used by the deep dives**
 
-- **execution key** (DD1): PK = hour bucket (DD4: hour#shard), SK = scheduled_time#execution_id; GSIs (user_id, scheduled_time) and (job_id, scheduled_time) with status; sparse GSI of unfinished runs
+- **execution key** (DD1): PK = hour bucket (DD4: hour#shard), SK = scheduled_time#execution_id; GSIs (user_id#n, scheduled_time), n = hash(execution_id) mod 10, and (job_id, scheduled_time) with status; sparse GSI of unfinished runs
 
 ## Part 2 · Design, step by step
 
@@ -89,11 +89,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** jobs and executions are separate; executions are stored by time bucket (DynamoDB)
 
 - A job is the definition; an execution is one run, with id = hash(job_id, scheduled_time), so the same run can never be inserted twice (attribute_not_exists)
-- Creating a job is one TransactWriteItems: an idempotency item (user_id#Idempotency-Key, put only if absent), the job and its first execution; a retry returns the same job_id
-- Recurring: the next execution (cron in the job's time zone, DST included) is inserted with an idempotent put before the current one is sent, so the chain never breaks
+- Creating a job is one TransactWriteItems: idempotency item (put if absent), job, first execution; a retry returns the same job_id
+- Recurring: the next execution (cron in the job's time zone, DST included, plus the job's fixed jitter, DD4) is inserted with an idempotent put before the current one is sent
 - Executions are keyed PK = hour bucket, SK = scheduled_time#execution_id, so "due in the next 5 minutes" is a range read on one or two partitions
-- GSIs: (user_id, scheduled_time) for "my jobs" and (job_id, scheduled_time) for one job's runs, both projecting status; a sparse GSI holds only unfinished executions, for overdue checks
-- Status changes are conditional writes (only from the expected status); each SQS message carries the full key and the attempt. TTL (\~30 days) is set when a run finishes
+- GSIs (project status): (user_id#n, scheduled_time) for "my jobs", n = hash(execution_id) mod 10, so a tenant's :00 burst (\~100k inserts + \~300k status writes) spans 10 keys, not one (\~1k WCU/s cap); the API reads all 10 and merges. (job_id, scheduled_time) for one job's runs; a sparse GSI of unfinished runs
+- Status changes are conditional writes (only from the expected status); SQS messages carry the full key and the attempt. TTL \~30 days after a run finishes
 
 **When things fail:** a crash at any point leaves the next run already inserted; a run not yet sent stays pending for the next pass
 
@@ -149,18 +149,19 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD4 · Scale to 10k executions/s
 
-**Problem:** 10k executions/s sustained (\~40k/s for the first seconds of an hour): \~160k writes/s at the burst, and enough warm workers at the top of each minute and hour
+**Problem:** 10k executions/s sustained, a cron burst at every hh:00, and enough warm workers at the top of each minute and hour
 
-**Changed:** buckets split into shards, one Scheduler lease per shard range; worker pools pre-scaled from the schedule
+**Changed:** cron jitter; buckets split into shards, one Scheduler lease per shard range; an autoscaler pre-scales pools from the schedule
 
 - One hour bucket would be a hot partition, so the key becomes hour#shard (0–199), shard = hash(execution_id) mod 200 (a retried insert hits the same key); each Scheduler instance leases a range of shards and reads them in parallel
 - Workers are long-lived processes with many slots and the task code loaded, in pools per task family: 10k/s × \~5 s average ≈ 50k busy slots across a few hundred hosts
-- Burst: the Scheduler knows how many executions each pool has due in the next 5 minutes, so the autoscaler pre-scales pools just before :00 to \~40k/s × \~5 s ≈ 200k busy slots; any spill waits in SQS and shows up in a late-start metric
+- Jitter: cron jobs created with jitter_ok (the default, \~90%) get a fixed 0–30 s offset on scheduled_time. Assumed \~10M cron jobs, \~5% due at hh:00 → \~500k runs: \~450k over 30 s ≈ 15k/s, \~50k strict at :00:00, + \~8k/s baseline → second 0 wants \~73k starts, seconds 1–30 \~23k/s
+- Burst: the Scheduler sends due counts per pool (next 5 min) to the autoscaler, which pre-scales to \~45k/s × \~5 s ≈ 225k slots before :00. Second 0 drains in \~73k ÷ 45k ≈ 1.6 s + \~1 s pickup → strict jobs start by \~2.6 s (hence the \~3 s NFR); spill waits in SQS
 
-**Size:** \~4 writes per execution ≈ 40k/s sustained, \~160k/s at :00 (\~800/s per shard); with GSIs ≈ 600k WCU, so the table is on-demand
+**Size:** \~4 writes per execution ≈ 40k/s sustained, \~100k/s through the burst (\~500/s per shard); with GSIs ≈ 400k WCU, so the table is on-demand
 
 **When things fail:** a pool runs short anyway → messages wait in the queue; an oldest-message-age alarm adds capacity and the delay shows in each execution's start time
 
-**Trade-off:** I chose pre-scaling from the known due count because the schedule tells us the burst in advance and SQS buffers any shortfall for seconds. Spreading cron jobs with a 0–30 s jitter also works and is better when the hh:00 peak exceeds what we can pre-scale; I'd switch if bursts kept missing the 2 s target.
+**Trade-off:** I chose jitter plus pre-scaling from the known due count because jitter flattens \~500k runs to \~23k/s and the schedule says how many slots to warm. Pre-warming \~73k/s (\~365k slots) also works and is better if strict jobs need 2 s; I'd switch if that SLA were required.
 
-**In the interview:** "I shard each hour bucket 200 ways so current writes don't hit one partition. For the :00 burst the Scheduler knows how many jobs are due, so pools are pre-scaled just before and SQS absorbs the rest."
+**In the interview:** "I shard hour buckets 200 ways. Cron jobs get a fixed 0–30 s jitter, so the hh:00 spike becomes \~23k/s; the autoscaler pre-scales pools from the due counts and SQS absorbs the rest."
