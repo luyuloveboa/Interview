@@ -1,6 +1,6 @@
 # Flash Sale · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/WHKJ6kAmq2QAU2WooHRjYS · PDF: [flash-sale.pdf](flash-sale.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/5EHpZAmLUWBhPYm8AjHa7r · PDF: [flash-sale.pdf](flash-sale.pdf)
 
 > Part 2 · Design: a Redis free list gates reserves, Postgres unit rows guarantee no oversell, holds expire and money settles after
 
@@ -47,13 +47,13 @@ Auth: logged in to reserve and pay (session token); viewing is anonymous
 **Core**
 
 - **sale** (Postgres): sale_id PK, item_id, total_units (10k), price, starts_at, ends_at
-- **unit** (Postgres, one row per unit, created with the sale): (sale_id, unit_no) PK, status (available / held / paying / sold), holder_user_id, reservation_id, expires_at, payment_intent_id, card_fingerprint; partial UNIQUE (sale_id, holder_user_id) WHERE status ≠ available; partial UNIQUE (sale_id, card_fingerprint) WHERE status = sold
+- **unit** (Postgres, one row per unit, created with the sale): (sale_id, unit_no) PK, status (available / held / paying / releasing / sold), holder_user_id, reservation_id, expires_at, payment_intent_id (indexed), card_fingerprint; partial UNIQUE (sale_id, holder_user_id) WHERE status ≠ available; partial UNIQUE (sale_id, card_fingerprint) WHERE status = sold
 
 **Used by the deep dives**
 
 - **free list** (DD1, Redis): free:{sale} = list of available unit_nos; buyers:{sale} = hash of user id → time joined
 - **sold-out flag** (DD2): in Sale service memory, \~1 s; status JSON cached 1 s at the CDN
-- **payment intent** (DD3, at the provider): idempotency key = reservation_id
+- **payment intent** (DD3, at the provider): idempotency key = reservation_id, manual capture
 
 ## Part 2 · Design, step by step
 
@@ -117,7 +117,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** CDN for the page; admission and early reject in the existing gateway and Sale service
 
 - The item page is static at the CDN; GET /sales/{id} is cached with s-maxage = 1 s, so origin sees \~1 req/s per edge location. It carries server time; the button enables at starts_at
-- Gateway token bucket per sale on reserve: admit \~20k req/s in total (each node a local share, burst ≈ 1/50 s of it, no coordination); the rest get 429 with a jittered Retry-After of 1–3 s
+- Gateway token bucket per sale on reserve: admit \~20k req/s in total (each node takes 20k / live nodes, count from the load balancer every 10 s; burst ≈ 1/50 s; no coordination); the rest get 429 with a jittered Retry-After of 1–3 s
 - Sold out: when LPOP returns empty, the Sale service keeps a local flag for 1 s and answers 409 without calling Redis; the cached status flips to sold_out within \~1 s and clients stop
 - Expired holds return units (DD3), so the flag is rechecked every second and the button re-enables
 
@@ -139,18 +139,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** a sweeper in the Sale service, idempotent payment, webhook + reconciliation
 
-- Pay: UPDATE status held → paying WHERE reservation_id = r AND status = held AND expires_at > now(); then create a payment intent with idempotency key = reservation_id; a retry returns the same intent
-- Webhook succeeded → UPDATE unit SET status = sold, card_fingerprint WHERE reservation_id = r AND status IN (held, paying). 0 rows: same reservation already sold → duplicate; unit now has another reservation → refund right away
-- Sweeper (cron in the Sale service, every 10 s): rows past expires_at → cancel the intent at the provider first. Canceled → status = available WHERE reservation_id and status are unchanged, holder cleared, RPUSH unit_no to free:{sale}, HDEL buyer. Already succeeded → mark sold. No intent found by idempotency key (crash before create) → unpaid, release. Each run also re-adds available units missing from the list (duplicates are harmless)
-- Reconciliation (hourly): provider's succeeded payments vs sold rows; fixes lost webhooks, refunds orphans
+- Pay: create the intent first (idempotency key = reservation_id, manual capture), then UPDATE status = paying, payment_intent_id WHERE reservation_id = r AND status = held AND expires_at > now(). 0 rows (and not already paying with this intent) → void it; the client gets the secret only after the update
+- Authorized webhook: read the row by payment_intent_id, never by UPDATE row count. Sold → duplicate, ignore. No row (unit released, maybe re-reserved) → void. Else card check (DD4), capture, then status = sold WHERE status IN (paying, releasing)
+- Sweeper (Sale service cron, every 10 s), rows past expires_at: held → available (WHERE status = held). Paying → claim first: status = releasing WHERE status = paying (0 rows → someone else won), then cancel the stored intent. Canceled → available, holder cleared, RPUSH unit_no, HDEL buyer; already captured → sold. It also re-adds available units missing from the list
+- Reconciliation (hourly): provider's captures vs sold rows; fixes lost webhooks, refunds orphans
 
 **Size:** ≤ 10k holds; the sweeper reads an index on (status, expires_at): a few ms per run
 
-**When things fail:** provider down → stay paying; the sweeper retries cancel and never releases a unit it can't confirm unpaid
+**When things fail:** provider down → rows stay paying / releasing and are retried; a unit is released only after a confirmed cancel
 
 **Trade-off:** I chose a 10 s sweeper over expires_at because the index is tiny and it reuses the Sale service. Redis key expiry or a delayed queue releases closer to the second; I'd switch if the hold dropped to under a minute.
 
-**In the interview:** "A hold is a row with expires_at. A sweeper cancels the intent before releasing the unit back to Redis; webhooks flip held to sold conditionally and refund a payment that lost the race; an hourly reconciliation catches lost webhooks."
+**In the interview:** "Pay creates the intent before marking the row paying; the sweeper claims a row before canceling and releases only after the cancel; webhooks read the row by intent id, so a lost race is voided, never charged."
 
 ### Step 4 · DD4 Bots, fairness, limits
 
@@ -165,13 +165,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Reserve needs a logged-in account that existed before the sale was announced, with a verified phone; checked from the session token, no extra call
 - One unit per user: the Redis buyers set (fast path) and the partial UNIQUE on holder (guarantee)
 - Gateway rate limits per user (2 reserve req/s) and per IP (\~20/s in total, higher for known carrier NATs); excess → 429 before the token bucket, so bots don't burn shared admission
-- The succeeded webhook checks the provider's card fingerprint: a card already used in this sale (UNIQUE on sold rows) → refund, unit released
+- Card check before capture: the authorized webhook looks for a sold row in this sale with the same card fingerprint; found → void (no charge), "already bought with this card", unit released. The UNIQUE on sold rows backstops two same-card captures at once (→ refund)
 - A CAPTCHA only for flagged traffic (datacenter IPs, brand-new devices), and only if the business asks
 
-**Size:** buyers set ≤ \~10k ids ≈ 1 MB; limit counters in gateway memory: the load balancer hashes user id to one node; per IP, each node enforces 1/50 of the limit (like the token bucket's local share)
+**Size:** buyers set ≤ \~10k ids ≈ 1 MB; limit counters in gateway memory: the load balancer hashes user id to one node; per IP, each node enforces limit / live nodes (count from the load balancer, refreshed every 10 s)
 
 **When things fail:** a gateway node lost → its users rehash and their counters restart; a real user misflagged → 429s only, never a wrongly sold unit
 
-**Trade-off:** I chose account rules plus per-user and per-IP limits because they reuse the gateway and stop the cheap attacks; multi-account bots can still hold units until the card check refunds them. Bot-scoring services or invite-only lotteries are better for high-resale drops; I'd add one if most winners turn out to be linked accounts.
+**Trade-off:** I chose account rules plus per-user and per-IP limits because they reuse the gateway and stop the cheap attacks; multi-account bots can still hold units until the card check voids them. Bot-scoring services or invite-only lotteries are better for high-resale drops; I'd add one if most winners turn out to be linked accounts.
 
 **In the interview:** "Only aged, phone-verified accounts can reserve; the gateway limits per user and IP before admission, Redis plus a unique index enforce one per user, and the card fingerprint catches multi-account buyers."
