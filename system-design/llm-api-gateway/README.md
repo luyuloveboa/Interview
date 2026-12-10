@@ -1,6 +1,6 @@
 # LLM API Gateway · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/XNQzB26jVNtHBFio4LfL3D · PDF: [llm-api-gateway.pdf](llm-api-gateway.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/VKNYYbjJvYzh365vyQexDF · PDF: [llm-api-gateway.pdf](llm-api-gateway.pdf)
 
 > Part 2 · Design: cached key checks, token-based limits with reserve-and-settle, exact usage metering through Kafka
 
@@ -110,14 +110,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Rate limit store (Redis Cluster per region): token buckets per key, reserve then settle
 
-- One Lua script per request: take 1 from the key's rpm bucket and reserve the estimated tokens from its tpm bucket; over either → 429 with Retry-After
-- Estimate = prompt tokens + max_tokens (4k when omitted). Settle at the end: add (reserved − actual) back; the bucket may go briefly negative. A crashed Gateway never settles; the bucket refills within a minute
-- Regions: each region gets a share of the key's limit by recent traffic, rebalanced every minute
+- One Lua script per request: take 1 from the rpm bucket and reserve the estimate from the tpm bucket; over either → 429 with Retry-After
+- Estimate = prompt + max_tokens (4k if omitted). Settle adds back (reserved − actual), capped at bucket capacity; sent once, never retried (a lost settle only under-admits until refill, ≤ 1 min). A retry before the first token settles the failed attempt first. A crashed Gateway never settles; the bucket refills within a minute
+- Regions: each gets ≥ 10% of the key's limit (≥ 10 rpm / 1,000 tpm) so an idle region can still start; the other 70% (3 regions) splits by recent traffic, rebalanced every minute
 - Monthly budgets: a scheduled job writes month-to-date spend per key to Redis every \~30 s (DD3), read by the same script; overshoot ≤ \~1 min of spend
 
 **Size:** \~100k script calls/s at peak (reserve + settle), spread by {key_hash} over \~10 shards per region
 
-**When things fail:** a Redis shard down → its replica takes over in seconds; meanwhile Gateways fail open with a local bucket: loose briefly, never an outage
+**When things fail:** a Redis shard down → its replica takes over in seconds; meanwhile each Gateway fails open with a local bucket of limit × 2 ÷ Gateways (fractional refill, burst 1), so the fleet stays near 2× the limit (100k tpm, 300 Gateways → \~667 tpm each)
 
 **Trade-off:** I chose reserve-then-settle because it's one Lua call each way, a key can't exceed its limit beyond a small, brief overshoot, and corrects to actual usage. Charging only actual tokens after the reply is simpler and better when limits are loose; I'd switch if clients complained that reserving max_tokens cuts their concurrency.
 
@@ -134,7 +134,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Kafka usage topic; Usage DB (ClickHouse) consuming Kafka directly; daily reconciliation
 
 - Before calling the backend, the Gateway appends a `started` event (request_id, key, backend) to a local fsynced spool, produced to Kafka async (acks=all). At stream end (or disconnect/cancel), a `usage` event carries the backend's token counts
-- ClickHouse reads the topic with its Kafka engine into a ReplacingMergeTree keyed by (request_id, type, attempt), so replays collapse. A failover retry is a new attempt; only the serving attempt emits `usage`
+- A Kafka engine table + materialized view feed a ReplacingMergeTree keyed by (request_id, type, attempt), so replays collapse; invoices read `usage` rows with FINAL, never `started`. A failover retry is a new attempt; only the serving attempt emits `usage`
 - A materialized view keeps per-(org, key, model, minute) rollups for dashboards (\~1 min behind); a scheduled job pushes month-to-date spend to Redis every \~30 s (DD2)
 - Daily reconciliation by request_id (sent to providers as metadata) against our model servers' logs and providers' usage exports: a `started` with no `usage` (Gateway crashed mid-stream) gets its usage event written from the backend record; only cases with no backend record, or backend records with no `started`, are flagged, never guessed
 
@@ -159,10 +159,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Each alias (e.g. "large-latest") maps to ordered backends with weights; config lives in Postgres and reaches Gateways through the same change log as keys (DD1). Failover only picks a backend the org allows (data residency, zero retention)
 - Per backend, the Gateway tracks error rate, time to first token and open streams; over a threshold → circuit open \~30 s, traffic shifts to the next backend
 - Retries only before the first token is sent: after that the stream ends with an error event and the client decides
-- Concurrency caps protect our GPU pools: each Gateway holds a share of a backend's cap, rebalanced every few seconds by its traffic; when full, the next allowed backend, else 429 (overloaded) rather than queueing
+- Concurrency caps protect our GPU pools: every \~2 s each Gateway reports its open streams per backend to the Rate limit store (hash, TTL \~10 s), reads the total and sets share = own + (cap − total) ÷ Gateways, min 1 (cap 10,000, 300 Gateways → \~33 each). Full → next allowed backend, else 429 (overloaded), never queueing. Redis down → keep the last shares
+- Route config rejects caps under \~10 per Gateway (\~3,000): min 1 could admit \~300 streams against a cap of 20
 
 **When things fail:** all allowed backends for a model down → fast 503 with Retry-After; other models are unaffected
 
-**Trade-off:** I chose per-Gateway shares of each cap because it's a local counter with no extra call, and a few seconds of imbalance is harmless at caps of thousands (tens per Gateway). A shared Redis semaphore with leases is exact and better for small caps (under \~10 per Gateway); I'd switch if such backends were left idle or overloaded.
+**Trade-off:** I chose per-Gateway shares because admission is a local counter, and seconds of imbalance are harmless at caps of thousands. A Redis semaphore with leases (renewed \~10 s, expiring \~30 s; on Redis loss a local max(1, cap ÷ Gateways), else 429) is exact and better for small caps; I'd switch if we had to serve pools capped under \~3,000.
 
 **In the interview:** "Each alias maps to ordered backends behind circuit breakers; I retry only before the first token, and each Gateway holds a share of every backend's concurrency cap and returns 429 when all allowed ones are full."
