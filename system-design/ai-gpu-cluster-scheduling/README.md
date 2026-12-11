@@ -1,6 +1,6 @@
 # GPU Cluster Scheduling + Checkpointing · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/XqbWeUMRp1aAVNeJoxgsxa · PDF: [ai-gpu-cluster-scheduling.pdf](ai-gpu-cluster-scheduling.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/R5cWb8pKUX57t5f6u14rzU · PDF: [ai-gpu-cluster-scheduling.pdf](ai-gpu-cluster-scheduling.pdf)
 
 > Part 2 · Design: a gang scheduler places whole jobs on topology-close GPUs, health agents report to it and it restarts failed runs on spare nodes in minutes, async sharded checkpoints keep lost work small, and quotas with preemption share the cluster
 
@@ -163,7 +163,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Priority classes: production pretraining > research > opportunistic; within a class, teams are ordered by weighted fair share of recent usage
 - Preemption order: lowest priority first, then borrowed jobs, then the fewest GPUs, so a 2,000-node gang is almost never the victim
 - Graceful: victims get SIGTERM with a grace period sized to their upload (\~2–3 min for the largest), finish a checkpoint to object storage (they'll restart on other nodes, so NVMe doesn't follow) and requeue with their place
-- Big jobs: their wait is bounded by reservations (DD1), max_runtime per queue, above its longest run (production pretraining 60 days, research 7, opportunistic 1; at the cap a job is checkpointed and requeued, never killed mid-step) and reclaiming borrowed GPUs within a few minutes (the victim's grace period); admins pin reservations for flagship runs
+- Big jobs: their wait is bounded by reservations (DD1), max_runtime per queue, above its longest run (production pretraining 60 days, research 7, opportunistic 1; at the cap a job is checkpointed and requeued behind waiting jobs, never killed mid-step; only preemption victims keep their place) and reclaiming borrowed GPUs within a few minutes (the victim's grace period); admins pin reservations for flagship runs
 
 **Trade-off:** I chose a fixed order (priority, borrowed, fewest GPUs) because it is predictable, easy to explain to teams, and spares big gangs (\~100k GPU-minutes per restart). Cost-based victim selection (GPUs × drain + restart + requeue) also works and is better with many mid-size jobs; I'd switch if preemption waste exceeds \~2% of cluster hours.
 

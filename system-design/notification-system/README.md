@@ -1,6 +1,6 @@
 # Notification System · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/MUiGSsJrrxgMdJu5S2VuFF · PDF: [notification-system.pdf](notification-system.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/TivvnRzNYSicQh7iaFNjqA · PDF: [notification-system.pdf](notification-system.pdf)
 
 > Part 2 · Design: accept once, queue per channel, workers that retry and fail over, preferences checked before enqueue, bulk in its own lane
 
@@ -43,7 +43,7 @@ Auth: mTLS between services; each sending service has a quota
 
 **Core**
 
-- **notification** (Notification DB, Cassandra): (notification_id, channel) PK, user_id, sender, category, template_id + params, status (missing = queued / sent / failed / suppressed), attempts, send_at, expires_at; TTL 30 days; only workers write status and attempts
+- **notification** (Notification DB, Cassandra): (notification_id, channel) PK, user_id, sender, category, template_id + params, status (missing = queued / sent / failed / suppressed / cancelled), attempts, send_at, expires_at; TTL 30 days; only workers write status and attempts
 - **preferences**: user_id PK, (category, channel) → on / off, timezone, quiet hours
 - **device**: (user_id, device_id) → platform, token, last_seen · **template**: (template_id, channel, locale) → body
 - **inbox** (in-app): (user_id, created_at) → notification_id, read
@@ -51,7 +51,7 @@ Auth: mTLS between services; each sending service has a quota
 **Used by the deep dives**
 
 - **notification_id** (DD1) = hash(sender, idempotency_key) · **send claim** (Redis): id:channel → sending / sent
-- **scheduled** (Notification DB): (minute bucket, shard) → notification ids, used by produce retry (DD1), send_at, quiet hours, digests (DD3)
+- **scheduled** (Notification DB): (minute bucket, shard) → notification ids, used by send_at, quiet hours, digests (DD3)
 - **campaign + chunk** (DD4): campaign_id, status, chunk_n → user-id range, done
 
 ## Part 2 · Design, step by step
@@ -92,7 +92,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Kafka (one topic per channel), Channel workers, Redis
 
 - Accept: notification_id = hash(sender, idempotency_key); upsert one row per channel, every column except status and attempts (missing status = queued), produce one message per channel keyed by user_id → 202. A retry rewrites the same rows without touching status and produces again; the send claim drops the duplicate
-- With the row, write a (now + 1 min) entry in the scheduled table; the service's producer ack callback deletes it on Kafka ack. The minute poller re-produces only rows whose due_at has passed, so an in-flight produce (acked in seconds) is never re-produced
+- 202 only after the Kafka ack: a failed produce or a crash returns no 202 and the caller retries with the same key. Only future send_at rows go in the scheduled table for the minute poller. Cost: a caller that gives up leaves a queued row unsent
 - Workers per topic (push-apns, push-fcm, SMS, email, in-app) consume, render, send and set status; each scales on its own topic's lag
 - Kafka is at-least-once, so before sending a worker SETs claim id:channel = sending NX EX 1 min, then sent EX 24h. A copy that sees sent is skipped; one that sees sending goes to a 30 s retry topic
 - Push uses apns-collapse-id / FCM message id = notification_id, so a duplicate that slips through is collapsed on the device
@@ -163,15 +163,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** campaign fan-out in Notification service; topics per channel × lane (critical, normal, bulk); a worker pool per lane
 
-- A campaign row is split into \~1,000 chunks of 100k user ids (segment file from the segment service); fan-out instances claim chunks, run the DD3 checks per user and produce to the bulk topics
+- A campaign is split into \~1,000 chunks of 100k user ids; fan-out instances claim chunks, run the DD3 checks per user and produce to the bulk topics
 - Each chunk keeps its own cursor, so a crash resumes mid-chunk; notification_id = hash(campaign_id, user_id), and its upsert leaves status alone, so a re-run chunk never double-sends
-- Lanes: critical (OTP, security), normal (transactional), bulk (campaigns). Separate consumer pools, so bulk backlog never queues in front of an OTP
+- Lanes: critical (OTP, security), normal (transactional), bulk (campaigns). Separate pools, so bulk never queues ahead of an OTP
 - Bulk gets at most \~50% of each provider's token bucket and a total cap (e.g. 50k/s), leaving headroom for the other lanes
-- Cancel sets status = cancelled (fan-out stops at the next batch) and adds the campaign id to a Redis set cancelled:campaigns (TTL 7 days). Workers check it (locally cached, 1-min TTL) after claiming, before sending; on a hit they mark the row cancelled and drop it
+- Cancel sets campaign status = cancelled (fan-out stops) and adds its id to a Redis set (TTL 7 days). Bulk messages carry campaign_id; workers check the set (1-min local cache) before sending and mark hits cancelled
 
-**Size:** 100M pushes at 50k/s ≈ 35 min; 100M rows × \~500 B ≈ 50 GB in Cassandra
+**Size:** 100M pushes at 50k/s ≈ 35 min; 100M rows × \~500 B ≈ 50 GB
 
-**When things fail:** a fan-out instance dies → its chunk's claim expires and another resumes from the cursor; a provider slows → only the bulk lane backs up
+**When things fail:** a fan-out instance dies → its chunk's claim expires and another resumes from the cursor; a provider slows → only the bulk lane backs up; cancel takes effect within \~1 min, so up to \~3M sends may still go out
 
 **Trade-off:** I chose separate topics and worker pools per lane because isolation is guaranteed and easy to reason about. One shared topic with weighted fair consumption uses capacity better when bulk is rare; I'd switch if idle lane pools became costly.
 

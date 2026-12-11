@@ -1,6 +1,6 @@
 # Content Moderation Pipeline · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/GzCng2CD7U9P3oqLJW5wXp · PDF: [ai-content-moderation.pdf](ai-content-moderation.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/WAA7FWhWonbPHHZ4z6x2W4 · PDF: [ai-content-moderation.pdf](ai-content-moderation.pdf)
 
 > Part 2 · Design: cheap hash and rule checks block known-bad content before it posts; an async classifier ensemble scores everything else; a decision engine auto-acts on confident cases and sends the rest to human review ordered by expected harm; every decision is logged and appealable
 
@@ -44,7 +44,7 @@ Auth: internal service credentials; reviewers by SSO with role-based access to s
 
 **Core**
 
-- **item**: item_id, author, type, text, media (+ perceptual hashes), surface, visibility (held / visible / limited / removed), reach so far, latest scores (written by the Decision engine)
+- **item**: item_id, author, type, text, media (+ perceptual hashes), surface, visibility (held / visible / limited / removed), reach so far, latest scores (kept by the Decision engine)
 - **policy**: policy_id, version, severity, thresholds per region and surface
 - **decision**: decision_id, item_id, policy@version, source (hash, model@version + score, reviewer), action, time
 
@@ -114,10 +114,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** a Decision engine with per-policy thresholds, and a human review queue ordered by expected harm
 
-- Thresholds per policy, region and surface: above a high-precision threshold → act automatically (remove, limit reach, age-gate, warning screen); middle band → human review; below → no action. Set from stratified labelled samples to hit a precision target (e.g. 95–99%) and, for severe policies, a recall target; recalibrated after every model change
-- Enforcement: each action carries the item's visibility (visible / limited / removed); the Post service stores it on the item row; feed and ranking read it (limited = followers only, never recommended)
+- Thresholds per policy, region and surface: above a high-precision threshold → act automatically (remove, limit reach, age-gate, warning screen); middle band → human review; below → no action. Set from labelled samples to a precision target (e.g. 95–99%), plus a recall target for severe policies; recalibrated per model change
+- Enforcement: each action carries the item's visibility (visible / limited / removed); the Post service stores it on the item row; feed and ranking read it (limited = followers only, never recommended); items created limited during lag that score clean get a visible action
 - Priority: expected harm = P(violation) × severity × predicted reach, so a violent post going viral outranks a mild one with three views
-- Routing by language, policy and clearance (child safety needs specialists); graphic media blurred until clicked; exposure caps and rotation per shift
+- Routing by language, policy and clearance; graphic media blurred until clicked; exposure caps per shift
 - Quality: a sample is double-reviewed, disagreement tracked per policy and reviewer; labels feed retraining
 - Size: \~2M reviews/day × \~30 s ≈ 17k reviewer-hours/day ≈ \~2.8k reviewer-days/day at \~6 productive hours (\~4k people for 7-day coverage)
 

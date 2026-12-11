@@ -1,6 +1,6 @@
 # Metrics Monitoring · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/9xtcpEfnipKyJWj5XV2kre · PDF: [metrics-monitoring.pdf](metrics-monitoring.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/Hd3dt5kFdfaYCfaZ7p3Xr4 · PDF: [metrics-monitoring.pdf](metrics-monitoring.pdf)
 
 > Part 2 · Design: Kafka buffers ingest; recent data from the TSDB, long ranges from S3 rollups
 
@@ -102,7 +102,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Agents batch \~5 s of points, compress, retry (disk buffer)
 - Ingestion checks the API key, validates, rate-limits per tenant, produces to Kafka, answers 202 once in-sync replicas have it (acks=all, RF 3 across zones)
 - Partitioned by series_id (hash of name + sorted labels), so each series stays in order
-- Cardinality (a user_id label → millions of series): agents are routed by host hash to one Ingestion instance, which caps each tenant's new series/s (not in its recently-seen cache) at ceil(tenant's global cap ÷ instance count), the count re-read from service discovery every \~30 s. A starting instance takes no traffic until its cache is warmed from a TSDB snapshot of active series (no unguarded warm-up). The TSDB drops series over a tenant's active-series limit, counted in a refused-series metric
+- Cardinality (a user_id label → millions of series): agents are routed by host hash to one Ingestion instance, which caps each tenant's new series/s (not in its recently-seen cache) at ceil(tenant's global cap ÷ instance count), the count re-read from service discovery every \~30 s. Every instance warms from the full active-series snapshot (\~50M × 8 B ≈ 400 MB), so a rerouted host never looks new. The TSDB drops series over a tenant's active-series limit, counted in a refused-series metric
 
 **Size:** \~250 MB/s (5M × \~50 bytes) → a few hundred partitions; 24 h retained ≈ 21.6 TB, \~65 TB with RF 3
 
@@ -224,9 +224,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** alert_state rows in Rule DB act as the outbox; a Notifier polls, claims → sends → marks
 
 - Every state change (firing / resolved) is written with notified_at NULL in the same row (DD4): one write
-- Notifiers poll for rows with notified_at NULL and claim one with a conditional UPDATE (set claimed_at where notified_at is NULL and claimed_at is empty or > \~30 s old), noting last_change, so one Notifier sends it
-- It sends every event between notified_event and the current state, in order: a firing that resolved before any send (or during a \~30 s claim timeout) still pages, then resolves; a new episode first resolves the old one
-- Each send uses the provider's idempotency key (PagerDuty dedup_key = rule + label set + episode + event); then set notified_at, notified_event WHERE last_change = :claimed, so a newer change stays unsent. A crash before the mark → the claim ages out, another Notifier resends; PagerDuty dedups, email / Slack may rarely duplicate
+- Notifiers poll for rows with notified_at NULL and claim one with a conditional UPDATE (claimed_at empty or > \~30 s old), noting last_change, so one Notifier sends it
+- It sends every event between notified_event and the current state, in order: a firing that resolved before any send still pages, then resolves; a new episode first resolves the old one
+- Each send has an idempotency key (PagerDuty dedup_key = rule + label set + episode + event); the mark always sets notified_event and clears claimed_at, and sets notified_at only if last_change = :claimed (a newer change is claimable at once). Crash before the mark → claim ages out, another Notifier resends (PagerDuty dedups; email / Slack may rarely duplicate)
 - Grouping: a rule's first alert goes out at once; more within \~30 s are batched into one follow-up ("api p99 high on 47 hosts")
 - Reminders, silences, per-channel rate limits, fallback channels; all from Rule DB
 

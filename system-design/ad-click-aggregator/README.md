@@ -1,6 +1,6 @@
 # Ad Click Aggregator · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/6C1bQ17kPar3PToizzsqcf · PDF: [ad-click-aggregator.pdf](ad-click-aggregator.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/KuxTGgrP8KLoWnYBUAdj2C · PDF: [ad-click-aggregator.pdf](ad-click-aggregator.pdf)
 
 > Part 2 · Design: clicks stream through Kafka into per-minute counts; an hourly batch keeps them exact
 
@@ -21,7 +21,7 @@ Out of scope: ad targeting, ad serving, cross-device tracking, integration with 
 - **Fast queries:** an advertiser's metrics query answers in < 1 s
 - **Fresh:** a click shows up in metrics within \~1 minute
 - **Accurate and fault tolerant:** none is counted twice and a click Kafka acknowledged is never lost; one Kafka can't take goes to S3 and is still billed (advertisers are billed on these counts)
-- **Fast redirect:** logging adds only a few milliseconds before the user reaches the advertiser's site
+- **Fast redirect:** logging adds only a few milliseconds before the user reaches the advertiser's site (during a Kafka failover or outage: up to \~150 ms)
 
 ### API
 

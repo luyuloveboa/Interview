@@ -1,6 +1,6 @@
 # YouTube Top K · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/N4AqDTb8Eyd7aLHqqBXNPz · PDF: [youtube-top-k.pdf](youtube-top-k.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/XTDiHV786AFyUvwKnLt4gA · PDF: [youtube-top-k.pdf](youtube-top-k.pdf)
 
 > Part 2 · Design: an exactly-once Flink job counts views per video and window; per-task top-1000 heaps merge into precomputed lists served from Redis
 
@@ -97,7 +97,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a worker dies → the job restores the last checkpoint (a few minutes, ≤ 30 s of views replayed); as_of shows the delay
 
-**Trade-off:** I chose Flink keyed state with checkpoints because offsets and counts are snapshotted together, giving exactly-once without a transactional store, and pre-aggregation absorbs hot videos. Sharded Postgres or Cassandra counters also work and are better when counts must be queried ad hoc; I'd switch below \~50k views/s, where one database keeps up.
+**Trade-off:** I chose Flink keyed state with checkpoints because offsets and counts are snapshotted together, giving exactly-once without a transactional store, and pre-aggregation absorbs hot videos. Sharded Postgres or Cassandra counters also work and are better when counts must be queried ad hoc; I'd switch below \~10k views/s, where one database plus DD2's CDC feed keeps up.
 
 **In the interview:** "Flink keyed by video_id puts every video's count in one task, with 1-second pre-aggregation for viral videos. Checkpoints store counts and Kafka offsets together, so after a crash I replay from the offsets and count each view once."
 
@@ -118,7 +118,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** the merger or job is down → Redis keeps serving the last list, and as_of shows its age
 
-**Trade-off:** I chose per-task heaps and one merger because at \~1M count changes/s the source of truth is Flink checkpointed state, not Postgres; a publish is one \~16 KB SET, a read one GET. Lower-rate alternative, the settled shape below \~10k count changes/s: Postgres holds counts as SoT, CDC streams each change into a per-window ZSET with version-guarded ZADD, a query is one ZREVRANGE.
+**Trade-off:** I chose per-task heaps and one merger because at \~1M count changes/s the source of truth is Flink checkpointed state, not Postgres; a publish is one \~16 KB SET, a read one GET. Lower-rate alternative, the settled shape below \~10k views/s (DD1's switch point): Postgres holds counts as SoT, CDC streams each change into a per-window ZSET with version-guarded ZADD, a query is one ZREVRANGE.
 
 **In the interview:** "Each task keeps an exact top-1,000 heap; the global top 1,000 must be in their union. On each checkpoint one merger combines 128 heaps and SETs the list in Redis, so a query is one GET."
 
@@ -154,7 +154,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** closed windows stay in state through a grace period; repair is restore and replay from Kafka
 
 - Allowed lateness: a closed window's counts and heaps stay in state for 24 h (hours) or 3 days (days and months). A late view updates them, its task re-emits that window's heap at the next barrier, and the merger SETs the window's key again (and the latest copy if it's the current one)
-- When the grace timers fire, each task sends a final marker and drops the window. Once all 128 markers arrive, or 10 min after the grace timer, the merger SETs the window's key with final = true and, in the same MULTI, the :latest copy if it holds this window. A missing task adds nothing (its heap went out at its last barrier). Later views count in all-time only (late share assumed ≪ 0.1%)
+- When the grace timers fire, each task sends a final marker with its last heap and drops the window. When the checkpoint holding all 128 markers completes, the merger SETs final = true (same MULTI: :latest if it holds this window) and ignores later emits for it. A missing marker means the job is restoring and will resend. Later views count in all-time only (late share assumed ≪ 0.1%)
 - Extra state: 24 × \~5 GB + 3 × \~16 GB + last month's \~48 GB ≈ 220 GB; \~350 GB in RocksDB in all (\~3 GB per task)
 - Repair: a counting bug → fix it, restart from a savepoint taken before the bug (daily, kept 7 days), replay Kafka (7-day retention); lists are republished from state, never patched by hand
 

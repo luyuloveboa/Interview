@@ -1,6 +1,6 @@
 # AI Agent Platform · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/9ufeoCA6TX4YKK3MzwpzsC · PDF: [ai-agent-platform.pdf](ai-agent-platform.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/M4yExr46YK93b8jzfhDVyJ · PDF: [ai-agent-platform.pdf](ai-agent-platform.pdf)
 
 > Part 2 · Design: stateless workers drive each run from a durable event log, tool calls carry idempotency keys and wait for approvals without holding a worker, and context is kept small and cache-friendly
 
@@ -118,8 +118,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** a Tool gateway every tool call goes through: idempotency, permissions, risk policy
 
 - The worker appends tool_call_started with key = hash(run_id, step, call index), then tool_call_result; the conditional append of tool_call_started already fences a stale worker. On replay, started without a result is the danger case
-- Keyed tools get the key (Idempotency-Key header) and dedup on it; like read-only ones they are just retried. Once tool_call_result is in the log, a retry returns it without re-running; sandboxes keep no state across calls. Others: ask the status endpoint if any, else record unknown: risky → a human, else the model sees "outcome unknown"
-- Permissions: short-lived credentials scoped to the run's tools; code runs in a Firecracker sandbox, released while the run waits
+- Keyed tools get the key (Idempotency-Key header) and dedup on it; like read-only ones they are just retried. Once tool_call_result is in the log, a retry returns it without re-running; a sandbox call starts fresh from the run's last snapshot. Others: ask the status endpoint if any, else record unknown: risky → a human, else the model sees "outcome unknown"
+- Permissions: short-lived credentials scoped to the run's tools; code runs in a fresh Firecracker sandbox per call
 - Approvals: risky by tool, or any send/pay/delete after untrusted web content entered the context (the prompt-injection defense). The worker appends approval_requested with an argument hash and releases its lease; first of approve, deny or \~24 h timeout (sweeper) wins; only the tenant's approvers decide
 - **When things fail:** a tool times out → keyed: retry; not keyed: check status or ask; never a silent repeat
 

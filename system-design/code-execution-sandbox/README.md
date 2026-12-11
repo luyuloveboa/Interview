@@ -1,6 +1,6 @@
 # Code Execution Sandbox · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/HXYskHVzea32BeggVYtqAw · PDF: [code-execution-sandbox.pdf](code-execution-sandbox.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/D3T5AeHbhpSDyALQG3zqch · PDF: [code-execution-sandbox.pdf](code-execution-sandbox.pdf)
 
 > Part 2 · Design: Firecracker microVMs from a warm pool, sticky sessions, hard limits on everything
 
@@ -129,23 +129,23 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD3 · Send each call to its session's VM
 
-**Problem:** every call must reach its session's VM, hosts must fill evenly, retries must not run code twice, a lost host must be handled cleanly
+**Problem:** every call must reach its session's VM, hosts must fill evenly, retries must not run code twice
 
 **Added:** Session store (Postgres); placement and routing as functions inside the Execution API
 
-- Placement: hosts heartbeat capacity and warm VMs into the host table. On create, pick two random hosts with a warm VM of that key, take the less loaded; the agent claims a VM atomically (fails → another pair)
+- Placement: on create, pick two random hosts with a warm VM of that key (from heartbeats), take the less loaded; the agent claims a VM atomically (fails → another pair)
 - Routing: session_id → (host, vm) never changes, so API servers cache it
-- Idempotent exec: INSERT (session_id, exec_id) ON CONFLICT DO NOTHING before running (synchronous_commit on, so a failover can't lose it); an existing row returns its result or status
-- Stuck rows: the agent renews lease_until every \~10 s; an API sweeper re-drives expired rows. Queued → resend. Running → ask the guest (it keeps its own exec record): result → write it; never started → run; can't tell → unknown, never re-run; VM gone → failed
+- Idempotent exec: INSERT (session_id, exec_id) ON CONFLICT DO NOTHING before running (sync commit, so failover can't lose it); an existing row returns its result or status
+- Stuck rows: the agent renews lease_until every \~10 s; a sweeper claims an expired row (UPDATE … WHERE lease_until < now()) and re-drives it. The guest refuses an exec_id it has seen, so resends are safe. Queued → resend. Running → ask the guest: result → write it; still running → renew, wait; never started → run; can't tell → unknown; VM gone → failed
 - One exec at a time per session (next queued, or 409); idle \~10 min → destroyed; 24 h cap
 
-**Size:** CPU 5k execs/s × \~2 s ≈ 10k vCPUs ≈ \~100 hosts of 96 cores; memory 100k sessions × \~0.5–1 GB ≈ 50–100 TB ≈ \~200 hosts of 512 GB, so \~200; Postgres \~10k writes/s, by-day partitions, one primary + sync standby (\~1 ms/write)
+**Size:** CPU 5k execs/s × \~2 s ≈ 10k vCPUs ≈ \~100 hosts of 96 cores; memory 100k sessions × \~0.5–1 GB ≈ 50–100 TB ≈ \~200 hosts of 512 GB; Postgres \~10k writes/s, by-day partitions, one primary + sync standby (\~1 ms/write)
 
 **Trade-off:** I chose placement inside the API and a Postgres row per exec because hosts are few (\~200), routes are immutable and Postgres is already there. A separate scheduler is better for bin-packing many resource types; I'd add one past \~1k hosts or for GPUs.
 
-**When things fail:** host lost → its sessions are marked gone ("session lost"). Postgres failover (\~30 s) → clients retry with the same exec_id; the standby has every row, so nothing runs twice
+**When things fail:** host lost → its sessions return "session lost". Postgres failover (\~30 s) → clients retry with the same exec_id; the standby has every row. Standby lost → execs pause until it's swapped
 
-**In the interview:** "Placement is just a function in the API: two random warm hosts, take the less loaded. Each exec_id gets a synchronously replicated row with a lease, so retries and a sweeper reuse that row and code never runs twice."
+**In the interview:** "Session → host never changes, so API servers cache the route; placement picks the less loaded of two random warm hosts. Each exec_id gets a synchronously replicated row with a lease, so retries never run code twice."
 
 ### Step 4 · DD4 Abuse and noisy neighbors
 

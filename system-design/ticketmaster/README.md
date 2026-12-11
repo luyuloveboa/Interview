@@ -1,6 +1,6 @@
 # Ticketmaster · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/1Ja9eFY1qk4bqm4XvpF1xX · PDF: [ticketmaster.pdf](ticketmaster.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/GWDstpPFBUaSnMkbEG6Pgy · PDF: [ticketmaster.pdf](ticketmaster.pdf)
 
 > Part 2 · Design: browse and search favor availability; booking favors consistency
 

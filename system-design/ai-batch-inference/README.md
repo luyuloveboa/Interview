@@ -1,6 +1,6 @@
 # Batch Inference API · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/MVpJZjwE4FtZoqRst5VFqU · PDF: [ai-batch-inference.pdf](ai-batch-inference.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/49kLUJyVrcrACBM3zwxhvr · PDF: [ai-batch-inference.pdf](ai-batch-inference.pdf)
 
 > Part 2 · Design: batches are split into durable shards that workers lease; they run on the online fleet's spare capacity at low priority, ordered by deadline, and every request's result is recorded and billed exactly once
 
@@ -130,7 +130,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** workers claim shards earliest-deadline-first from the claim GSI; a backlog-due alert and autoscale rule adds capacity hours ahead
 
-- Order: the claim Query returns open shards sorted by deadline (with equal 24 h windows, oldest batch first); a worker picks at random among the first \~20 to avoid racing; a per-tenant leased-shard counter, checked and incremented in the claim transaction, keeps one huge batch from taking every worker; closing a shard decrements it in the same transaction, and taking over an expired lease keeps its slot (no increment), so a dead worker never leaks one
+- Order: the claim Query returns open shards sorted by deadline (with equal 24 h windows, oldest batch first); a worker picks at random among the first \~20 to avoid racing; a per-tenant leased-shard counter, checked and incremented in the claim transaction, keeps one huge batch from taking every worker; closing a leased shard decrements it in the same transaction (condition: prior status = leased; open shards closed by cancel/expiry don't touch it), and taking over an expired lease keeps its slot (no increment), so a dead worker never leaks one
 - Backlog due: a metric of estimated tokens due in the next \~6 h (deadline minus a \~30 min finalization margin) vs recent batch throughput; when it projects a miss, an autoscale rule adds reserved batch replicas and an alert pages
 - Prefix grouping: requests sharing a long prefix are in the same shard; workers route by prefix hash to one replica, so its KV cache is computed once and reused
 - Expiry: at 24 h unfinished requests become expired, not charged (DD4)

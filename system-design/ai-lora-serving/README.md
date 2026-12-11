@@ -1,6 +1,6 @@
 # Fine-tuning + LoRA Serving · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/MCF6PNMfvSFYyrZEqpdc2r · PDF: [ai-lora-serving.pdf](ai-lora-serving.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/5LjDVR8Qafs8AujFxvwoA4 · PDF: [ai-lora-serving.pdf](ai-lora-serving.pdf)
 
 > Part 2 · Design: tenants train LoRA adapters on a shared, preemptible GPU pool; thousands of adapters are served from shared base-model replicas, batched together, with adapter-aware routing and tiered adapter caches
 
@@ -155,7 +155,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** an async validation step in the Fine-tune API before any GPU time; per-tenant encryption and ownership checks on every path
 
 - Validation (a background task in the Fine-tune API): on upload, schema and role checks, duplicates, a PII and safety scan; on job creation, token counts against the base model's context and a cost and time estimate. Failures return row-level errors and are recorded on the job; nothing is queued unchecked
-- Encryption: each tenant's datasets, checkpoints and adapters use that tenant's KMS key; replicas get short-lived data keys through per-tenant grants. Deleting an adapter purges its object and cached copies (GPU, RAM). Deleting a tenant: mark its models deleted (Router cache invalidated), evict them from every replica's GPU and RAM and wait for all acks, then destroy its key (crypto-shredding)
+- Encryption: each tenant's datasets, checkpoints and adapters use that tenant's KMS key; replicas get short-lived data keys through per-tenant grants. Deleting an adapter purges it from S3, GPU and RAM. Deleting a tenant: mark its models deleted (Router cache dropped), evict them and its cached data keys from every replica; once live replicas ack (a late one is restarted, wiping memory), destroy its key (crypto-shredding)
 - Ownership: model id → tenant in the Job DB, cached in the Router; the Router checks the caller owns the model, and the replica checks the adapter's tenant tag again
 - Training sandboxes: own container, no internet, only its dataset and its tenant's S3 prefix
 

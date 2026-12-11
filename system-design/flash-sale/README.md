@@ -1,6 +1,6 @@
 # Flash Sale · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/5EHpZAmLUWBhPYm8AjHa7r · PDF: [flash-sale.pdf](flash-sale.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/E58tXsaHtmBJBPrire8kMg · PDF: [flash-sale.pdf](flash-sale.pdf)
 
 > Part 2 · Design: a Redis free list gates reserves, Postgres unit rows guarantee no oversell, holds expire and money settles after
 
@@ -100,7 +100,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** Lua \~1 ms + row update \~5 ms ≈ 10 ms per winner; one Redis shard runs \~100k scripts/s; free list = 10k ints
 
-**When things fail:** Redis down → reserve returns 503 (fail closed) and a replica is promoted; list and buyers set are rebuilt from rows. Sale service crashes after a pop → the DD3 sweeper re-adds the unit within 10 s
+**When things fail:** Redis down → reserve returns 503 (fail closed) and a replica is promoted; list and buyers hash are rebuilt from rows. Sale service crashes after a pop → the DD3 sweeper re-adds the unit within 10 s
 
 **Trade-off:** I chose a Redis list + conditional row update because the gate is O(1) in memory and Postgres still guards every unit. Postgres alone with FOR UPDATE SKIP LOCKED on unit rows also works and is better for small sales (≤ \~5k req/s); I'd use it when no Redis is available.
 
@@ -140,11 +140,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** a sweeper in the Sale service, idempotent payment, webhook + reconciliation
 
 - Pay: create the intent first (idempotency key = reservation_id, manual capture), then UPDATE status = paying, payment_intent_id WHERE reservation_id = r AND status = held AND expires_at > now(). 0 rows (and not already paying with this intent) → void it; the client gets the secret only after the update
-- Authorized webhook: read the row by payment_intent_id, never by UPDATE row count. Sold → duplicate, ignore. No row (unit released, maybe re-reserved) → void. Else card check (DD4), capture, then status = sold WHERE status IN (paying, releasing)
-- Sweeper (Sale service cron, every 10 s), rows past expires_at: held → available (WHERE status = held). Paying → claim first: status = releasing WHERE status = paying (0 rows → someone else won), then cancel the stored intent. Canceled → available, holder cleared, RPUSH unit_no, HDEL buyer; already captured → sold. It also re-adds available units missing from the list
-- Reconciliation (hourly): provider's captures vs sold rows; fixes lost webhooks, refunds orphans
+- Authorized webhook: read the row by payment_intent_id, never by UPDATE row count. Sold → duplicate, ignore. No row (unit released) → void. Else card check (DD4), capture, then status = sold WHERE status IN (paying, releasing). Card check fails → void/refund, then the sweeper's release (available, RPUSH, HDEL)
+- Sweeper (every 10 s), rows past expires_at: held → available (WHERE status = held). Paying → claim first: status = releasing WHERE status = paying (0 rows → someone else won), then retrieve the intent: authorized → the webhook path; else cancel it. Canceled → available, holder cleared, RPUSH unit_no, HDEL buyer; already captured → sold. It also re-adds available units missing from the list
+- Reconciliation (hourly): captures without a sold row (crash after capture) → mark sold or refund
 
-**Size:** ≤ 10k holds; the sweeper reads an index on (status, expires_at): a few ms per run
+**Size:** ≤ 10k holds; index on (status, expires_at): a few ms per sweep
 
 **When things fail:** provider down → rows stay paying / releasing and are retried; a unit is released only after a confirmed cancel
 
@@ -163,12 +163,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** existing gateway limits and account rules; no new component
 
 - Reserve needs a logged-in account that existed before the sale was announced, with a verified phone; checked from the session token, no extra call
-- One unit per user: the Redis buyers set (fast path) and the partial UNIQUE on holder (guarantee)
+- One unit per user: the Redis buyers hash (fast path) and the partial UNIQUE on holder (guarantee)
 - Gateway rate limits per user (2 reserve req/s) and per IP (\~20/s in total, higher for known carrier NATs); excess → 429 before the token bucket, so bots don't burn shared admission
 - Card check before capture: the authorized webhook looks for a sold row in this sale with the same card fingerprint; found → void (no charge), "already bought with this card", unit released. The UNIQUE on sold rows backstops two same-card captures at once (→ refund)
 - A CAPTCHA only for flagged traffic (datacenter IPs, brand-new devices), and only if the business asks
 
-**Size:** buyers set ≤ \~10k ids ≈ 1 MB; limit counters in gateway memory: the load balancer hashes user id to one node; per IP, each node enforces limit / live nodes (count from the load balancer, refreshed every 10 s)
+**Size:** buyers hash ≤ \~10k ids ≈ 1 MB; limit counters in gateway memory: the load balancer hashes user id to one node; per IP, each node enforces limit / live nodes (count from the load balancer, refreshed every 10 s) with a burst of \~3, so one user's retries aren't cut
 
 **When things fail:** a gateway node lost → its users rehash and their counters restart; a real user misflagged → 429s only, never a wrongly sold unit
 

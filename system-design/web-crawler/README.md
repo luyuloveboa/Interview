@@ -1,6 +1,6 @@
 # Web Crawler · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/JmT7vdyJNJjpU7uuyixs4k · PDF: [web-crawler.pdf](web-crawler.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/BbzsKokzB5dcmSeb8kdagi · PDF: [web-crawler.pdf](web-crawler.pdf)
 
 > Part 2 · Design: a restartable fetch → parse loop with a host-aware frontier and the URL table as the source of truth
 
@@ -34,13 +34,13 @@ Out of scope: processing the text (e.g. training), non-text data (images, video)
 
 **Core**
 
-- **url**: url_hash PK, url, host, depth, status (queued / sent / fetched / parsed / failed / skipped), updated_at, attempts, content_hash, text location
-- **unfinished index** (GSI, DD1): only queued / sent / fetched rows; key = frontier shard, sort = status + host + updated_at
+- **url**: url_hash PK, url, host, depth, status (queued / parked / sent / fetched / parsed / failed / skipped), updated_at, attempts, content_hash, text location
+- **unfinished index** (GSI, DD1): only queued / parked / sent / fetched rows; key = shard#(hash(host) mod \~100), sort = status + host + updated_at
 - **raw page**: S3 raw/{url_hash} (kept \~14 days by lifecycle)
 
 **Used by the deep dives**
 
-- **host** (Redis, DD2): URL queue, next_allowed, robots rules, crawl delay, pages crawled
+- **host** (Redis, DD2): URL queue, next_allowed, robots rules, crawl delay, pages crawled, has-parked flag
 - **seen URLs** (Bloom filter in the same Redis, DD3): normalized URL → probably seen
 - **content** (DD3): content_hash PK → owner url_hash (first writer wins)
 
@@ -83,7 +83,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Frontier is SQS: a crawler fetches, stores raw/{url_hash}, marks the row fetched, then deletes the message; a crashed crawler's message reappears
 - The raw/ write emits the S3 event that feeds the parse queue. Parser: extract text and links, write the text, put new URL rows, mark the row parsed
 - Failed fetch → re-send with a delay (30 s, 2 min, then 10 min) and attempt + 1; after \~5 the row is failed
-- Sweeper: a sparse GSI holds only unfinished rows (queued / sent / fetched), keyed by frontier shard, sorted by status + host + updated_at. Every few minutes it queries each shard and re-sends rows stuck > \~1 h in queued (crash before send) or fetched (parse lost); from DD2 on it also refills host queues. No full Scan (\~15 TB ≈ $500, hours). Steps are idempotent: keys are URL hashes, status only moves forward
+- Sweeper: a sparse GSI holds only unfinished rows, keyed by shard#(hash(host) mod \~100) (\~6,400 keys), sorted by status + host + updated_at. Every few minutes it queries each key and re-sends rows stuck > \~1 h in queued (crash before send) or fetched (parse lost); from DD2 on it also refills host queues. No full Scan (\~15 TB ≈ $500, hours). Steps are idempotent: keys are URL hashes, status only moves forward
 - Separate fleets: fetch is I/O-bound, parse CPU-bound; a parser bug is fixed by re-parsing raw HTML (\~14 days)
 
 **When things fail:** S3, SQS or DynamoDB briefly down → workers back off and retry; nothing is acked until stored
@@ -102,12 +102,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the frontier becomes host-aware: a queue per host and a ready set ordered by next fetch time, kept in Redis (replacing SQS)
 
-- Sharded by hash(host). Each host has a short queue (≤ \~100 URLs, ZADD NX so a re-push is a no-op); a push to a full queue is dropped and the row stays queued. The sweeper is the refill path: for a host under \~20 URLs (ZCARD) it reads the host's oldest queued rows from the unfinished index (one Query) and tops the queue up to \~100, marking them sent
+- Sharded by hash(host). Each host has a short queue (≤ \~100 URLs, ZADD NX so a re-push is a no-op); a push to a full queue is dropped: the row becomes parked and the host gets a has-parked flag. The sweeper refills only flagged hosts under \~20 URLs (ZCARD): one Query on parked#host tops the queue up to \~100 (marked sent); a short result clears the flag. So queued > 1 h means only a crash before the push
 - A sorted set orders hosts by next_allowed; a crawler leases a URL from a host whose time has come (Lua: ZRANGEBYSCORE ≤ now, then ZREM). After each fetch, next_allowed = now + delay (1 s, the site's crawl-delay, or longer after 429 / 503 or slow answers)
 - robots.txt: a host's first lease is its robots.txt; the crawler returns the rules with its ack, cached in Redis \~1 day, and disallowed URLs are marked skipped at lease time. 4xx → allow all; 5xx or timeout → hold the host and retry with backoff (RFC 9309)
 - A lease not acked within a few minutes returns to its host queue; a failed fetch waits in a per-shard retry set (30 s, 2 min, then 10 min). The crawler sends a User-Agent with a contact URL
 
-**When things fail:** a Redis shard is lost → its hosts pause; the sweeper rebuilds them from that shard's unfinished-index rows (sent → queued) and refills their queues
+**When things fail:** a Redis shard is lost → its hosts pause; the sweeper marks their sent rows parked, sets the flags and refills
 
 **Trade-off:** I chose limits per hostname because it is one key per host and matches robots.txt and crawl-delay. Adding a per-IP limit also works and is better when thousands of subdomains share one server (shared hosting, blog farms); I'd switch if sites behind one IP started answering 429.
 
@@ -147,7 +147,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Breadth: at ≤ 1 request/s per host, 23k pages/s needs ≥ 23k hosts in flight. The web has hundreds of millions of hosts, so the goal relies on breadth; very large sites get a page cap per crawl
 - Crawlers: \~500 async fetches each at \~1 s per fetch → \~500 pages/s, so \~50 machines (\~100 with headroom), each with a local caching DNS resolver (e.g. Unbound). Only text/html, bodies cut at \~2 MB, so \~2.3 GB/s holds
 - Parsers: \~50 ms a page → \~1,200 cores, autoscaled on parse-queue depth. Each buffers text locally and writes a \~100 MB+ JSONL file to S3, then marks those rows parsed with their (file, offset); a crashed parser's rows stay fetched and the sweeper re-parses them
-- Size: URL DB \~50B rows × \~300 B ≈ 15 TB, keyed by url_hash; \~115k inserts/s + status and content writes ≈ 200k writes/s, plus \~200k/s into the unfinished index (\~40B mostly never-crawled rows × \~100 B ≈ 4 TB) → \~400k write units/s, fine on demand. Redis: \~64 shards, \~200 GB of host queues + \~90 GB of Bloom filter
+- Size: URL DB \~50B rows × \~300 B ≈ 15 TB, keyed by url_hash; \~115k inserts/s + status and content writes ≈ 200k writes/s, plus \~200k/s into the unfinished index (\~40B mostly parked rows × \~100 B ≈ 4 TB; \~6,400 keys → \~30 writes/s each) → \~400k write units/s, fine on demand. Redis: \~64 shards, \~200 GB of host queues + \~90 GB of Bloom filter
 
 **When things fail:** a slow site ties up only its own fetches (timeouts \~10–30 s); per-host limits keep any one site's share small
 

@@ -1,6 +1,6 @@
 # Local Delivery Service · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/5AQD9CwxZAwFtAsJRnr5qv · PDF: [local-delivery.pdf](local-delivery.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/Wx2FPRvqfcB2MgeX8AukEP · PDF: [local-delivery.pdf](local-delivery.pdf)
 
 > Part 2 · Design: precomputed reachability for fast reads; one transaction per order
 
@@ -27,7 +27,7 @@ Out of scope: payments, driver routing and deliveries, search and catalog APIs, 
 **Core**
 
 - GET /availability?lat=&long=&item_ids= → [{item_id, quantity}], summed over the DCs that can deliver within 1 hour
-- POST /orders {lat, long, items: [{item_id, qty}]} + Idempotency-Key → order_id, status, dc_ids; 409 with the items that ran out. A retry must reuse the same lat/long; a different address needs a new key (reusing a key with a different address returns the stored order)
+- POST /orders {lat, long, items: [{item_id, qty}]} + Idempotency-Key → order_id, status, dc_ids; 409 with the items that ran out. A retry must reuse the same lat/long; a different address needs a new key (the key is stored with a hash of the request body; same key, different body → 422 "Idempotency-Key reused with different parameters")
 
 **Below the line**
 
@@ -42,7 +42,7 @@ Auth: customer session
 - **dc**: dc_id PK, location (lat, long)
 - **item**: item_id PK, name
 - **inventory**: (dc_id, item_id) PK, quantity (CHECK ≥ 0), updated_at
-- **order**: order_id PK, customer_id, delivery location (lat, long), status, idempotency_key, created_at; UNIQUE (customer_id, idempotency_key)
+- **order**: order_id PK, customer_id, delivery location (lat, long), status, idempotency_key, request_hash, created_at; UNIQUE (customer_id, idempotency_key)
 - **order_line**: (order_id, item_id, dc_id) PK, qty
 
 **Used by the deep dives**
@@ -94,7 +94,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose primary-key queries on replicas plus a 5 s cache because Postgres is good at PK lookups, there's no new store, and staleness is bounded. Preloading each metro's stock into memory with delta refreshes is better when hit rates are low or traffic grows 10×; I'd switch if replica CPU became the bottleneck.
 
-**In the interview:** "Availability is a primary-key SUM on read replicas with a 5-second per-item cache in each instance; numbers may be \~10 s stale, which is fine because the order transaction re-checks on the primary."
+**In the interview:** "Availability is a primary-key SUM on read replicas with a 5-second per-item cache in each instance, routed by metro so each instance's cache stays hot; numbers may be \~10 s stale, and the order transaction re-checks on the primary."
 
 ### Step 2 · DD2 Which DCs deliver in 1 hour: reachability
 
@@ -131,7 +131,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** Order service places the whole order in one transaction on the primary
 
-- First, look up (customer_id, Idempotency-Key): if that order exists, return it; nothing else runs
+- First, look up (customer_id, Idempotency-Key): if that order exists, return it if request_hash matches, else 422; nothing else runs
 - Candidate DCs = the reachable DCs for the delivery cell, nearest first. Plan from the primary's current stock, without locks: one DC with every item if possible, else the fewest DCs (each part is its own delivery)
 - Commit in one transaction: insert the order row (UNIQUE (customer_id, key), so a concurrent duplicate waits, then returns the stored order); then, in (dc_id, item_id) order to avoid deadlocks, UPDATE inventory SET quantity = quantity − q WHERE dc_id = ? AND item_id = ? AND quantity >= q; then insert the lines
 - An update that matches 0 rows → roll back and re-plan with fresh numbers (up to \~3 tries, then 503 with Retry-After). 409 only when the candidate DCs together are short, listing those items

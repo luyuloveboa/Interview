@@ -1,6 +1,6 @@
 # Dropbox · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/1HbuVe8ePW2jqxU1SiPxWn · PDF: [dropbox.pdf](dropbox.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/E48gz5kZaS1JS2ARKAdnK7 · PDF: [dropbox.pdf](dropbox.pdf)
 
 > Part 2 · Design: bytes go straight to S3 in chunks; a change log per namespace keeps devices in sync
 
@@ -102,8 +102,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The client splits the file into \~8 MB chunks and hashes each (SHA-256). POST /files (or /versions) sends the hash list; the new version stays `uploading`
 - upload-urls returns presigned PUTs for the next \~100 chunks the server doesn't have; after a crash the same call returns only what's still missing. Each URL is for one key, \~15 min, and carries the chunk's SHA-256, so S3 rejects corrupted bytes
 - Before signing, File service inserts a pending chunk row (unique S3 key, unreferenced_since = created_at) ON CONFLICT DO NOTHING, so a concurrent call gets the same key. S3's event marks it stored
-- /complete checks every chunk is stored (S3 HEAD if no event yet), else returns the missing hashes: a version never references a pending chunk
-- It then adds a reference to each chunk (clearing unreferenced_since) in batches of \~500 (the version row records the last batch, so a retry doesn't count twice) and marks the version committed; a new file goes live and is logged in that last transaction
+- /complete adds a reference to each chunk in batches of \~500 (the version row records the last batch, so a retry doesn't count twice): UPDATE … ref_count + 1, clear unreferenced_since WHERE state = 'stored' (S3 HEAD first if no event yet). A hash not updated is returned as missing, so a version never references a pending or deleted chunk. Then it marks the version committed; a new file goes live and is logged in that last transaction
 - Size: 50 GB is \~6,400 chunks, uploaded 4–8 at a time
 
 **Trade-off:** I chose presigned direct-to-S3 uploads because bandwidth and durability become S3's problem and resuming is just "which hashes are missing?". Proxying through upload servers also works and is better when bytes must be inspected or encrypted inline (virus scan, our own keys); I'd switch if compliance required that.
@@ -154,7 +153,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The client keeps a cursor per namespace; sync = GET /changes?cursors=…, then fetch changed files' missing chunks
 - Push: each device keeps a WebSocket to a Notification node, which subscribes in Redis to its devices' namespaces. After commit, File service publishes "namespace changed (seq)"; nodes forward it
 - Conflicts: /complete's last transaction compare-and-sets latest_version (= based_on_version) and UNIQUE (namespace_id, parent_id, name) holds; the loser becomes "name (conflicted copy, Laptop)"
-- Size: \~250M connections at \~1M per node → \~300 nodes; log kept \~30 days (\~650 GB); an older cursor gets "reset" and re-lists. Commits serialize on the namespace's next_seq row (\~2–5 ms → \~200–500/s per namespace); past that, reserve seq blocks (cursors tolerate gaps)
+- Size: \~250M connections at \~1M per node → \~300 nodes; log kept \~30 days (\~650 GB); an older cursor gets "reset" and re-lists. Commits serialize on the namespace's next_seq row (\~2–5 ms → \~200–500/s per namespace, far above any real folder; accepted ceiling)
 
 **Trade-off:** I chose publish-after-commit on one small Redis cluster instead of Kafka because a lost hint only delays sync and the cursor is the truth. CDC → Kafka also works and is better when other consumers need every change in order (search, audit); I'd switch when such a consumer appears.
 

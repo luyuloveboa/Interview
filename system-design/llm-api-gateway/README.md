@@ -1,6 +1,6 @@
 # LLM API Gateway · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/VKNYYbjJvYzh365vyQexDF · PDF: [llm-api-gateway.pdf](llm-api-gateway.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/9wAyuiT3Scv33pxgQmt7AR · PDF: [llm-api-gateway.pdf](llm-api-gateway.pdf)
 
 > Part 2 · Design: cached key checks, token-based limits with reserve-and-settle, exact usage metering through Kafka
 
@@ -112,12 +112,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - One Lua script per request: take 1 from the rpm bucket and reserve the estimate from the tpm bucket; over either → 429 with Retry-After
 - Estimate = prompt + max_tokens (4k if omitted). Settle adds back (reserved − actual), capped at bucket capacity; sent once, never retried (a lost settle only under-admits until refill, ≤ 1 min). A retry before the first token settles the failed attempt first. A crashed Gateway never settles; the bucket refills within a minute
-- Regions: each gets ≥ 10% of the key's limit (≥ 10 rpm / 1,000 tpm) so an idle region can still start; the other 70% (3 regions) splits by recent traffic, rebalanced every minute
+- Regions (3 Gateway regions): each gets 10% of the key's limit (e.g. 10 rpm of a 100 rpm key) so an idle region can still start; the other 70% splits by recent traffic, rebalanced every minute
 - Monthly budgets: a scheduled job writes month-to-date spend per key to Redis every \~30 s (DD3), read by the same script; overshoot ≤ \~1 min of spend
 
 **Size:** \~100k script calls/s at peak (reserve + settle), spread by {key_hash} over \~10 shards per region
 
-**When things fail:** a Redis shard down → its replica takes over in seconds; meanwhile each Gateway fails open with a local bucket of limit × 2 ÷ Gateways (fractional refill, burst 1), so the fleet stays near 2× the limit (100k tpm, 300 Gateways → \~667 tpm each)
+**When things fail:** a Redis shard down → its replica takes over in seconds; meanwhile each Gateway fails open with a local bucket of limit × 2 ÷ Gateways: it admits while the balance is > 0 and debits actual tokens at the end (may go negative), so the fleet stays near 2× the limit (100k tpm, 300 Gateways → \~667 tpm each)
 
 **Trade-off:** I chose reserve-then-settle because it's one Lua call each way, a key can't exceed its limit beyond a small, brief overshoot, and corrects to actual usage. Charging only actual tokens after the reply is simpler and better when limits are loose; I'd switch if clients complained that reserving max_tokens cuts their concurrency.
 

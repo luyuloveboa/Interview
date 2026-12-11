@@ -1,6 +1,6 @@
 # YouTube · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/53DcdcBqCsdD5MxfMCpMQ3 · PDF: [youtube.pdf](youtube.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/XmoQtLQpRX4Rbctkhs67SG · PDF: [youtube.pdf](youtube.pdf)
 
 > Part 2 · Design: clients upload in resumable parts straight to S3; a workflow transcodes segments in parallel into an adaptive bitrate ladder; players stream segments from a CDN
 
@@ -162,7 +162,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The Video service reads video rows through Redis (cache-aside, TTL \~10 min, \~99% hit rate for hot videos); a change deletes the key. The DB is Postgres sharded by video_id, with read replicas
 - Hot keys: each Video service instance caches a viral video's row in-process for a few seconds, so one Redis shard doesn't take every request
 - Storage by popularity: processed segments sit in S3 Intelligent-Tiering, which moves objects nobody reads to cheaper tiers on its own. Raw originals move to Glacier Instant Retrieval after \~30 days (still readable in ms)
-- Extra renditions (4K, AV1) only for popular videos: a daily Temporal cron reads the existing view-count pipeline and starts an upgrade workflow per video over \~10k views/day (id video_id:upgrade:<4k|av1>, AllowDuplicateFailedOnly). \~10k × \~70 MB saved ≈ 700 GB ≈ \~$7/day egress vs a one-time \~$0.50–1 encode
+- Extra renditions (4K, AV1) only for popular videos: a daily Temporal cron reads the existing view-count pipeline and starts an upgrade workflow per video over \~10k views/day (id video_id:upgrade:<4k|av1>, AllowDuplicateFailedOnly). AV1 saves \~70 MB/view (≈ 700 GB ≈ $7/day at 10k views) vs a one-time \~$0.50–1 encode; 4K is a quality upgrade, worth it only once a video has an audience
 - Size: \~1 PB raw/day + \~0.7 PB of renditions/day; tiering moves most of it to cheaper storage within a month
 
 **When things fail:** Redis is down → reads go to the DB replicas (they take the load for minutes); the in-process copies absorb the hottest rows

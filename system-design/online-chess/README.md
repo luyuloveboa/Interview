@@ -1,6 +1,6 @@
 # Online Chess · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/SysF749vjhn2aRcQqBo3Ld · PDF: [online-chess.pdf](online-chess.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/MkLrdRmCwCHZcKoD3BX8wx · PDF: [online-chess.pdf](online-chess.pdf)
 
 > Part 2 · Design: one server owns each game and its clock; everything else is eventually consistent
 
@@ -99,13 +99,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Match queue in Redis: a sorted set per time control scored by rating; tickets in hashes
 
-- Join: SET player_ticket:{player} NX EX 600; if set already, return that ticket, else ZADD the player. Tickets expire after \~10 min; the matchmaker drops members whose ticket is gone
+- Join: one Lua script does SET player_ticket:{player} NX EX 600, HSET the ticket and ZADD the player; if the key exists, it returns that ticket. Tickets expire after \~10 min; the matchmaker drops members whose ticket is gone
 - One matchmaker per time control (Redis leader lease) scans every \~100 ms and pairs neighbors whose windows fit, same region first: ±50, ±100 after 10 s, ±200 after 30 s (new players start wider)
 - A Lua script claims both atomically (ZREM both only if both queued). The game is created with an active_game row per player; if one exists, the other is re-queued: the final guard
 - Size: \~1,600 joins/s. Assumed split blitz 50% / bullet 30% / rapid 20% → \~1.6k / \~1k / \~640 waiting (Little's law, \~2 s mean)
-- Wait: \~3 blitz players per rating point centrally, so ±50 holds \~300 and a central player matches on the first sweep; \~90% in \~0.5 s, \~10% \~15 s → ≈ 2 s. Split and wait: assumptions to check in match logs
+- Wait: \~3 blitz players per rating point centrally, so ±50 holds \~300 and a central player matches on the first sweep; \~90% in \~0.5 s including the long-poll return, \~10% \~15 s → ≈ 2 s. Split and wait: assumptions to check in match logs
 
-**When things fail:** no-show → aborted after \~20 s without a first move, the other re-queued at the original enqueued_at. Redis primary lost → a replica takes over; clients re-send their ticket
+**When things fail:** no-show → aborted after \~20 s without a first move, the other re-queued at the original enqueued_at. Redis primary lost → a replica takes over; GET returns 404 → client re-joins; a new ticket is created
 
 **Trade-off:** I chose the Lua claim plus one active_game row because the guard sits where it must be right and Redis loss only means re-queueing. Claiming players in a DB transaction per pairing is stricter but costs a round trip per attempt; I'd switch if failovers caused many re-queues.
 
@@ -199,7 +199,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:**
 
-- Redis lost → clients re-send tickets; the leaderboard is rebuilt from Rating DB in a few minutes
+- Redis lost → GET returns 404 → clients re-join (new tickets); the leaderboard is rebuilt from Rating DB in a few minutes
 - Rating service down → retries and the sweeper catch up
 
 **Trade-off:** I chose a direct call with retries plus a sweeper because it is one RPC per game (\~800/s), needs no new infrastructure, and bounds a lost call to about a minute. A game_ended event in Kafka also works and is better when several consumers (stats, anti-cheat, history) need game ends; I'd switch when the second consumer appears.

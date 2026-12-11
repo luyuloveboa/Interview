@@ -1,6 +1,6 @@
 # RAG Document Q&A · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/3PxeFmiNtiUAr6nR6VjbXV · PDF: [rag-document-qa.pdf](rag-document-qa.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/4HVcSk6Styj9oJ9g86cNR6 · PDF: [rag-document-qa.pdf](rag-document-qa.pdf)
 
 > Part 2 · Design: an ingestion pipeline into a hybrid index, permission-filtered retrieval, cited answers
 
@@ -90,13 +90,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Uploads and connectors (webhooks + delta sync every few minutes) insert a job row (doc_id, version, op, priority); workers claim with SKIP LOCKED and a \~10 min lease
 - Versions = source modified time + our sequence; a job older than the live version is dropped
-- Worker: fetch to S3, parse, \~500-token chunks, embed in GPU batches, upsert. Big files run as page-range jobs: a part decrements the parent's remaining-parts counter in the same transaction that moves it to done (only on that transition, so a retry can't decrement twice); flip at 0
-- Idempotent by (doc_id, version): chunk ids are doc_id#version#n, so a retry rewrites the same rows. Once the index acks the write (every in-rotation replica has it, DD4), flip with a compare (WHERE live_version < v); then the worker deletes the old chunks; queries drop non-live versions
+- Worker: fetch to S3, parse, \~500-token chunks, embed in GPU batches, upsert. Big files run as page-range jobs: a part decrements the parent's remaining-parts counter in the same transaction that moves it to done (once, so a retry can't double-count); flip at 0
+- Idempotent by (doc_id, version): chunk ids are doc_id#version#n, so a retry rewrites the same rows. Once the index acks the write (every in-rotation replica has it, DD4), flip with a compare (WHERE live_version < v); then the old chunks are deleted; queries drop non-live versions
 - Delete = tombstone (status = deleted, live_version = its version), filtered at once; the worker then deletes its chunks
 
-**Size:** 10% of \~100M docs changing daily ≈ 100 jobs/s: easy for one Postgres; × \~10 chunks × \~500 tokens ≈ 500k tokens/s → \~10 GPUs at \~50k tokens/s (assumed), shared at low priority by re-embedding backfills (a job per live doc)
+**Size:** 10% of \~100M docs changing daily ≈ 100 jobs/s average (\~3× at peak): easy for one Postgres; × \~10 chunks × \~500 tokens ≈ 500k tokens/s → \~10 GPUs at \~50k tokens/s (assumed), autoscaled on queue age (\~25 at peak). Re-embedding (1B chunks ≈ 500B tokens) is a low-priority backfill: \~12 days on \~10 extra GPUs
 
-**When things fail:** a crashed worker's lease expires and another claims the job; after \~5 tries status = failed; embedding down → jobs wait
+**When things fail:** a crashed worker's lease expires and another claims the job; \~5 tries → failed; embedding down → jobs wait
 
 **Trade-off:** I chose a job table in our existing Postgres: \~100 jobs/s is trivial and jobs, versions and ACLs commit together. Kafka suits 10k+ events/s or many replaying consumers; I'd switch if job churn hurt Postgres.
 
@@ -161,7 +161,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - 8-bit vectors in memory, full ones on disk to re-score the top candidates; per-org query quotas, own replica pools for the biggest orgs
 - Each shard has 2 replicas across zones. A write is acked only once every in-rotation replica has applied it; a replica that fails or stalls a write (> \~1 min) leaves rotation and rejoins only after catching up from its peer. Queries use the least-loaded in-rotation replica
 
-**Size:** per chunk ≈ 1,024 B (8-bit) + \~128 B HNSW links + \~100 B ids/ACL/BM25 ≈ 1.3 KB → \~1.3 TB. At \~80 GB per shard (128 GB nodes) → \~16 shards × \~62M chunks, 2 replicas → 32 index nodes; full vectors on disk ≈ 250 GB/shard; 1k q/s → \~60 q/s per shard
+**Size:** per chunk ≈ 1,024 B (8-bit) + \~128 B HNSW links + \~100 B ids/ACL ≈ 1.3 KB → \~1.3 TB (BM25 postings live on disk, in page cache). At \~80 GB per shard (128 GB nodes) → \~16 shards × \~62M chunks, 2 replicas → 32 index nodes; full vectors on disk ≈ 250 GB/shard; 1k q/s → \~60 q/s per shard
 
 **Latency:** retrieval ≈ embed \~30 ms + search \~100 ms + readable sets \~10 ms + store check \~20 ms + rerank \~50 ms ≈ 210 ms; LLM first token \~1–2 s for a \~5k-token prompt → ≈ 1.7 s typical, inside 3 s p95; \~5M prompt tokens/s at peak
 

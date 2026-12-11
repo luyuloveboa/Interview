@@ -1,6 +1,6 @@
 # Model Rollout Platform · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/Y9imzc6Y1N8TKBYQWJt2PB · PDF: [ai-model-rollout.pdf](ai-model-rollout.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/Q41U8rLELSE8aYqqY1ZSRk · PDF: [ai-model-rollout.pdf](ai-model-rollout.pdf)
 
 > Part 2 · Design: weights fanned out over peers, in-place swaps, sticky per-version routing, automatic canary rollback
 
@@ -151,7 +151,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** \~20k requests/s over \~100 routers; one hash per request
 
-**When things fail:** controller unreachable → routers keep the last split (never default to the new version); rollback → routers ignore hints for the rolled-back version (next turn goes to old, one prefix-cache miss); follow-up turns never spill across versions: if their pool is saturated they queue ≤ 5 s there, then fail with a retryable error; only new conversations shed to the other version
+**When things fail:** controller unreachable → routers keep the last split (never default to the new version); rollback → routers ignore hints for the rolled-back version (next turn goes to old, one prefix-cache miss); follow-up turns never spill across versions: if their pool is saturated they queue ≤ 5 s there, then fail with a retryable error; new conversations shed only toward the old version, never into the canary
 
 **Trade-off:** I chose hashing plus a version hint kept by the chat backend because routers stay stateless and every router makes the same choice. A session table (Redis) is better when clients can't carry the hint; I'd add one if many callers sent no conversation id.
 

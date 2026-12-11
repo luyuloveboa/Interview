@@ -1,6 +1,6 @@
 # Distributed Message Queue · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/XAXEpgkfMD1dBxacnLJTRK · PDF: [distributed-message-queue.pdf](distributed-message-queue.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/Mmh5czBB5JY72phdDcB6P9 · PDF: [distributed-message-queue.pdf](distributed-message-queue.pdf)
 
 > Part 2 · Design: partitioned append-only logs, replicated with ISR, consumer groups that commit offsets
 
@@ -115,7 +115,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Each partition has 3 replicas in 3 zones: one leader takes all reads and writes; followers fetch from it like consumers
 - ISR (in-sync replicas) = replicas within \~10 s of the leader's end. High-watermark = the highest offset every ISR member has; consumers only read up to it
 - acks=all with min.insync.replicas=2: the leader acks once every ISR member has the batch, and refuses writes if the ISR drops below 2
-- Controller: 3 nodes run Raft over a metadata log (topics, replicas, leader, ISR, leader epoch); brokers heartbeat and fetch its changes
+- Controller: 3 nodes run Raft over a metadata log (topics, replicas, leader, ISR, leader epoch; consumer offsets until DD3); brokers heartbeat and fetch its changes
 - Leader lost → the controller picks a new leader from the ISR and bumps the leader epoch; replicas truncate to the new leader's log at that epoch. If every ISR replica is lost, the partition waits offline (no unclean election)
 
 **Size:** replication adds 20 GB/s; \~20k partitions × 3 = 60k replicas ≈ 300 per broker; leaders spread evenly
