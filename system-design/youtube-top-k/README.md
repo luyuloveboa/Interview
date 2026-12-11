@@ -1,6 +1,6 @@
 # YouTube Top K · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/XTDiHV786AFyUvwKnLt4gA · PDF: [youtube-top-k.pdf](youtube-top-k.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/AR7KDfXas7Ff279ytkiiwC · PDF: [youtube-top-k.pdf](youtube-top-k.pdf)
 
 > Part 2 · Design: an exactly-once Flink job counts views per video and window; per-task top-1000 heaps merge into precomputed lists served from Redis
 
@@ -97,7 +97,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a worker dies → the job restores the last checkpoint (a few minutes, ≤ 30 s of views replayed); as_of shows the delay
 
-**Trade-off:** I chose Flink keyed state with checkpoints because offsets and counts are snapshotted together, giving exactly-once without a transactional store, and pre-aggregation absorbs hot videos. Sharded Postgres or Cassandra counters also work and are better when counts must be queried ad hoc; I'd switch below \~10k views/s, where one database plus DD2's CDC feed keeps up.
+**Trade-off:** I chose Flink keyed state with checkpoints because offsets and counts are snapshotted together, giving exactly-once without a transactional store, and pre-aggregation absorbs hot videos. Sharded Postgres or Cassandra counters also work and are better when counts must be queried ad hoc; I'd switch below \~5k views/s (\~20k count updates/s), where one database plus DD2's CDC feed keeps up.
 
 **In the interview:** "Flink keyed by video_id puts every video's count in one task, with 1-second pre-aggregation for viral videos. Checkpoints store counts and Kafka offsets together, so after a crash I replay from the offsets and count each view once."
 
@@ -118,7 +118,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** the merger or job is down → Redis keeps serving the last list, and as_of shows its age
 
-**Trade-off:** I chose per-task heaps and one merger because at \~1M count changes/s the source of truth is Flink checkpointed state, not Postgres; a publish is one \~16 KB SET, a read one GET. Lower-rate alternative, the settled shape below \~10k views/s (DD1's switch point): Postgres holds counts as SoT, CDC streams each change into a per-window ZSET with version-guarded ZADD, a query is one ZREVRANGE.
+**Trade-off:** I chose per-task heaps and one merger because at \~1M count changes/s the source of truth is Flink checkpointed state, not Postgres; a publish is one \~16 KB SET, a read one GET. Lower-rate alternative, the settled shape below \~5k views/s (\~20k count updates/s, DD1's switch point): Postgres holds counts as SoT, CDC streams each change into a per-window ZSET with version-guarded ZADD, a query is one ZREVRANGE.
 
 **In the interview:** "Each task keeps an exact top-1,000 heap; the global top 1,000 must be in their union. On each checkpoint one merger combines 128 heaps and SETs the list in Redis, so a query is one GET."
 

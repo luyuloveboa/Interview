@@ -1,6 +1,6 @@
 # Ad Click Aggregator · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/KuxTGgrP8KLoWnYBUAdj2C · PDF: [ad-click-aggregator.pdf](ad-click-aggregator.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/LQCuSxNcSJXZ77obNM4bB2 · PDF: [ad-click-aggregator.pdf](ad-click-aggregator.pdf)
 
 > Part 2 · Design: clicks stream through Kafka into per-minute counts; an hourly batch keeps them exact
 
@@ -21,7 +21,7 @@ Out of scope: ad targeting, ad serving, cross-device tracking, integration with 
 - **Fast queries:** an advertiser's metrics query answers in < 1 s
 - **Fresh:** a click shows up in metrics within \~1 minute
 - **Accurate and fault tolerant:** none is counted twice and a click Kafka acknowledged is never lost; one Kafka can't take goes to S3 and is still billed (advertisers are billed on these counts)
-- **Fast redirect:** logging adds only a few milliseconds before the user reaches the advertiser's site (during a Kafka failover or outage: up to \~150 ms)
+- **Fast redirect:** logging adds only a few milliseconds before the user reaches the advertiser's site (during a Kafka failover or outage: up to \~250 ms)
 
 ### API
 
@@ -111,7 +111,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Kafka Connect copies every click to S3 by event hour. Spark recounts hour H after a \~2 h grace, re-runs hours that get late files, and does a final daily recount before billing
 - Row version: Flink writes the window's events seen so far (valid + invalid), so it only grows and a replay rewrites the same value; Spark writes 2^56 + run number (a minute holds ≤ \~600k events ≪ 2^56), so a recount always wins; differences are alerted on
 
-**When things fail:** Kafka down cluster-wide → redirects slow to \~150 ms and those clicks skip live counts, but S3 keeps them for the bill; lost only if S3 fails too
+**When things fail:** Kafka down cluster-wide → redirects slow to \~250 ms and those clicks skip live counts, but S3 keeps them for the bill; lost only if S3 fails too
 
 **Trade-off:** I chose acks=all plus an S3 overflow because S3 and the recount already exist, so a Kafka outage delays clicks instead of losing them. An EBS fallback log per instance with a Drainer per AZ replaying into Kafka is better when outage clicks must show live; I'd switch if Kafka outages grew frequent.
 

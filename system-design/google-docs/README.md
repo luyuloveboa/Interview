@@ -1,6 +1,6 @@
 # Google Docs · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/5KeHsCJMiMY7KewBfjphmS · PDF: [google-docs.pdf](google-docs.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/Q9civRFpPo1PBwMrBH7PeZ · PDF: [google-docs.pdf](google-docs.pdf)
 
 > Part 2 · Design: one sequencer per doc orders every edit; clients apply their own edits instantly
 
@@ -23,7 +23,7 @@ Out of scope: comments and suggestions, images and tables, export, search inside
 
 - **Low latency:** your own typing shows instantly (applied locally); other people's edits appear in < 200 ms (p95, same region)
 - **Convergence:** everyone ends up with exactly the same document, whatever order edits arrive in; no edit is lost
-- **Durability:** an edit the server has acknowledged is never lost; if a whole region fails, clients resend the last few seconds of edits that weren't replicated yet
+- **Durability:** an edit the server has acknowledged is never lost; if a whole region fails, the last few seconds of unreplicated edits are resent or kept as a local copy
 - **High availability:** editing 99.99%; cursors and presence may degrade first
 - **Scale:** 100M daily users; \~5M docs open at peak, most with 1–3 editors, up to \~100 editors on one doc; \~5M edit ops/s at peak
 
@@ -56,7 +56,7 @@ Auth: user session for HTTP; the WebSocket uses the short-lived doc_token (never
 
 **Used by the deep dives**
 
-- **doc_head** (DynamoDB, beside the op log): doc_id → latest_rev, snapshot_rev, epoch, failover_rev
+- **doc_head** (DynamoDB, beside the op log): doc_id → latest_rev, snapshot_rev, epoch, failover_rev, failover_epoch
 - **shard map** (etcd): \~16k shards; shard → collab server, epoch; one lease per server, not per doc
 - **client_seq**: (doc_id, client_id) → last applied seq, for dedupe (in the owner's memory; saved in each snapshot)
 
@@ -213,10 +213,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Opening a doc checks the ACL in Document service and returns a short-lived doc token with the user's role and the doc's home region; the WebSocket gateway verifies it without calling anything
 - The owner rejects viewer ops; when access is removed, Document service finds the owner (shard map) and tells it to close that connection
 - Each doc has a home region where its owner runs; etcd runs per region. Remote users connect to their nearest gateway, which forwards to the home region in the token; their own typing still shows instantly, others' edits arrive \~100–200 ms later
-- When most editors are elsewhere, the doc's home moves there while it's idle; the old region redirects to the new home
-- Op log and snapshots replicate async to a second region. Acks carry replicated_rev = highest rev acked ≥ \~1 s ago, checked by one sampled doc_head probe per server per second (\~1k reads/s, not a \~5M/s per-doc poll ≈ $54k/day); it is held back by the max lag seen over the last \~10 s + \~1 s. Clients keep acked ops in IndexedDB until replicated
+- When most editors are elsewhere, the doc's home moves there while idle
+- Op log and snapshots replicate async to a second region. Acks carry replicated_rev = highest rev acked ≥ \~1 s ago, checked by one sampled doc_head probe per server per second (\~1k reads/s, not a \~$54k/day per-doc poll), held back by the max lag of the last \~10 s + \~1 s. Clients keep acked ops in IndexedDB until replicated
 
-**When things fail:** region loss → DNS moves clients to the second region's gateways; the new owner loads the latest replicated snapshot + ops and resumes from the last replicated rev R, bumping the epoch, failover_rev = R; clients resend unreplicated ops; one with an older epoch and last rev > R reloads first
+**When things fail:** region loss → DNS moves clients to the second region's gateways; the new owner loads the latest replicated snapshot + ops and resumes from the last replicated rev R, bumping the epoch and recording failover_rev = R, failover_epoch; clients at last rev ≤ R resend; one with epoch < failover_epoch and last rev > R reloads at R and keeps its ops past R as a local copy to re-apply (bounded: region loss only, ≤ a few seconds of edits)
 
 **Trade-off:** I chose one home region per doc because OT needs a single sequencer and local apply hides the extra \~100–200 ms for remote editors. Region-local CRDT writers are better when a doc's editors span continents all day; I'd switch if remote editors often complained about latency.
 

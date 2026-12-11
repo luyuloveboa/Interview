@@ -1,6 +1,6 @@
 # LLM API Gateway · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/9wAyuiT3Scv33pxgQmt7AR · PDF: [llm-api-gateway.pdf](llm-api-gateway.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/RDSaQ9xYFQoHzQRhLeVYy1 · PDF: [llm-api-gateway.pdf](llm-api-gateway.pdf)
 
 > Part 2 · Design: cached key checks, token-based limits with reserve-and-settle, exact usage metering through Kafka
 
@@ -117,7 +117,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** \~100k script calls/s at peak (reserve + settle), spread by {key_hash} over \~10 shards per region
 
-**When things fail:** a Redis shard down → its replica takes over in seconds; meanwhile each Gateway fails open with a local bucket of limit × 2 ÷ Gateways: it admits while the balance is > 0 and debits actual tokens at the end (may go negative), so the fleet stays near 2× the limit (100k tpm, 300 Gateways → \~667 tpm each)
+**When things fail:** a Redis shard down → its replica takes over in seconds; meanwhile each Gateway fails open with a local bucket of limit × 2 ÷ Gateways: it debits the estimate at admission, settles to actual at the end, and admits while the balance is > 0 (may go negative), so the fleet stays near 2× the limit (100k tpm, 300 Gateways → \~667 tpm each)
 
 **Trade-off:** I chose reserve-then-settle because it's one Lua call each way, a key can't exceed its limit beyond a small, brief overshoot, and corrects to actual usage. Charging only actual tokens after the reply is simpler and better when limits are loose; I'd switch if clients complained that reserving max_tokens cuts their concurrency.
 

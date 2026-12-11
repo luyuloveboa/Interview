@@ -1,6 +1,6 @@
 # Local Delivery Service · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/Wx2FPRvqfcB2MgeX8AukEP · PDF: [local-delivery.pdf](local-delivery.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/BNM2C6XuR7ohXmtLZJjLwg · PDF: [local-delivery.pdf](local-delivery.pdf)
 
 > Part 2 · Design: precomputed reachability for fast reads; one transaction per order
 
@@ -133,7 +133,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - First, look up (customer_id, Idempotency-Key): if that order exists, return it if request_hash matches, else 422; nothing else runs
 - Candidate DCs = the reachable DCs for the delivery cell, nearest first. Plan from the primary's current stock, without locks: one DC with every item if possible, else the fewest DCs (each part is its own delivery)
-- Commit in one transaction: insert the order row (UNIQUE (customer_id, key), so a concurrent duplicate waits, then returns the stored order); then, in (dc_id, item_id) order to avoid deadlocks, UPDATE inventory SET quantity = quantity − q WHERE dc_id = ? AND item_id = ? AND quantity >= q; then insert the lines
+- Commit in one transaction: insert the order row (UNIQUE (customer_id, key), so a concurrent duplicate waits, then returns the stored order if request_hash matches, else 422); then, in (dc_id, item_id) order to avoid deadlocks, UPDATE inventory SET quantity = quantity − q WHERE dc_id = ? AND item_id = ? AND quantity >= q; then insert the lines
 - An update that matches 0 rows → roll back and re-plan with fresh numbers (up to \~3 tries, then 503 with Retry-After). 409 only when the candidate DCs together are short, listing those items
 - Size: \~1k orders/s at peak; even the hottest row (a popular item in one DC) sees only a few orders/s
 

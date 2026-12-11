@@ -1,6 +1,6 @@
 # Flash Sale · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/E58tXsaHtmBJBPrire8kMg · PDF: [flash-sale.pdf](flash-sale.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/MyS1haVk28QbZ8i6svU6gu · PDF: [flash-sale.pdf](flash-sale.pdf)
 
 > Part 2 · Design: a Redis free list gates reserves, Postgres unit rows guarantee no oversell, holds expire and money settles after
 
@@ -140,13 +140,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** a sweeper in the Sale service, idempotent payment, webhook + reconciliation
 
 - Pay: create the intent first (idempotency key = reservation_id, manual capture), then UPDATE status = paying, payment_intent_id WHERE reservation_id = r AND status = held AND expires_at > now(). 0 rows (and not already paying with this intent) → void it; the client gets the secret only after the update
-- Authorized webhook: read the row by payment_intent_id, never by UPDATE row count. Sold → duplicate, ignore. No row (unit released) → void. Else card check (DD4), capture, then status = sold WHERE status IN (paying, releasing). Card check fails → void/refund, then the sweeper's release (available, RPUSH, HDEL)
+- Authorized webhook: read the row by payment_intent_id. Sold → duplicate, ignore. No row (unit released) → void. Else card check (DD4), capture, then status = sold WHERE status IN (paying, releasing). Card check fails → void/refund, then the sweeper's release (available, RPUSH, HDEL)
 - Sweeper (every 10 s), rows past expires_at: held → available (WHERE status = held). Paying → claim first: status = releasing WHERE status = paying (0 rows → someone else won), then retrieve the intent: authorized → the webhook path; else cancel it. Canceled → available, holder cleared, RPUSH unit_no, HDEL buyer; already captured → sold. It also re-adds available units missing from the list
 - Reconciliation (hourly): captures without a sold row (crash after capture) → mark sold or refund
 
 **Size:** ≤ 10k holds; index on (status, expires_at): a few ms per sweep
 
-**When things fail:** provider down → rows stay paying / releasing and are retried; a unit is released only after a confirmed cancel
+**When things fail:** provider down → rows stay paying / releasing; rows stuck in releasing > \~1 min are retried the same way (retrieve and cancel are idempotent); a unit is released only after a confirmed cancel
 
 **Trade-off:** I chose a 10 s sweeper over expires_at because the index is tiny and it reuses the Sale service. Redis key expiry or a delayed queue releases closer to the second; I'd switch if the hold dropped to under a minute.
 

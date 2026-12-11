@@ -1,6 +1,6 @@
 # Distributed Cache · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/5d4fi2xUgWbemMKccLcdwy · PDF: [distributed-cache.pdf](distributed-cache.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/QrvC8EFYFP9PJ8wiLTDsJi · PDF: [distributed-cache.pdf](distributed-cache.pdf)
 
 > Part 2 · Design: an LRU hash map per node, sharded by consistent hashing, replicated for availability
 
@@ -142,7 +142,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a zone down → its shards promote replicas elsewhere; a third of the 96 nodes (32 shards × 3) is lost until replaced
 
-**In the interview:** "Each shard has two async replicas in other zones; after \~3 s without heartbeats, etcd promotes the most caught-up one. Losing a few hundred ms of sets is fine; deletes wait for one replica, so they're never lost."
+**In the interview:** "Each shard has two async replicas in other zones; after \~3 s without heartbeats, etcd promotes the most caught-up one. Losing a few hundred ms of sets is fine; deletes wait for one replica, so a failover never loses one."
 
 ### Step 4 · DD4 Hot keys and tail latency
 

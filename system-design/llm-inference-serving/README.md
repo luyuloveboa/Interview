@@ -1,6 +1,6 @@
 # LLM Inference Serving · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/KcfeL4BBVH3MuCS7gRvfe1 · PDF: [llm-inference-serving.pdf](llm-inference-serving.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/L64C6bqSfNPnrkRBwYbHyD · PDF: [llm-inference-serving.pdf](llm-inference-serving.pdf)
 
 > Part 2 · Design: continuous batching on GPU replicas, a router sticky by conversation, admission control by priority
 
@@ -93,9 +93,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Continuous batching: the batch is re-formed every step (finished sequences leave, waiting ones join), and each step reads the weights once for all of them
 - Paged KV cache: \~320 KB per token (70B, grouped-query attention), split into 16-token blocks allocated on demand like virtual memory, so nothing fragments; 8×H100 holds \~1.2M tokens of KV
 - Batch size is set by latency: ≥ 30 tokens/s per stream means a step every ≤ \~33 ms → \~250 running sequences, \~7.5k output tokens/s per replica; spare KV holds the prefix cache (DD2)
-- Chunked prefill: prompts go in chunks of \~1k tokens mixed into decode steps, so steps stay \~30 ms (\~30k prefill tok/s per replica); an 8k prompt's first token is on screen at \~0.9 s
+- Chunked prefill: prompts go in chunks of \~800 tokens mixed into decode steps, so steps stay \~30 ms (\~25k prefill tok/s per replica); an 8k prompt's first token is on screen at \~0.9 s
 
-**Size:** worst case all-70B: \~170k concurrent streams ÷ 250 ≈ 700 for decode; prefill: 20M prompt tok/s × \~140 GFLOP ≈ 2.8 EFLOP/s → + \~700 replicas' worth of extra capacity → \~1.4k replicas (\~11k GPUs); each prefills \~14k of its \~30k tok/s (\~45% busy)
+**Size:** worst case all-70B: \~170k concurrent streams ÷ 250 ≈ 700 for decode; prefill: 20M prompt tok/s × \~140 GFLOP ≈ 2.8 EFLOP/s → + \~700 replicas' worth of extra capacity → \~1.4k replicas (\~11k GPUs); each prefills \~14k of its \~25k tok/s (\~55% busy)
 
 **When things fail:** KV memory runs out → batch sequences are preempted first, then the newest interactive ones (priority classes, DD3), recomputed later
 
@@ -162,7 +162,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Cancel, client disconnect or a guard failure → the replica drops the sequence at the next step and frees its KV blocks
 - Unhealthy GPUs (ECC or XID errors, slow steps) and deploys are drained: no new requests, running ones finish or move
 
-**Size:** a failure re-admits \~250 streams (\~560k re-prefill tokens); at top priority on \~25 replicas: 560k ÷ 25 ÷ \~30k tok/s ≈ 0.75 s, so the last first token is back in \~1–1.2 s (\~0.5 s for a stream admitted alone)
+**Size:** a failure re-admits \~250 streams (\~560k re-prefill tokens); at top priority on \~25 replicas: 560k ÷ 25 ÷ \~25k tok/s ≈ 0.9 s, so the last first token is back in \~1.2–1.4 s (\~0.5 s for a stream admitted alone)
 
 **When things fail:** a gateway or Router dies → its streams end with a retryable error and the client re-sends; the replica cancels sequences whose Router connection dropped. Routers hold per-stream state (\~12 KB, \~2 GB fleet-wide) that dies with them; gateways hold only the SSE connection
 

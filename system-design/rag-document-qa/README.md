@@ -1,6 +1,6 @@
 # RAG Document Q&A · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/4HVcSk6Styj9oJ9g86cNR6 · PDF: [rag-document-qa.pdf](rag-document-qa.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/VZ5XMw9NTeuKRtTnKVBgFo · PDF: [rag-document-qa.pdf](rag-document-qa.pdf)
 
 > Part 2 · Design: an ingestion pipeline into a hybrid index, permission-filtered retrieval, cited answers
 
@@ -94,7 +94,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Idempotent by (doc_id, version): chunk ids are doc_id#version#n, so a retry rewrites the same rows. Once the index acks the write (every in-rotation replica has it, DD4), flip with a compare (WHERE live_version < v); then the old chunks are deleted; queries drop non-live versions
 - Delete = tombstone (status = deleted, live_version = its version), filtered at once; the worker then deletes its chunks
 
-**Size:** 10% of \~100M docs changing daily ≈ 100 jobs/s average (\~3× at peak): easy for one Postgres; × \~10 chunks × \~500 tokens ≈ 500k tokens/s → \~10 GPUs at \~50k tokens/s (assumed), autoscaled on queue age (\~25 at peak). Re-embedding (1B chunks ≈ 500B tokens) is a low-priority backfill: \~12 days on \~10 extra GPUs
+**Size:** 10% of \~100M docs/day ≈ 100 jobs/s (\~3× peak): easy for one Postgres; × \~10 chunks × \~500 tokens ≈ 500k tokens/s → \~10 GPUs at \~50k tokens/s (assumed), autoscaled on queue age (\~30 at peak). Re-embedding 1B chunks (≈ 500B tokens): low-priority backfill, \~12 days on \~10 extra GPUs
 
 **When things fail:** a crashed worker's lease expires and another claims the job; \~5 tries → failed; embedding down → jobs wait
 

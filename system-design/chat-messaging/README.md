@@ -1,6 +1,6 @@
 # Chat / Instant Messaging · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/EdFyXfnuZ8j53z3YhhoQXw · PDF: [chat-messaging.pdf](chat-messaging.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/R1RAR3sXMo5k1S3n2cnTdb · PDF: [chat-messaging.pdf](chat-messaging.pdf)
 
 > Part 2 · Design: WebSocket gateways routed via Redis, one message store ordered by a per-conversation seq, sync by cursor
 
@@ -165,10 +165,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** member lists cached; fan-out batched per gateway; receipts are per-member cursors, coalesced
 
-- The message is stored once, never copied per member. Member lists are cached in Redis and Chat service memory, keyed by member_version, which the head row read on every send (DD2) carries, so a removed member is never sent to
+- Stored once, never copied per member. Member lists are cached in Redis and Chat service memory, keyed by member_version, which the head row read on every send (DD2) carries, so a removed member is never sent to
 - One MGET of members' routes, grouped by gateway → \~250 RPCs in parallel; offline members get a push, and groups > \~100 push only mentions and the first unread
 - Receipts: "delivered / read up to N" raises delivered_seq / read_seq in the member row; the Chat service batches them per (group, member) for 2 s; one write covers every older message
-- Groups ≤ \~32 forward receipts live; bigger groups: each flush sends the sender a +k delta for that seq, the client sums them ("read by 37"); the exact list is computed on demand (read_seq ≥ seq)
+- Groups ≤ \~32 forward receipts live; bigger groups: the flush's conditional write returns the old read_seq; the instance groups (old, new] ranges per sender and sends each one "+k for seqs a..b" per 2 s; the client sums per message (approximate); exact list on demand
 
 **Size:** a busy 500-member group at 1 msg/s → \~250 socket sends/s, ≤ 500 ÷ 2 s ≈ 250 cursor writes/s on its partition
 

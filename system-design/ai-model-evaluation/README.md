@@ -1,6 +1,6 @@
 # Model Evaluation Platform · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/FzWrAR1FfahNUmAqhwELqt · PDF: [ai-model-evaluation.pdf](ai-model-evaluation.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/46egpUTEWV3RLRzWn18Gt8 · PDF: [ai-model-evaluation.pdf](ai-model-evaluation.pdf)
 
 > Part 2 · Design: every eval run is a versioned manifest expanded into per-sample work items; one worker pool generates and grades them, results are stored per sample, and release gates use paired statistics, not single scores
 
@@ -136,7 +136,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Hand-off: after writing the output to S3, the worker enqueues a grade item holding only the output reference, so a crash loses nothing; the grade lands in the same row, tied to that output hash
 - Cheap graders (exact match, regex, numeric tolerance) run inline in milliseconds, with no extra item
-- Code graders: the worker sends code and tests to the sandbox (microVM, no network, CPU and time limits); failing tests, a program crash or cpu_limit_exceeded (5 s CPU) is a fail; a worker-side timeout (30 s, ≥ 5× the CPU limit) or sandbox infra error is retried
+- Code graders: the worker sends code and tests to the sandbox (microVM, no network, CPU and time limits); failing tests, a crash, cpu_limit_exceeded (5 s CPU) or time_limit_exceeded (\~20 s wall clock, catches hangs) is a fail; a worker-side timeout (30 s) or sandbox infra error is retried up to 3 times, then the item is marked infra-error
 - Judge graders call a pinned judge model on a separate judge pool (a different model family) with a rubric; pairwise items (candidate vs baseline) swap positions; each judge version is calibrated on a human-labelled set
 - Size: \~600 grades/s, 2–3× at peak; \~10% code at \~5 s CPU ≈ 300–900 sandbox slots; judge suites add about one generation per sample on the judge pool
 
@@ -156,14 +156,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** a statistics library inside the Eval API computes confidence intervals, paired comparisons and gate results on demand from the per-sample rows
 
-- Error bars: bootstrap over prompts (averaging a prompt's n samples first); with 1k samples at 70% pass rate the standard error is \~1.4 points, so a 1-point move on one run is noise
-- Paired comparison: candidate and baseline are differenced per sample, removing easy-vs-hard variance, so fractions of a point become visible
-- Gate rule (non-inferiority): a suite passes only if the CI's lower end on the paired difference is above −margin (the allowed drop) and the score is above a floor; Šidák (99.95% one-sided lower bounds, α = 1 − 0.95^(1/100) ≈ 0.05%) keeps the chance of passing a real ≥-margin drop on any suite ≤ 5%; each margin is ≥ \~6.6× its paired SE (3.29 + 3.29), or n is raised, so an unchanged model passes all \~100 suites \~95% of the time
-- Dashboards flag significant drops with Benjamini–Hochberg; suites that move across reruns more than their CI are marked flaky and block until fixed or overridden
-- Release gate: names required suites, allowed drops and a baseline; the baseline is re-run only on suites whose version changed since its last run (budget ≤ 2× those suites' generations), so manifests differ only in the model; the result is recorded in the model registry
+- Error bars: bootstrap over prompts (a prompt's n samples averaged first); 1k samples at 70% give SE \~1.4 points, so a 1-point move is noise
+- Paired comparison: candidate minus baseline per sample removes easy-vs-hard variance, so fractions of a point show
+- Gate rule (non-inferiority): a suite passes if the 95% one-sided lower bound on the paired difference is above −margin (the allowed drop) and the score is above a floor. Shipping needs every suite to pass (intersection–union), so P(shipping a real ≥-margin drop) ≤ 5% with no correction; margins ≥ \~4.9× paired SE (1.645 + 3.29), or a larger n, let an unchanged model pass all \~100 suites \~95% of the time
+- Dashboards flag drops with Benjamini–Hochberg; suites that move across reruns more than their CI are flaky and block until fixed
+- Release gate: required suites, allowed drops and a baseline, re-run only on changed suites (≤ 2× their generations) so only the model differs; result → model registry
 
-**Trade-off:** I chose an in-process library computing on demand because a suite is at most \~500k rows and a bootstrap takes seconds. A separate stats service with precomputed results also works and is better for dashboards over thousands of runs; I'd switch if compare or gate queries took over \~10 s.
+**Trade-off:** I chose an on-demand in-process library (≤ \~500k rows, seconds per bootstrap) and plain 95% bounds, since all-must-pass caps the risk; Šidák needs \~1.8× the samples. A precomputing stats service suits dashboards over thousands of runs; I'd switch if gate queries took over \~10 s.
 
 **When things fail:** a suite in a gate errors out → the gate fails closed and names the suite; a human can override with a logged reason that expires after one release
 
-**In the interview:** "A stats library in the Eval API computes paired per-sample CIs against a re-run baseline. A suite passes if its 99.95% lower bound beats −margin; margins ≥ \~6.6× SE let an unchanged model pass."
+**In the interview:** "A stats library in the Eval API computes paired per-sample CIs against a re-run baseline. Every suite's 95% lower bound must beat −margin, which caps shipping a real drop at 5%; margins ≥ \~4.9× SE let an unchanged model pass."

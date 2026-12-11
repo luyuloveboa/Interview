@@ -1,6 +1,6 @@
 # Dropbox · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/E48gz5kZaS1JS2ARKAdnK7 · PDF: [dropbox.pdf](dropbox.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/Ht4agu3u74qFAv1ih96tpp · PDF: [dropbox.pdf](dropbox.pdf)
 
 > Part 2 · Design: bytes go straight to S3 in chunks; a change log per namespace keeps devices in sync
 
@@ -99,17 +99,17 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** chunked uploads straight to S3 with presigned URLs; Chunk GC job
 
-- The client splits the file into \~8 MB chunks and hashes each (SHA-256). POST /files (or /versions) sends the hash list; the new version stays `uploading`
+- The client splits the file into \~8 MB chunks and hashes each; POST /files (or /versions) sends the hash list; the version stays `uploading`
 - upload-urls returns presigned PUTs for the next \~100 chunks the server doesn't have; after a crash the same call returns only what's still missing. Each URL is for one key, \~15 min, and carries the chunk's SHA-256, so S3 rejects corrupted bytes
-- Before signing, File service inserts a pending chunk row (unique S3 key, unreferenced_since = created_at) ON CONFLICT DO NOTHING, so a concurrent call gets the same key. S3's event marks it stored
-- /complete adds a reference to each chunk in batches of \~500 (the version row records the last batch, so a retry doesn't count twice): UPDATE … ref_count + 1, clear unreferenced_since WHERE state = 'stored' (S3 HEAD first if no event yet). A hash not updated is returned as missing, so a version never references a pending or deleted chunk. Then it marks the version committed; a new file goes live and is logged in that last transaction
+- Before signing, File service adds a pending chunk row (unique S3 key, unreferenced_since set) ON CONFLICT DO NOTHING; S3's event marks it stored
+- /complete adds a reference to each chunk in batches of \~500 (the version records the last batch, so retries don't double-count): UPDATE … ref_count + 1, clear unreferenced_since WHERE state = 'stored' (S3 HEAD if no event yet). A batch with any hash not updated rolls back and returns it as missing (the version keeps its last good batch), so no version references a pending or deleted chunk. The last batch commits the version; a new file goes live and is logged there
 - Size: 50 GB is \~6,400 chunks, uploaded 4–8 at a time
 
 **Trade-off:** I chose presigned direct-to-S3 uploads because bandwidth and durability become S3's problem and resuming is just "which hashes are missing?". Proxying through upload servers also works and is better when bytes must be inspected or encrypted inline (virus scan, our own keys); I'd switch if compliance required that.
 
 **When things fail:**
 
-- Network drops → retry that one chunk. Upload abandoned → a sweeper marks versions `uploading` for \~7 days as abandoned; their chunks never got a reference, so Chunk GC deletes them
+- Network drops → retry that one chunk. Upload abandoned → a sweeper marks versions `uploading` for \~7 days as abandoned and decrements the refs of their committed batches, so Chunk GC deletes chunks left unreferenced
 
 **In the interview:** "The client cuts files into 8 MB chunks, hashes them and uploads straight to S3 with presigned URLs. Resuming is just asking which hashes the server still lacks; /complete then commits the version."
 

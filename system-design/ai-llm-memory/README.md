@@ -1,6 +1,6 @@
 # LLM Long-term Memory · system design, step by step
 
-Whiteboard (Claude artifact): https://claude.ai/artifact/GrsRGT5mDH177TFhZ8aK96 · PDF: [ai-llm-memory.pdf](ai-llm-memory.pdf)
+Whiteboard (Claude artifact): https://claude.ai/artifact/JRFXQ1oibLtQUYTLJVVetH · PDF: [ai-llm-memory.pdf](ai-llm-memory.pdf)
 
 > Part 2 · Design: extract facts after the chat goes idle, a memory block frozen per conversation, deletes that reach every copy
 
@@ -96,7 +96,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** a due time on the conversation row; Extractor workers; embeddings on memory rows
 
 - Each turn already writes the conversation row; it also sets extract_due_at = now + 10 min, so a later turn pushes it out and extraction runs once the chat is idle
-- A sparse index on (bucket, extract_due_at) lists due chats; a worker claims one by pushing it to now + 5 min (the lease), cleared on success; temporary chat → never set; memory off → set, but the job only chunks (UI search still works) and search_past_chats is off
+- A sparse index on (bucket, extract_due_at) lists due chats; a worker claims one by pushing it to now + 5 min (the lease), cleared on success; temporary chat → never set; memory off → set, but the job only chunks and still advances extracted_upto (so those turns are never extracted later); search_past_chats is off
 - It reads user turns after extracted_upto and the nearest existing memories (cosine over ≤ 1,000 rows, in process)
 - A small LLM gets the new turns + those neighbors and returns ops: ADD, UPDATE, DELETE or NONE ("moved to Kirkland" updates "lives in Seattle")
 - One transaction in the user's partition applies the ops and advances extracted_upto, conditioned on row versions and edit_version (bumping it), so a retry or parallel job can't apply twice. "Remember X" is a tool call that writes at once
