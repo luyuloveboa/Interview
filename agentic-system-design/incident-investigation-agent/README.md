@@ -1,6 +1,6 @@
 # Incident Investigation Agent · system design, step by step
 
-**Company tags:** `Google` `Meta`
+**Company tags:** `Google`
 
 > Part 2 · Design: each incident gets one investigation, keyed by incident id in a SQL jobs DB; a fixed code first pass checks recent deploys and config changes, error change points, dependency health, similar past incidents and the runbook, and posts cited findings in \~2 min; only sev2+ incidents, or on request, go on to a budgeted agent loop that tests hypotheses with read-only, time-bounded, size-capped tools under the owning team's scopes; memory is an index of closed incidents with human-confirmed root causes; mitigations are proposals that a human approves and the existing deploy tool runs; changes ship only after a replay of past incidents
 
