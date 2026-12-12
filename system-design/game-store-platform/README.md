@@ -82,7 +82,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  CL[Client app] -- "POST /orders + idempotency key" --> ORD[Order service]:::new
+  CL[Client app] -- "POST /orders + idempotency key" --> ORD[API servers: POST /orders]:::new
   ORD -- "charge, keyed by order_id" --> PSP[Payment provider]
   PSP -- "webhook: paid" --> ORD
   ORD -- "confirmed → grant once" --> ENT[(Postgres: orders, entitlements)]:::new
@@ -100,7 +100,7 @@ flowchart LR
 **Changed:** an order state machine with an idempotency key; the entitlement is granted when the payment is confirmed, in the same transaction that marks the order fulfilled; launch uses a signed token the client keeps
 
 - **Order:** POST /orders inserts the order with (user_id, idempotency_key) unique, so a retried click returns the same order. A reload sends a new key, so the same transaction also checks per app: if the user owns the app it rejects, and the unique (user_id, app_id) index on open order_items makes it return the existing open order if it has the same apps, otherwise 409 naming the app already in an open order. The charge goes to the payment provider with order_id as its idempotency key, so a retry never charges twice
-- **Grant:** when the provider confirms (response or webhook, whichever comes first; the webhook carries only order_id, whose shard prefix routes it to the user's shard), one transaction sets the order to fulfilled and inserts the entitlements (ON CONFLICT: reactivate a revoked row, otherwise do nothing); the second confirmation finds the order fulfilled and does nothing. Order and entitlements live on the same user shard, so the transaction stays local
+- **Grant:** when the provider confirms (response or webhook, whichever comes first; the webhook carries only order_id, whose shard prefix routes it to the user's shard), one transaction sets the order to fulfilled and inserts the entitlements (ON CONFLICT: reactivate a revoked row, otherwise do nothing); the second confirmation finds the order fulfilled and does nothing; a paid confirmation for an order already failed (the reconciler closed it just before the charge landed) → refund it (key "refund:"+order_id), since the user may have bought again. Order and entitlements live on the same user shard, so the transaction stays local
 - **Reconciler:** every minute it asks the provider about orders older than 5 min still in created; paid ones are granted, failed ones closed, and if the provider has no charge after 30 min (the API crashed before charging) the order is closed as failed, so the user can buy again. A user is never charged without a game for more than a few minutes
 - **Library:** read from the user's shard, cached on the client; a gift writes the entitlement on the receiver's shard after the buyer's order is fulfilled, through an outbox row in the buyer's transaction
 - **Launch token:** the client asks for a token per (app, device): signed by our key, valid 14 days, refreshed in the background whenever the client is online. The game's launcher checks the signature and expiry locally with our public key, so launch needs no network

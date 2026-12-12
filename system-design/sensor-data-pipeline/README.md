@@ -33,7 +33,7 @@ Below the line: human labeling, blurring faces and plates, training itself, the 
 - PUT {upload URL} chunk bytes, with sha256 header · POST /logs/{log_id}/complete → verified, or still missing
 - POST /reprocess {label_version, filter} → backfill_id
 - POST /search {time range, polygon, tags, attributes, similar_to?, label_version?} → segments and scenarios, paged
-- POST /datasets/{name}/versions {query or segment list, label_version} → {version, manifest uri, hash}
+- POST /datasets/{name}/versions {query or segment list, label_version} → {version, state: pending | ready}; manifest uri and hash once ready
 
 ### Entities
 
@@ -42,7 +42,7 @@ Below the line: human labeling, blurring faces and plates, training itself, the 
 - **task** (relational DB): (segment_id, stage, version) PK, priority, state (queued / leased / done / failed), attempt, lease_until, failures, output key
 - **label_version**: name → stage versions (e.g. perception v7 + mining v3), state (backfilling / current / retired)
 - **scenario** (columnar table): segment_id, time range, type, attributes, geo cell, label_version
-- **dataset_version** (relational DB): (name, version), query, label_version, manifest uri, content hash, created_by
+- **dataset_version** (relational DB): (name, version), query, segment list, label_version, state (pending / ready / retired), manifest uri, content hash, created_by
 
 ## Part 2 · Design, step by step
 
@@ -172,8 +172,8 @@ flowchart LR
 - **Tables:** one row per segment (car, time range, geo cells, 1 Hz GPS track, weather, road type, embedding) and one per scenario (type, attributes such as speed and distance, time range), each tagged with label_version; files partitioned by day and sorted by geo cell, appended by the publish stage every few minutes
 - **Search:** time prunes partitions, a polygon becomes its covering geo cells and then an exact check on the GPS track, tags and attributes are column filters; queries use each segment's newest promoted label version (the current one where backfilled) unless one is named. "More like this clip" computes similarity on the embedding column after the filters
 - **Review:** results open in a viewer that streams just that segment's byte range from the raw chunks; the engineer drops bad clips and caps clips per scenario type and per place, so one busy intersection doesn't dominate
-- **Dataset version:** saving writes a manifest (segment_id, time range, raw chunk keys and byte ranges, label file keys at the pinned label version), its content hash, and a dataset_version row with the query that made it. Segments with no labels at the pinned version get tasks inserted at it; the manifest and hash are written once they are done, and the version is ready then, as with a cold restore. Train, validation and test are split by geo cell hash, so the same place isn't in both. Versions are immutable; a new query or label version is a new version, shown as a diff of added and removed clips. Training pins name and version, and checks the hash
-- **Retention:** each night the lifecycle job reads all live manifests and moves raw data older than 90 days to cold storage, skipping pinned segments. Saving a version with clips already cold restores them first; the version is ready once they are hot. Retiring a dataset version releases its pins
+- **Dataset version:** saving records at once a dataset_version row with the query, the segment list and the label version; this is the pin, honored by the lifecycle job and the output cleanup. Segments with no labels at that version get tasks; when they finish, the service writes the manifest (segment_id, time range, raw chunk keys and byte ranges, label file keys) and its content hash, and the version is ready, as with a cold restore. Train, validation and test are split by geo cell hash, so the same place isn't in both. Versions are immutable; a new query or label version is a new version, shown as a diff of added and removed clips. Training pins name and version, and checks the hash
+- **Retention:** each night the lifecycle job reads the segment lists of all live dataset versions, pending or ready, and moves raw data older than 90 days to cold storage, skipping pinned segments. Saving a version with clips already cold restores them first; the version is ready once they are hot. Retiring a dataset version releases its pins
 
 **Size:** scenarios \~10 per segment → 7.2M/day × \~500 B ≈ 3.6 GB/day; segments 720k/day × \~3 KB (1 KB is a 512-dim fp16 embedding, \~300 B the 20-point GPS track) ≈ 2.2 GB/day; together \~5.8 GB/day ≈ 2.1 TB/year, small. A 30-day scenario search reads 216M rows but only the filtered columns, a few GB → seconds. Unfiltered similarity over a year: 263M × 1 KB ≈ 263 GB, tens of seconds. Raw: 90 days hot = 180 PB; pinned past 90 days, e.g. 5M segments × 2.8 GB = 14 PB. A 1M-clip manifest × \~200 B = 200 MB
 

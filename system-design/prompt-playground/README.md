@@ -2,7 +2,7 @@
 
 **Company tags:** `Anthropic` `OpenAI`
 
-> Part 2 · Design: a version is an immutable manifest of content hashes, so versions share every unchanged part; the live draft is the last version plus a small op log autosaved every second; pasted documents and long outputs live once per workspace in the object store and are fetched by hash; a run is a row plus a worker that streams from the LLM gateway into a stream buffer, the browser reads it over SSE and resumes after drops, and Stop cancels the upstream call within a second
+> Part 2 · Design: a version is an immutable manifest of content hashes, so versions share every unchanged part; the live draft is one row per prompt, overwritten every second with what changed since the last version; pasted documents and long outputs live once per workspace in the object store and are fetched by hash; a run is a row plus a worker that streams from the LLM gateway into a stream buffer, the browser reads it over SSE and resumes after drops, and Stop cancels the upstream call within a second
 
 Diagrams are Mermaid. Orange = new or changed in that step. Limits, token reserve-and-settle and metering are the ones in [LLM API Gateway](../llm-api-gateway/README.md); the stream buffer and SSE resume work as in [Chat assistant](../chatgpt/README.md) DD1; real-time co-editing, if asked, would use OT as in [Collaborative docs](../google-docs/README.md). This design focuses on what differs: storing many small edits of big prompts, very large prompts, and a run path the user can compare, cancel and replay.
 
@@ -30,23 +30,23 @@ Below the line: real-time co-editing, evaluation datasets and batch runs, execut
 
 ### API
 
-- POST /prompts → prompt_id · GET /prompts/{id} → head version + draft (base version, ops since)
-- POST /prompts/{id}/draft/ops {client_id, base_version_id, seq, ops} → ack (autosave)
+- POST /prompts → prompt_id · GET /prompts/{id} → head version + draft row
+- PUT /prompts/{id}/draft {client_id, seq, base_version_id, manifest, changed small parts inline, edit lists on large parts} → ack (autosave)
 - POST /blobs:check {hashes} → missing hashes and presigned upload URLs · POST /blobs:confirm {hash} → blob row (after a paste-time upload)
-- POST /prompts/{id}/versions {base_version_id, up_to_seq, manifest, changed small parts inline} → version_id (Save) · GET /prompts/{id}/versions?cursor=
-- POST /run-groups {version_id, or base_version_id + up_to_seq + manifest + changed small parts inline to commit the draft in the same request; variables (values ≤ 16 KB inline, larger ones as part hashes), columns: [{model, params}]} → group_id, run_ids
+- POST /prompts/{id}/versions {same body as the draft PUT} → version_id (Save) · GET /prompts/{id}/versions?cursor=
+- POST /run-groups {version_id, or the draft PUT's body to commit the draft in the same request; variables (values ≤ 16 KB inline, larger ones as part hashes), columns: [{model, params}]} → group_id, run_ids
 - GET /run-groups/{id}/stream (SSE, Last-Event-ID) · POST /runs/{id}/cancel · GET /runs/{id}
-- GET /versions/{id}/parts/{hash} → bytes if inline, else a presigned GET (workspace member, or a share token that resolves to this version and whose manifest holds this hash) · GET /prompts/{id}/parts/{hash} → same, for a hash in the draft's ops (workspace member only)
+- GET /versions/{id}/parts/{hash} → bytes if inline, else a presigned GET (workspace member, or a share token that resolves to this version and whose manifest holds this hash) · GET /prompts/{id}/parts/{hash} → same, for a hash in the draft (workspace member only)
 - POST /prompts/{id}/shares {version_id?} → link · GET /shares/{token} → manifest · DELETE /shares/{id} · POST /shares/{token}/fork
 
 ### Entities
 
 IDs (prompt_id, version_id, group_id, run_id) are ULIDs with the workspace's shard as a prefix, so a route keyed by any of them goes straight to its shard
 
-- **prompt** (Postgres, sharded by workspace_id): prompt_id, workspace_id, owner_id, title, head_version_id, saved_version_id (moved only by Save), draft_base_version_id, draft_seq, draft_client_id, deleted_at
+- **prompt** (Postgres, sharded by workspace_id): prompt_id, workspace_id, owner_id, title, head_version_id, saved_version_id (moved only by Save), deleted_at
 - **prompt_version** (same shard): version_id (ULID), prompt_id, parent_version_id, author_id, manifest (JSONB: model, params, variables (a value over 16 KB as its part hash), system and messages as lists of part hashes), label, created_at
 - **blob** (same shard): (workspace_id, sha256) PK, size, bytes inline if ≤ 16 KB else object key, last_seen_at
-- **draft_op** (same shard): (prompt_id, seq) PK, client_id, ops (part path, offset, delete count, inserted text or part hash)
+- **draft** (same shard, one row per prompt): prompt_id PK, base_version_id, client_id, seq, manifest (JSONB), changed small parts (path → text), edit lists on large parts (hash → [(offset, delete count, text)]), updated_at
 - **run** (same shard, partitioned by month): run_id, group_id, prompt_id, version_id, user_id, model, params, variables (values over 16 KB as part hashes), state (queued / running / done / cancelled / failed), output (text inline if ≤ 16 KB), output_blob_hash (object store, only for longer outputs), preview (200 chars), prompt_tokens, output_tokens, ttft_ms, lease_owner, lease_until
 - **share_link** (small global table, looked up by token_hash): token_hash PK, workspace_id, prompt_id, version_id (null = latest saved), created_by, revoked_at
 
@@ -88,36 +88,36 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  FE[Browser: editor + IndexedDB queue of unacked ops]:::new -- "autosave: small ops every 1 s" --> API[API servers]
-  API -- "append (prompt_id, seq)" --> OPS[(Postgres: draft_op)]:::new
+  FE[Browser: editor + IndexedDB copy of the draft]:::new -- "autosave: whole draft every 1 s" --> API[API servers]
+  API -- "overwrite one row per prompt" --> DR[(Postgres: draft)]:::new
   FE -- "Run or Save: manifest of part hashes" --> API
-  API -- "insert immutable version" --> PG[(Postgres: prompt, prompt_version, blob)]:::new
+  API -- "insert immutable version, reset draft" --> PG[(Postgres: prompt, prompt_version, blob)]:::new
   V[Viewer with share token] -- "read-only, fork" --> API
   API -- "token hash → version" --> SH[(Postgres: share_link)]:::new
   classDef new stroke:#f60,stroke-width:3px
-  class FE,OPS,PG,SH new
+  class FE,DR,PG,SH new
 ```
 
-#### DD1 · A version is a manifest of hashes; the draft is a short op log
+#### DD1 · A version is a manifest of hashes; the draft is one row
 
 **Problem:** users edit a few characters at a time but save often; full copies make writes and history grow with prompt size, not with what changed
 
-**Changed:** versions are immutable snapshots of pointers to content-addressed parts; the live draft is the last version plus a log of small ops; a run or save folds the draft into a new version
+**Changed:** versions are immutable snapshots of pointers to content-addressed parts; the live draft is one row per prompt, overwritten every second with what changed since its base version; a run or save turns the draft into a new version
 
-- **Version:** a manifest (\~1 KB) of model, params, variables, and the system message and each message as a list of part hashes; a variable value over 16 KB (say a pasted {{document}}) is a part too, stored by hash. Each part's text is stored once as a blob keyed by (workspace_id, SHA-256). Two versions that differ in one message share every other blob, so a version costs \~1 KB plus what changed, and opening any old version is one row plus its blobs, with no replay
-- **Draft:** while typing, the browser batches edits every \~1 s into ops (part path, offset, delete count, inserted text) and appends them as draft_op (prompt_id, seq). A paste over 16 KB is hashed and uploaded at once (/blobs:check, DD2), kept in IndexedDB until then; the browser then calls /blobs:confirm, the server HEADs the object and inserts its blob row (last_seen_at = now), and only then does its op insert the part's hash, so the op and the later commit reference a real row; edits inside it stay small ops. Postgres never rewrites the big text. Opening a prompt = base version + replay its ops
-- **Commit:** Run or Save sends {base_version_id, up_to_seq, manifest} plus the small changed parts inline (Run does it inside POST /run-groups, so version and runs commit in one request); large parts were uploaded at paste time, and a document edited in place is uploaded as a new part first (DD2). up_to_seq is the browser's last op seq, unacked ops included (the manifest already holds their bytes). In one transaction the server hashes and inserts the inline blob rows, checks every manifest hash has a row, inserts the version (parent = base), and compare-and-sets draft_base from base to it only if draft_seq ≤ up_to_seq and no other client appended since base; it sets draft_seq = up_to_seq and deletes ops ≤ up_to_seq. Of two commits from one base only the first wins; the loser gets "edited in another tab". The browser then resends only ops typed after up_to_seq, on the new base. After 200 ops without a commit it commits a hidden autosave version so replay stays short; a rerun with no changes reuses the head version
-- **One writer:** an append is a conditional update of the prompt row, succeeding only if base_version_id = draft_base and seq = draft_seq + 1; a stale tab gets "edited in another tab" and reloads. A resent (client_id, seq) ≤ draft_seq is acked, not applied twice; unacked ops wait in IndexedDB and are resent on reconnect
-- **History and diff:** the version list is metadata only; diffing two versions compares manifests by hash, fetches only the parts that differ and diffs them in the browser; restore = first commit the current draft as a version (so unsaved edits stay in history), then commit the old manifest as the new head with up_to_seq = the browser's last op seq (as in Commit, with the same compare-and-set), which clears every op; the browser blocks typing until the ack and reloads from the restored version, so no op replays at the wrong offsets
-- **Share:** a link carries a random 128-bit token; only its hash is stored, pointing to one version or to "latest", which is saved_version_id: the last version saved with Save, never a Run or hidden autosave version, so a link never shows unfinished edits; revoke sets revoked_at. A token grants only the version it resolves to now and the hashes in that version's manifest; the viewer never gets parent_version_id, so it can't walk back to earlier versions that held a since-removed secret. Fork copies the manifest and the blob rows it references into the viewer's workspace (a server-side object copy for big parts), so the fork doesn't depend on the original
+- **Version:** a manifest (\~1 KB) of model, params, variables, and the system message and each message as a list of part hashes; a variable value over 16 KB is a part too. Each part's text is stored once as a blob keyed by (workspace_id, SHA-256). Two versions that differ in one message share every other blob, so a version costs \~1 KB plus what changed, and opening any old version is one row plus its blobs, with no replay
+- **Draft:** every \~1 s while typing, the browser PUTs the whole draft: its manifest plus the text of each small part changed since the base version. A document over 16 KB is only a hash: it is uploaded and confirmed at paste time (DD2), and edits inside it are kept in the draft as a short list of (offset, delete count, text) on that hash; past 16 KB of edits the browser uploads the edited document as a new part. The server overwrites the row, so opening a prompt is base version + draft row, and IndexedDB holds the current draft until it is acked
+- **One writer:** the browser keeps one save or commit in flight, each with its client_id and an increasing seq. A save succeeds only if the row's base is the browser's base and the row's (client_id, seq) is what this tab last saw, or is this tab's own with a lower seq; a late duplicate of an older save is acked and ignored. If another tab saved in between, the check fails: "edited in another tab", reload
+- **Commit:** Run or Save sends the same body as a save (Run inside POST /run-groups, so version and runs commit in one request); an edited document is first uploaded as a new part (DD2). In one transaction the server hashes and inserts the inline parts as blob rows, checks every manifest hash has a row, inserts the version (parent = base), moves head_version_id to it and resets the draft row to the new base with no changes, under the same check as a save, so of two commits from one base only the first wins. The next save simply goes on the new base; a rerun with no changes reuses the head version
+- **History and diff:** the version list is metadata only; a diff compares manifests by hash and fetches only the parts that differ. Restore = commit the draft (so unsaved edits stay in history), then commit the old manifest as the new head; the browser blocks typing until the ack and reloads
+- **Share:** a link carries a random 128-bit token; only its hash is stored, pointing to one version or to "latest", which is saved_version_id (moved only by Save, never by a Run), so a link never shows unfinished edits; revoke sets revoked_at. A token grants only the version it resolves to now and the hashes in its manifest, never parent_version_id, so a viewer can't walk back to a version that held a since-removed secret. Fork copies the manifest and its blob rows into the viewer's workspace
 
-**Size:** 1M versions/day × (\~1 KB manifest + \~2 KB of changed parts) ≈ 3 GB/day, plus 20k new pasted documents × 200 KB ≈ 4 GB/day → \~7 GB/day (\~2.6 TB/year) instead of 1M × 43 KB ≈ 43 GB/day (\~16 TB/year) for full copies. Autosave: 5k op batches/s × \~300 B ≈ 1.5 MB/s instead of 215 MB/s; Postgres sees \~10k small writes/s (an op insert plus the prompt row's compare-and-set) across workspace shards
+**Size:** 1M versions/day × (\~1 KB manifest + \~2 KB of changed parts) ≈ 3 GB/day, plus 20k new pasted documents × 200 KB ≈ 4 GB/day → \~7 GB/day (\~2.6 TB/year) instead of 1M × 43 KB ≈ 43 GB/day (\~16 TB/year) for full copies. Autosave: 5k saves/s × \~5 KB (manifest + changed small parts) ≈ 25 MB/s instead of 215 MB/s, as 5k single-row updates/s across shards
 
-**When things fail:** an autosave write fails → the ops stay in IndexedDB and are resent, so at most \~1 s of typing is ever unacked; a commit dies halfway → nothing of it is written, because blob rows and the version are written in one transaction; a document uploaded for it that nothing references is removed by GC (DD2)
+**When things fail:** a save fails → the next one carries the whole draft anyway, and IndexedDB keeps it across a tab crash; a commit dies halfway → nothing of it is written (one transaction); an orphaned upload is swept by GC (DD2)
 
-**Trade-off:** I chose content-addressed snapshots for versions and ops only for the live draft: any version opens in one read, parts dedup, and keystroke writes stay tiny. Storing each version as a delta from the previous one is smaller still, but opening an old version replays the chain; I'd add delta compression only if blob storage became the main cost.
+**Trade-off:** I chose content-addressed versions plus a draft row overwritten every second: any version opens in one read, parts dedup, and a save is one idempotent write with nothing to replay. An op log writes \~15× fewer bytes and is better once real-time co-editing needs ops for OT anyway; I'd add delta-compressed versions only if blob storage became the main cost.
 
-**In the interview:** "A version is an immutable manifest of content hashes, so versions share every unchanged part; the draft is the last version plus a short op log autosaved every second, folded into a new version on Run or Save."
+**In the interview:** "A version is an immutable manifest of content hashes, so versions share every unchanged part; the draft is one row, overwritten every second with what changed since that version, and Run or Save turns it into a new version."
 
 ### Step 2 · DD2 Very large prompts and outputs
 
@@ -142,7 +142,7 @@ flowchart LR
 
 - **Upload:** a pasted document becomes its own part. The browser hashes it, asks which hashes are missing, and PUTs only those with presigned URLs; the object store checks the SHA-256 sent with the upload, so nobody can store wrong bytes under a hash. A paste-time upload is confirmed right away (/blobs:confirm: HEAD, then insert the blob row), so pasting the same contract into another prompt uploads nothing
 - **Small stays inline:** parts ≤ 16 KB (most of them; median prompt 4 KB) live in the Postgres blob row, and outputs ≤ 16 KB (average 2 KB) in the run row itself, so normal saves and runs never touch the object store and dropping an old run partition frees its outputs
-- **Editor:** document blocks show collapsed (name, size, token count, first lines); opening one uses a virtualized viewer that renders only visible lines. A web worker counts tokens, so the user sees whether the prompt fits the model's context before running. Edits inside a document are ordinary draft ops (DD1); the document is uploaded once when pasted, and an edited document is uploaded again as a new part at commit
+- **Editor:** document blocks show collapsed (name, size, token count, first lines); opening one uses a virtualized viewer that renders only visible lines. A web worker counts tokens, so the user sees whether the prompt fits the model's context before running. Edits inside a document are kept in the draft row as a short edit list on its hash (DD1); the document is uploaded once when pasted, and again as a new part at commit or once its edits pass 16 KB
 - **Run assembly:** parts are immutable, so each server that starts runs (the run service in DD3) caches them in memory by hash and builds the request from the manifest, resolving large variable values from the blob store the same way; the request to the gateway carries the full text
 - **Outputs:** the run row keeps a 200-character preview and token counts, so history and compare lists load without fetching outputs; the full output is fetched when a run is opened
 - **Access:** a blob is read only through a version, draft or run the caller may read (workspace member, or a share token that resolves to that version now and whose manifest holds the hash), via GET /versions/{id}/parts/{hash} (or /prompts/{id}/parts/{hash} for a hash only in the draft), never by bare hash. Dedup and /blobs:check are per workspace, so nobody can probe whether another workspace holds a document

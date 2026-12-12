@@ -8,7 +8,7 @@
 
 An HR web app stores one row per employee (name, title, department, manager, salary) behind `GET /employees/{id}` and `PATCH /employees/{id}`, which apply at once. Add: an admin schedules a change that takes effect on a future date ("title becomes Director on Jan 1"). Show scheduled and past changes in the History tab. Part 2: how a change becomes effective. Part 3: backdated changes. In the AI-assisted variant, about 20 minutes are left to code the backend and tests.
 
-Assumptions to confirm: the effective date is a calendar date in the company's time zone; fields are manager, department, salary, title; several fields can change in one submission; cancel of a pending change is in scope for the API version and out of scope for the UI version; payroll learns of applied and backdated changes through the existing event bus (if not, history rows are the audit trail and payroll polls them).
+Assumptions to confirm: the effective date is a calendar date in the company's time zone; fields are manager, department, salary, title; several fields can change in one submission; cancel of a pending change is in scope for the API version and out of scope for the UI version; payroll learns of applied and backdated changes through the existing event bus (if not, payroll polls the outbox table).
 
 ## Scale
 
