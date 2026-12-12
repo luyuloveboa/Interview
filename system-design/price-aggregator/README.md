@@ -2,9 +2,9 @@
 
 **Company tags:** `Databricks`
 
-> Part 2 · Design: a search server fans out to every seller that carries the ISBN with async I/O, gives each seller its own timeout, circuit breaker and concurrency cap, and streams the lowest prices to the user as they arrive, closing at a 3 s deadline; a shared price cache with a short TTL and a "doesn't carry it" entry cuts seller calls by \~10×, and the price is checked live at checkout; an order is written with an outbox row in one transaction, a relay publishes it, and workers claim the order and call the seller with the order id as the idempotency key, so a lost publish, a duplicate message or a crash never loses or doubles an order
+> Part 2 · Design: a search server fans out to every seller that carries the ISBN with async I/O, gives each seller its own timeout, circuit breaker and concurrency cap, and streams the lowest prices to the user as they arrive, closing at a 3 s deadline; a shared price cache with a short TTL and a "doesn't carry it" entry cuts seller calls by \~10×, and the price is checked live at checkout; the order row is the work item: workers poll for due orders, claim one with a lease and call the seller with the order id as the idempotency key, asking the seller first on any retry, so a crash, a duplicate or a timeout never loses or doubles an order
 
-Diagrams are Mermaid. Orange = new or changed in that step. Card authorize and capture with idempotency keys work as in [Payment](../payment/README.md), where the outbox is read from the database log; per-endpoint circuit breakers for third parties we don't control come from [Webhook Delivery](../webhook-delivery/README.md); the sharded in-memory cache works as in [Distributed Cache](../distributed-cache/README.md). This design focuses on what differs: asking 200 slow, flaky sellers at once while a user waits, and placing one order with a seller exactly once.
+Diagrams are Mermaid. Orange = new or changed in that step. Card authorize and capture with idempotency keys work as in [Payment](../payment/README.md); per-endpoint circuit breakers for third parties we don't control come from [Webhook Delivery](../webhook-delivery/README.md); the sharded in-memory cache works as in [Distributed Cache](../distributed-cache/README.md). This design focuses on what differs: asking 200 slow, flaky sellers at once while a user waits, and placing one order with a seller exactly once.
 
 ## Part 1 · Requirements, API and data model
 
@@ -38,7 +38,6 @@ Below the line: title or author search (assume a catalog maps it to an ISBN), se
 - **seller** (SQL DB): seller_id, adapter config (endpoint, format, currency), rate limit, supports_idempotency_key
 - **offer** (price cache): (isbn, seller_id) → price, shipping, currency, condition, stock, fetched_at; or "doesn't carry", fetched_at
 - **order** (SQL DB): order_id, user_id, idempotency_key (unique per user), isbn, seller_id, expected_total, state (pending / placing / placed / failed), lease_until, attempts, seller_order_id, reason
-- **outbox** (same SQL DB): id, order_id, event, payload, created_at, published_at
 
 ## Part 2 · Design, step by step
 
@@ -103,9 +102,9 @@ flowchart LR
 
 **When things fail:** a seller hangs → its calls time out at its own budget and the rest of the page is unaffected; a seller is down → its breaker opens after a few seconds and later searches skip it at no cost; a search server dies mid-search → the client's stream breaks and it re-sends the search to another server (cheap after DD2, the answers are cached)
 
-**Trade-off:** I chose to do the fan-out inside the search server that holds the user's connection, because it needs no queue and no hand-off of results. The alternative is a queue of seller calls with workers publishing results back to the connection's server; it survives a server crash mid-search, but adds two components for a 3 s request that the client can simply retry. I'd switch only if a search took minutes, for example sellers that answer by callback.
+**Trade-off:** I chose to fan out inside the search server that holds the user's connection because it needs no queue and no hand-off of results. A queue of seller calls survives a server crash mid-search but adds two components for a 3 s request the client can retry; I'd switch only if a search took minutes.
 
-**In the interview:** "One server fans out to every seller with non-blocking I/O, gives each seller its own timeout, breaker and concurrency cap inside a 3 s deadline, and streams the lowest prices every 200 ms, so a slow seller only loses its own row."
+**In the interview:** "One server fans out to every seller with non-blocking I/O, gives each its own timeout, breaker and concurrency cap inside a 3 s deadline, and streams the lowest prices every 200 ms, so a slow seller only loses its row."
 
 ### Step 2 · DD2 Cache prices without lying to the user
 
@@ -130,7 +129,7 @@ flowchart LR
 - **Layout:** one hash per ISBN, field = seller_id, value = offer or "doesn't carry", with fetched_at; one read returns every seller's entry. Sharded by ISBN, a replica per shard
 - **Freshness:** an offer younger than 10 min is used as is; 10–60 min old it is shown at once with its age and refreshed in the same search; older is dropped. "Doesn't carry" is kept 7 days (catalogs change slowly; out of stock is an offer, kept 10 min), so a repeat search asks \~60 sellers, not 200; only the first search of a book in a week asks all 200
 - **Late answers:** the 3 s deadline now only closes the stream; each call runs to its own timeout (2 × p95, at most 10 s) and its answer is still written to the cache, so the next search has the slow seller's price
-- **Hot ISBNs:** a new bestseller searched 100 times a second would refresh each seller 100 times; before calling, the server takes a 5 s refresh lock per (isbn, seller) in the cache (set-if-absent), and the losers show the cached price, so each seller gets at most one refresh per ISBN per few seconds
+- **Hot ISBNs:** a new bestseller searched 100 times a second would refresh each seller 100 times; before calling, the server takes a refresh lock per (isbn, seller) in the cache (set-if-absent) that lives as long as the call's timeout (≤ 10 s), and the losers show the cached price (with no entry yet, they re-read the cache once just before the deadline), so each seller gets at most one call per ISBN at a time
 - **Rate limit:** each seller's limit is split across the search servers (limit ÷ number of servers, a local token bucket); when the bucket is empty the server shows the stale price with its age or skips the seller, and order calls (DD3) get a reserved share
 - **Checkout:** the checkout page calls the chosen seller live; if the price went up the user sees the new one before buying, and expected_total goes into the order so the seller (or our worker) rejects a later rise
 
@@ -140,41 +139,36 @@ flowchart LR
 
 **Trade-off:** I chose to pull with a short TTL because it works with every seller's existing price API. Price feeds pushed by sellers would keep the cache fresh without calls, but each seller would need to build one; I'd add feeds for the few big sellers that carry most books and keep pulling for the long tail.
 
-**In the interview:** "A shared cache keyed by ISBN keeps each seller's last answer for 10 minutes and a 'doesn't carry it' answer for a week, a refresh lock stops stampedes on hot books, and the chosen price is checked live at checkout, so we call sellers 10 times less without selling at a stale price."
+**In the interview:** "A shared cache keeps each seller's last answer for 10 minutes and 'doesn't carry it' for a week, a refresh lock stops stampedes, and checkout re-checks the price live, so we call sellers 10 times less."
 
 ### Step 3 · DD3 Place each order exactly once
 
 ```mermaid
 flowchart LR
   US[User] -- "POST /orders + idempotency key" --> OS[Order service]:::new
-  OS -- "one transaction: order row + outbox row" --> DB[(SQL DB: orders, outbox)]:::new
-  RE[Outbox relay]:::new -- "poll unpublished rows" --> DB
-  RE -- "publish, then mark published" --> Q[Message queue]
-  Q --> W[Order workers: claim, call, record]:::new
-  W -- "authorize and capture, key = order_id" --> PSP[Payment provider]
+  OS -- "insert order row, state pending" --> DB[(SQL DB: orders)]:::new
+  W[Order workers: claim, call, record]:::new -- "every 100 ms claim due orders with a lease" --> DB
+  W -- "authorize, capture, void; key = order_id + step" --> PSP[Payment provider]
   W -- "place order, key = order_id" --> SEL[Seller APIs]
-  REC[Reconciler]:::new -- "stuck or unknown orders" --> DB
   classDef new stroke:#f60,stroke-width:3px
-  class OS,DB,RE,W,REC new
+  class OS,DB,W new
 ```
 
-#### DD3 · Outbox for the publish, idempotency keys for the seller
+#### DD3 · The order row is the work item, the order id is the seller's idempotency key
 
-**Problem:** the order row and the queue message can't commit together, so a failed publish strands the order; at-least-once delivery, relay retries and worker crashes all produce duplicates, and a seller call that times out may or may not have placed the order
+**Problem:** the order row and the queue message can't commit together, so a failed publish strands the order; at-least-once delivery and worker crashes produce duplicates, and a seller call that times out may or may not have placed the order
 
-**Changed:** the order and an outbox row are written in one transaction and a relay publishes from the outbox; a worker claims the order with a conditional update and calls the seller with order_id as the idempotency key; a reconciler finishes anything stuck
+**Changed:** drop the queue: workers poll the orders table for due orders, claim one with a lease, and call the seller with order_id as the idempotency key; a retry after a crash first asks the seller what happened
 
-- **Accept:** POST /orders inserts the order (pending) and an outbox row in one transaction; (user_id, idempotency_key) is unique, so a double click or client retry returns the same order_id. The user sees "order received" only after the commit
-- **Relay:** every 100 ms it reads unpublished outbox rows (skipping rows locked by another relay), publishes each with order_id as the message key, then sets published_at. A crash between the publish and the update publishes the row again: duplicates are expected and handled below
-- **Claim:** the worker runs UPDATE order SET state = placing, lease_until = now + 2 min, attempts = attempts + 1 WHERE order_id = ? AND (state = pending OR (state = placing AND lease_until < now)); if no row changes, another worker has it or it is done, so it acks and stops
-- **Pay and place:** it authorizes the card with order_id as the payment key, then calls the seller with order_id as the idempotency key and expected_total, with a 30 s timeout, well under the 2 min lease, so no second worker claims while a call is still running; the seller returns the same seller_order_id for a repeated key. For a seller without idempotency keys we send order_id as its order reference and look it up before any retry
-- **Record:** capture the payment (key = order_id), then UPDATE to placed with seller_order_id WHERE state = placing, then ack; payment first, so a crash in between is redone by the next attempt, never left placed but unpaid. A rejection (out of stock, price above expected_total) voids the authorization, then sets failed with the reason; the user is notified either way
-- **Reconciler:** every minute it re-publishes pending orders older than 5 min (a lost message) and re-checks placing orders whose lease expired by asking the seller by order_id: found → capture (key = order_id) and mark placed; not found → set it back to pending and re-publish, so it is retried with the same key; after 2 h of a seller being down it fails the order and voids the authorization, and when the seller is back it looks up the order_id and cancels any order it finds
+- **Accept:** POST /orders inserts the order (pending); (user_id, idempotency_key) is unique, so a double click or client retry returns the same order_id. The user sees "order received" only after the commit, and there is nothing else to publish, so nothing is lost between two systems
+- **Claim:** every 100 ms a worker selects up to 10 due orders (pending, or placing with lease_until < now) with FOR UPDATE SKIP LOCKED and in the same transaction sets state = placing, lease_until = now + 2 min, attempts = attempts + 1; two workers never hold the same order, and an order whose worker died comes back when its lease expires
+- **Pay and place:** it authorizes the card (key = order_id:auth), then calls the seller with order_id as the idempotency key and expected_total, with a 30 s timeout, well under the 2 min lease, so no second worker claims while a call is still running; the seller returns the same seller_order_id for a repeated key. On a retry (attempts > 1) it first looks the order up at the seller by order_id; for a seller without idempotency keys we send order_id as its order reference, so this lookup is what prevents a second order
+- **Record:** capture the payment (key = order_id:capture), then UPDATE to placed with seller_order_id WHERE state = placing; payment first, so a crash in between is redone by the next attempt, never left placed but unpaid. A rejection (out of stock, price above expected_total) voids the authorization (key = order_id:void) and sets failed with the reason; if capture fails, the worker cancels the seller order by order_id, then sets failed. The user is notified either way
 
-**Size:** 20 orders/s at peak → 40 inserts/s (order + outbox) and \~3 updates per order, \~100 writes/s: one SQL primary with a replica. The relay adds \~50 ms on average. 200k orders/day × 2 KB ≈ 400 MB/day; outbox rows are deleted after 7 days. Seller order calls: 20/s, taken from the reserved share of each seller's rate limit
+**Size:** 20 orders/s at peak → 20 inserts/s and \~3 updates per order, \~80 writes/s; polling is \~100 small indexed queries/s on a partial index of due orders: one SQL primary with a replica. Polling adds \~50 ms on average. 200k orders/day × 2 KB ≈ 400 MB/day. Seller order calls: 20/s, taken from the reserved share of each seller's rate limit
 
-**When things fail:** queue down → orders are still accepted and wait in the outbox; the relay catches up when it returns. Relay publishes twice → the second message finds the order placing or placed and is acked. Worker dies after the seller call but before recording → the lease expires, the reconciler finds the order at the seller by order_id, captures and marks it placed. Seller times out → unknown outcome, so we retry with the same key or look up by reference; never a new order
+**When things fail:** worker dies after the seller call but before recording → the lease expires, the next worker finds the order at the seller by order_id, captures and marks it placed. Seller times out → unknown outcome, so the next attempt retries with the same key or looks up by reference; never a new order. Seller down for 2 h → the worker voids the authorization and fails the order, and keeps retrying only a cancel by order_id until the seller answers. DB primary down → POST /orders fails before "order received", and the client retries with the same key
 
-**Trade-off:** I chose a polling relay over the outbox table because at 20 orders/s a query every 100 ms is nothing and it needs no extra component. Reading the database's change log (as in Payment) removes the polling and the added latency; I'd switch at thousands of orders per second. At this rate workers could even poll the outbox directly with no queue; I keep the queue because notifications and analytics read the same events.
+**Trade-off:** I chose workers polling the order table over an outbox, relay and queue because the order row is already the work item and the claim removes duplicates; at 20 orders/s polling is nothing. A queue is better when other consumers need the events or at thousands of orders/s; then I'd add an outbox read from the database log, as in Payment.
 
-**In the interview:** "The order and an outbox row commit in one transaction, a relay publishes from the outbox so a failed publish is just retried, and a worker claims the order with a conditional update and calls the seller with the order id as the idempotency key, so duplicates and timeouts never place a second order."
+**In the interview:** "The order row is the work item: a worker claims it with a lease and calls the seller with the order id as the idempotency key, asking the seller first on a retry, so nothing is lost or doubled."

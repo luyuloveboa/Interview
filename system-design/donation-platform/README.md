@@ -2,7 +2,7 @@
 
 **Company tags:** `DoorDash`
 
-> Part 2 · Design: each donation is a row keyed by the donor's idempotency key, written before any charge, and that key is also the processor's idempotency key, so no retry can charge twice; the API accepts a donation in milliseconds and a queue feeds charge workers at the processor's rate, with jittered backoff, a circuit breaker and a dead-letter queue that is resolved by looking the charge up, never by charging blindly; an append-only ledger is reconciled daily against the processor's settlement report, and charities are paid from that ledger with idempotent transfers and a small reserve for chargebacks
+> Part 2 · Design: each donation is a row keyed by the donor's idempotency key, written before any charge, and that key is also the processor's idempotency key, so no retry can charge twice; the API accepts a donation in milliseconds and a queue feeds charge workers at the processor's rate, with jittered backoff and a circuit breaker; donations still unresolved after 12 tries are marked unknown and resolved by looking the charge up, never by charging blindly; an append-only ledger is reconciled daily against the processor's settlement report, and charities are paid from that ledger with idempotent transfers and a small reserve for chargebacks
 
 Diagrams are Mermaid. Orange = new or changed in that step. The charge state machine and processor recovery work as in [Payment](../payment/README.md), absorbing a spike as in [Flash Sale](../flash-sale/README.md), and retries with backoff as in [Webhook Delivery](../webhook-delivery/README.md); this design focuses on what differs: a three-day campaign whose peak is 5× the processor's limit, and paying out the money correctly at the end.
 
@@ -107,11 +107,11 @@ flowchart LR
 
 **When things fail:** API crashes after the charge → the webhook or the sweeper finds it by reference; the processor answers late after the sweeper retried → the same key returns the same charge; a donor who really submits twice from two devices gets two donations, as with any shop, and support refunds on request
 
-**Trade-off:** I chose to write the row first and pass our id as the processor's idempotency key because then every retry, from the donor, the API or the sweeper, is safe without coordination. A lock per donation stops two calls at the same moment but not a retry after a timeout whose charge went through; I'd add one only if the processor had no idempotency keys.
+**Trade-off:** I chose to write the row first and pass our id as the processor's idempotency key because then every retry is safe without coordination. A lock per donation stops two calls at the same moment but not a retry after a timeout whose charge went through; I'd add one only if the processor had no idempotency keys.
 
 **In the interview:** "The donor's idempotency key is the donation's primary key, the row is written before the charge, and the same key goes to the processor, so a retry from anywhere returns the first charge instead of making a second."
 
-### Step 2 · DD2 Smooth the spike with a queue, retries and a dead-letter queue
+### Step 2 · DD2 Smooth the spike with a queue, retries and a resolver
 
 ```mermaid
 flowchart LR
@@ -121,34 +121,35 @@ flowchart LR
   Q --> W[Charge workers: 2k/s cap, breaker]:::new
   W -- "charge, key = donation_id" --> PSP[Payment processor]
   W -- "retryable: back with delay" --> Q
-  W -- "after 12 tries" --> DLQ[(Dead-letter queue)]:::new
-  DLQ --> SW[Resolver: look up, then replay or close]:::new
-  W --> DB
+  W -- "after 12 tries: state unknown" --> DB
+  SW[Resolver: scan unknown, look up, then replay or close]:::new -- "rows in unknown" --> DB
+  SW -- "look up by reference" --> PSP
+  SW -- "replay, same key" --> Q
   CDN[CDN: page and total, 2 s TTL]:::new --> TV[Site and TV total]
   classDef new stroke:#f60,stroke-width:3px
-  class DB,Q,W,DLQ,SW,CDN new
+  class DB,Q,W,SW,CDN new
 ```
 
 #### DD2 · Accept every donation now, charge at the rate the processor can take
 
 **Problem:** the peak is 5× what the processor allows, and its latency rises exactly when we need it most
 
-**Changed:** the API only inserts the row and enqueues its id; charge workers call the processor at its limit; retryable errors wait in the queue with backoff, and donations that keep failing go to a dead-letter queue
+**Changed:** the API only inserts the row and enqueues its id; charge workers call the processor at its limit; retryable errors wait in the queue with backoff, and donations that keep failing are marked unknown for the resolver
 
 - **Accept:** the API inserts the row (DD1) and publishes donation_id, then answers 202 "thank you, we're processing your gift". If publishing fails it answers 503 and the donor's retry with the same key publishes again. For a crash between insert and publish, the resolver re-publishes rows still in received after 10 min, but only while the queue, delayed retries included, is nearly empty
 - **Workers:** 50 workers, each capped at 40 charges/s and 200 calls in flight, together 2k/s. Each reads the row first (already succeeded or failed → ack), then charges with the DD1 key and applies the result with the conditional update
 - **Retry:** a timeout, 5xx, 429 or network error goes back to the queue with a delay that doubles from 2 s to a 5 min cap, with full jitter so retries don't arrive in waves: 12 tries over at most \~24 min. A decline or invalid token is final → failed, and the donor gets an email with a link to give again
 - **Circuit breaker:** if over half of a worker's calls fail within 10 s, it stops pulling for 10 s and then sends a few probes. Messages wait in the queue without using up tries, so an outage costs time, not donations
-- **Dead letters:** the DD1 sweeper becomes the resolver (the webhook handler stays as it was). After 12 tries the row goes to unknown and the message to the dead-letter queue. The resolver looks each one up by reference: charged → succeeded; failed → failed; not found and under 24 h since the first try → replay to the queue with the same key; otherwise failed, and the donor is emailed. It never charges without a lookup first
-- **Total:** the success update also adds the amount to one of 16 counter rows for that charity on that shard (picked at random, so no hot row); a job sums the 32k counter rows every 2 s, and the CDN serves /campaign/total with a 2 s TTL. The donation page is static, from the CDN
+- **Dead letters:** the DD1 sweeper becomes the resolver (the webhook handler stays as it was). After 12 tries the worker sets the row to unknown and acks; the resolver scans rows in unknown (as it scans received) and looks each one up by reference: charged → succeeded; failed → failed; not found and under 24 h since the first try → replay to the queue with the same key; otherwise failed, and the donor is emailed. It never charges without a lookup first
+- **Total:** the success update also adds the amount to one of 16 counter rows for that charity on that shard (picked at random, so no hot row); a job sums the 32k counter rows every 2 s, and the CDN serves /campaign/total with a 2 s TTL. The donation page is static, from the CDN. The total counts charged gifts, so at the appeal it trails accepted ones by a few minutes
 
 **Size:** peak 10k/s for \~1 min = 600k donations; workers take 2k/s, so 480k wait when the minute ends and they clear 4 min later: the slowest donor gets the result \~4 min after giving (5 min after the appeal starts). Queue: 600k × \~1 KB = 600 MB. DB: 10k inserts/s + 2k result updates/s (each one transaction with its counter and outbox rows) = 12k write transactions/s over 4 shards = 3k/s each. In flight: 2k/s × 1 s ≈ 2k calls; the cap of 50 × 200 = 10k keeps 2k/s even if mean latency rises to 5 s. Total: 1M viewers polling every 5 s = 200k reads/s, all CDN hits; the origin sees one read per edge every 2 s
 
 **When things fail:** processor down for 30 min during an evening at 500/s → 900k donations wait in the queue; after it recovers they drain at 2k/s while 500/s still arrive, so \~10 min. A worker dies mid-call → the message becomes visible again and the retry uses the same key. A payment_token expires (24 h) before the charge → failed and the donor is emailed
 
-**Trade-off:** I chose accept-then-charge with a queue, so nobody is turned away at the peak, at the cost of a confirmation that can take minutes. The alternative is to charge synchronously behind a waiting room that admits 2k/s, which gives an instant answer but makes donors wait or leave during the TV appeal; I'd use it if the peak fit under the processor's limit. The donations table could also be the queue (rows by next_try_at), which saves a component; I'd do that below \~2k inserts/s.
+**Trade-off:** I chose accept-then-charge with a queue, so nobody is turned away at the peak, at the cost of a confirmation that can take minutes. A waiting room admitting 2k/s gives an instant answer but turns donors away during the appeal; I'd use it if the peak fit under the processor's limit.
 
-**In the interview:** "The API writes the row and enqueues it, workers charge at the processor's 2k/s with jittered backoff and a circuit breaker, and after 12 tries a donation goes to a dead-letter queue where we look the charge up before deciding, so the spike costs minutes, not donations or double charges."
+**In the interview:** "The API writes the row and enqueues it; workers charge at the processor's 2k/s with jittered backoff and a breaker, and stuck donations are looked up before any retry, so the spike costs minutes, not donations."
 
 ### Step 3 · DD3 Reconcile with the processor and pay charities correctly
 
@@ -171,7 +172,7 @@ flowchart LR
 **Changed:** an append-only ledger written with each state change; a daily reconciliation against the processor's settlement report; payouts computed from the reconciled ledger and sent with their own idempotency key
 
 - **Ledger:** the success update writes a donation entry (+amount, charity) in the same transaction, so state and ledger never disagree. Fees, refunds and chargebacks are new negative entries; nothing is edited, mistakes are fixed by reversing entries. A charity's balance = sum of its entries − its payouts
-- **Reconcile:** each day the processor publishes a report of charges, fees, refunds and chargebacks with our reference. The reconciler loads each line into the shard that owns its donation_id and joins there. Every entry carries a unique source key (the report line id; donation_id + type for the donation entry) and is inserted ON CONFLICT DO NOTHING, so a rerun never adds an entry twice. Matched → add the fee entry. The processor charged but we show failed or unknown → mark succeeded, add the entry and send the receipt (we took the money, so the gift counts). We show succeeded but the processor has nothing after 3 days, or amounts differ → an exception for finance, and that amount is held back from payout. Two charges with one reference → refund the second, and book its charge, fee and refund lines to the platform, not the charity, so the charity's balance is unchanged and the fee is ours
+- **Reconcile:** each day the processor publishes a report of charges, fees, refunds and chargebacks with our reference. The reconciler loads each line into the shard that owns its donation_id and joins there. Every entry carries a unique source key (the report line id; donation_id + type for the donation entry) and is inserted ON CONFLICT DO NOTHING, so a rerun never adds an entry twice. Matched → add the fee entry. The processor charged but we show unknown → mark succeeded through the normal success transaction (counter, ledger entry, receipt). The processor charged but we show failed → refund it and email the donor; the donor was told it failed and may have given again, so keeping it could charge them twice for one gift. The row stays failed (the final-state rule holds), and its charge, fee and refund lines are booked to the platform, so the charity's balance and the total are unchanged; the refund uses donation_id as its idempotency key, so a rerun can't refund twice. We show succeeded but the processor has nothing after 3 days, or amounts differ → an exception for finance, and that amount is held back from payout. Two charges with one reference → refund the second, and book its charge, fee and refund lines to the platform, not the charity, so the charity's balance is unchanged and the fee is ours
 - **When:** daily during the campaign, so problems surface early; the processor settles 2 days after each charge, so the last report arrives on day 5
 - **Payout:** on day 14, for each charity with no open exceptions (others wait only for the disputed amount), payout = balance − a 1% reserve. A payout row (payout_id = campaign, charity, round) is inserted first, then the transfer goes out with payout_id as its idempotency key; a rerun first looks up any created or sent payout by payout_id and sends only if the processor has none, so a crash can't pay twice even after the 24 h key window; the processor's payout report moves it to paid. A returned transfer → failed, the balance goes back, and a new round is made once the bank details are fixed
 - **Controls:** finance approves the batch only if its total equals the reconciled ledger; a change of a charity's bank account is verified out of band and holds payouts for 7 days; each charity gets a statement listing its donations, fees and deductions
@@ -181,6 +182,6 @@ flowchart LR
 
 **When things fail:** the report is late or broken → that day's reconciliation waits and payouts wait with it, nothing is paid unmatched; the reconciler crashes → rerun; entries it already wrote are skipped by their source key; chargebacks beyond the reserve → the charity's balance goes negative and is recovered from later payouts or invoiced
 
-**Trade-off:** I chose to collect into our account and pay charities from a reconciled ledger because charities need no setup with the processor and we control the timing and the statement. The alternative is the processor's split payment, which routes each charge's money straight to the charity's account; I'd switch if all charities were already onboarded with the processor, since it removes our payout step and most of the reconciliation.
+**Trade-off:** I chose to collect into our account and pay charities from a reconciled ledger because charities need no setup with the processor. The alternative is the processor's split payment, which routes each charge's money straight to the charity's account; I'd switch if all charities were already onboarded with the processor, since it removes our payout step and most of the reconciliation.
 
-**In the interview:** "Every success writes a ledger entry in the same transaction, a daily job matches the processor's settlement report by our reference and sends mismatches to finance, and charities are paid from the reconciled balance with an idempotent payout per round and a 1% reserve for chargebacks."
+**In the interview:** "Each success writes a ledger entry in the same transaction, a daily job matches the processor's settlement report, a late charge on a failed gift is refunded, and charities are paid from the reconciled balance with a 1% reserve."

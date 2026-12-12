@@ -2,7 +2,7 @@
 
 **Company tags:** `DoorDash`
 
-> Part 2 · Design: order events are partitioned by courier and deduplicated; each change recomputes the courier's whole day from its stored events and writes only the difference to a double-entry ledger, so duplicates do nothing and late events become adjustments; every payout is a row with its own id and a ledger hold, sent to the external payment service with that id as the idempotency key and reconciled daily against its settlement file; payout requests are accepted whatever the service's state, instant cash-outs go first, the weekly batch starts with a \~33 h buffer, and only payouts never sent may move to a second payment service
+> Part 2 · Design: order events are partitioned by courier and deduplicated; each change recomputes the courier's whole day from its stored events and writes only the difference to a double-entry ledger, so duplicates do nothing and late events become adjustments; every payout is a row with its own id and a ledger hold, sent to the external payment service with that id as the idempotency key and reconciled daily against its settlement file; payout requests are accepted whatever the service's state, instant cash-outs go first, and the weekly batch starts with a \~33 h buffer, so a day-long outage still pays by Wednesday
 
 Diagrams are Mermaid. Orange = new or changed in that step. Idempotency keys against an external payment service, timeouts with an unknown outcome and three-way reconciliation work as in [Payment](../payment/README.md); dedup of an at-least-once event stream as in [Ad Click Aggregator](../ad-click-aggregator/README.md); retries with backoff and a circuit breaker as in [Webhook Delivery](../webhook-delivery/README.md). This design focuses on what differs: pay is a function of a courier's whole day, not of one event, and money goes out to people, not in.
 
@@ -42,7 +42,7 @@ Below the line: dispatch, tips and customer charges, taxes and year-end forms, b
 - **courier_day** (same shard): (courier_id, day) PK, credited_total, version
 - **ledger_entry** (same shard, append-only, double-entry): entry_id, account (courier available / in_payout; per-shard platform accounts pay_expense, payout_clearing, fees), amount (+/−), ref (a courier_day version, or payout_id + step); unique (ref, account), one row per account per step
 - **balance** (same shard): courier_id → available, in_payout; kept equal to the sum of entries, updated in the same transaction
-- **payout** (same shard): payout_id PK, courier_id, kind (instant / weekly), amount, idempotency_key (unique per courier), service (A / B), state (requested / sending / unknown / paid / failed / returned / cancelled)
+- **payout** (same shard): payout_id PK, courier_id, kind (instant / weekly), amount, idempotency_key (unique per courier), state (requested / sending / unknown / paid / failed / returned / cancelled)
 - **pay_rule** (config, versioned): rate per active minute by concurrency (1 order $0.30, 2 orders $0.40, 3+ $0.45); peak multipliers by zone and 15-min slot
 
 ## Part 2 · Design, step by step
@@ -107,7 +107,7 @@ flowchart LR
 - **Dedup:** the event is inserted with PK (courier_id, event_id) and unique (courier_id, order_id, type); a conflict is a redelivery, or the same fact sent by both the phone and the server, and nothing else happens. The transaction commits before the log offset, so a crash in between replays the event and it dedups
 - **Recompute, then diff:** pay is a pure function of the day's set of events: sort by event_time, walk the timeline, and for each active minute with k orders pay rate(k), split evenly across them, times each order's multiplier. An order belongs to the day it was accepted and all its events are filed under that day, so one that crosses midnight is priced whole; to count k the walk also counts the neighbouring day's orders active in the same minutes but pays only its own, and an event of an order that overlaps a neighbouring day's order recomputes both days in the same transaction. A day has \~40 events, so this takes microseconds. new_total − credited_total goes to the ledger as one delta with ref (courier_id, day, version+1). Arrival order no longer matters
 - **Fixed inputs:** the peak multiplier is locked when the order is accepted (the courier saw it on the offer) and travels on the accepted event; a day uses the pay rule version in force that day, so a recompute months later gives the same answer
-- **Gaps:** a delivered without its accepted can't be priced, so the app shows that order as pending. After 30 min the service fetches the order's timestamps and locked multiplier from the order service and stores them as an event; a real one arriving later hits the unique (order, type) and is dropped
+- **Gaps:** a delivered without its accepted can't be priced, so the app shows that order as pending; its events are filed with day = null until the accepted is stored, then get its day and that day is recomputed. After 30 min the service fetches the order's timestamps and locked multiplier from the order service and stores them as an event; a real one arriving later hits the unique (order, type) and is dropped
 - **Late events:** an event days late still goes into its order's day (a day past the 35 hot days is first reloaded from the object store, never recomputed from a partial set); the delta lands in today's available balance as "adjustment for <day>". A late cancel can make it negative; the balance may go below zero and is taken from future earnings, never pulled back from a bank
 - **Near real time:** after the commit the service pushes the new day total and changed order lines to the app; GET /earnings reads a replica, a few hundred ms behind
 - **Nightly recompute:** the log is archived to the object store; each night a job compares the last 7 days of every courier's archived events with the stored ones on (courier_id, order_id, type), the dedup key, and re-publishes any missing event to the log, where it dedups and is recomputed as usual (so the fix lives in the stored events and the next recompute keeps it); a recomputed total that still differs is a bug: alert
@@ -116,9 +116,9 @@ flowchart LR
 
 **When things fail:** a consumer crashes → it replays from the last offset and every replayed event dedups; a shard primary fails → its standby takes over in \~30 s, events wait in the log and earnings show \~30 s late; a bad pay rule ships → fix it as a new version for the affected days and recompute them; the deltas correct every balance
 
-**Trade-off:** I chose recompute-the-day-and-diff over streaming windows with a watermark, because a courier-day is tiny and recomputing from the full set makes duplicates and any lateness harmless, with no watermark to tune. Event-time windows with a watermark (as in the click aggregator) fit when one key gets far too many events to recompute; I'd switch only if a "day" stopped being small.
+**Trade-off:** I chose recompute-the-day-and-diff over event-time windows with a watermark, because a courier-day is tiny and recomputing from the full set makes duplicates and lateness harmless, with no watermark to tune. Windows fit when one key gets too many events to recompute; I'd switch only if a "day" stopped being small.
 
-**In the interview:** "Events are keyed by courier and deduplicated on event id and on (order, type), the earnings service recomputes the courier's whole day from its stored events on each change and writes only the difference to the ledger in the same transaction, so duplicates are no-ops and late events become adjustments."
+**In the interview:** "Events are keyed by courier and deduplicated; each change recomputes the courier's whole day from stored events and writes only the difference to the ledger in one transaction, so duplicates are no-ops and late events become adjustments."
 
 ### Step 2 · DD2 Exactly-once payouts: ledger and reconciliation
 
@@ -143,20 +143,20 @@ flowchart LR
 **Changed:** a payout row with its own id, created together with a ledger hold, is the only thing a worker sends; that id is the idempotency key at the payment service; every step is a double-entry ledger entry; a daily reconciliation compares us with the service
 
 - **Request:** POST /cashouts inserts the payout (unique per courier and idempotency_key) and moves the money available → in_payout in one transaction, after checking on the locked balance row that available ≥ amount + fee. A retried tap returns the same payout. Earnings of pending orders aren't available yet
-- **Weekly:** on Monday the weekly job creates one payout per courier with a positive balance, with payout_id = hash(courier_id, week), so a rerun or a second job instance hits the PK and creates nothing. It pays min(available at the week close, available now), read on the locked balance row in the same transaction as the hold, so money cashed out after the close is not paid twice; later deltas go to next week
+- **Weekly:** on Monday the weekly job creates one payout per courier with a positive balance, with payout_id = hash(courier_id, week), so a rerun or a second job instance hits the PK and creates nothing. It pays min(available at the week close, available now), read on the locked balance row in the same transaction as the hold, so money cashed out after the close is not paid twice; available at the close = the sum of the courier's available entries up to the close (append-only, so exact). Later deltas go to next week; a failed weekly payout's money returns to available and goes out by cash-out or next week
 - **Send:** workers take requested payouts (per shard, skip-locked), move each to sending, and call the service with payout_id as the idempotency key. The service keeps keys for 30 days (assumed), so a retry of the same id never pays twice
 - **Unknown:** a timeout sets unknown; the worker asks the service for the status by id, or retries with the same id. A payout never gets a new id while its outcome is unknown; only a confirmed failure returns the hold and lets a new payout be created
 - **Ledger steps:** each in the same transaction as the payout's state change. Request: available → in_payout, fee → fees (one available row of −(amount + fee)). Paid: in_payout → payout_clearing. Failed or cancelled: in_payout → available, and the fee back fees → available (one available row of +(amount + fee)). Returned by the bank days later: payout_clearing → available, and the app asks the courier to fix the bank account. Entries are never edited, mistakes are fixed with reversals, and each (ref, account) is unique, so a duplicate webhook writes nothing
 - **Webhooks:** checked by signature; a webhook for a payout we don't know is an alert
 - **Daily reconciliation:** three-way: payout rows ↔ ledger ↔ the service's settlement file (payout_id, amount, status). Also: our payout_clearing total equals what left our funding account at the service, every shard's entries sum to zero, and every cached balance equals its entries. Paid there but unknown here → apply the service's result; ours but missing there for 2 days → alert; failed here but paid there → page and debit the courier's available for it (may go negative, taken from future earnings as in DD1); amounts differ or a payout we never made → page and freeze that courier's payouts
 
-**Size:** Monday: 2M weekly payouts at 200/s ≈ 10,000 s ≈ 2.8 h, plus 500k instant; \~4 ledger rows per payout (hold and settle, 2 rows each) → 2.5M × 4 = 10M rows, a quarter of a day's earnings rows. The settlement file has \~2.5M lines and is reconciled in minutes
+**Size:** Monday: 2M weekly payouts at 200/s ≈ 10,000 s ≈ 2.8 h, plus 500k instant; \~4 ledger rows per weekly payout (hold and settle, 2 each), 5 per instant one (plus the fee) → 2M × 4 + 0.5M × 5 ≈ 10.5M rows, about a quarter of a day's earnings rows. The settlement file has \~2.5M lines and is reconciled in minutes
 
 **When things fail:** a worker crashes after the call → the payout stays in sending; a sweeper moves sending older than 5 min to unknown and resolves it by id; the service pays but its webhook is lost → the status check or the next day's file settles it; a bank rejects a payout → returned, the money goes back to available
 
-**Trade-off:** I chose a double-entry ledger with holds over a balance column, because every cent traces to an order or a payout and reconciliation has something exact to compare, at about 2 rows per movement. A balance column with an audit log is simpler and fine for credits that never leave the system; once real money goes out through someone else, I'd always use the ledger.
+**Trade-off:** I chose a double-entry ledger with holds over a balance column, because every cent traces to an order or payout and reconciliation has something exact to compare. A balance column with an audit log is fine for credits that never leave the system; once real money goes out through someone else, I'd use the ledger.
 
-**In the interview:** "Each payout is a row created with a ledger hold in one transaction, sent with its own id as the idempotency key and never re-sent under a new id until the service confirms it failed, every step is a double-entry ledger entry, and a daily three-way reconciliation against the settlement file catches anything we missed."
+**In the interview:** "Each payout is a row created with a ledger hold in one transaction, sent with its id as the idempotency key and never re-sent under a new id until a confirmed failure; daily three-way reconciliation catches the rest."
 
 ### Step 3 · DD3 Keep the pay SLA when the payment service is down
 
@@ -167,29 +167,26 @@ flowchart LR
   WK[Weekly job: Monday 00:00, done by 03:00]:::new --> LDB
   LDB --> PW[Payout workers: instant first, then weekly]:::new
   PW --> CB[Circuit breaker, retries with the same payout_id]:::new
-  CB --> PSA[Payment service A]
-  CB -- "only payouts never sent" --> PSB[Payment service B]:::new
+  CB --> PS[External payment service]
   classDef new stroke:#f60,stroke-width:3px
-  class WK,PW,CB,PSB new
+  class WK,PW,CB new
 ```
 
 #### DD3 · Couriers get paid on time through a day-long outage
 
 **Problem:** the SLA is ours, but the money moves through someone else; when the service is down for minutes or a day, cash-outs fail and the Monday batch misses Wednesday
 
-**Changed:** payouts are accepted into our ledger whatever the service's state and sent from a queue; instant goes before weekly; the weekly batch starts early enough to absorb a long outage; payouts never sent can go to a second payment service
+**Changed:** payouts are accepted into our ledger whatever the service's state and sent from a queue; instant goes before weekly; the weekly batch starts early enough to absorb a day-long outage
 
 - **Accept, then send:** POST /cashouts only writes our DB (DD2), so it works during an outage; the app shows "requested, sending soon" with an estimate. A courier can cancel a payout not yet sent, and the hold and the fee go back to available
 - **Breaker and retry:** after a run of errors or timeouts the workers stop sending and probe every 30 s; retries use jittered backoff and the same payout_id. Workers send instant payouts before weekly ones and stay under the service's 200/s, so a recovery doesn't trip its rate limit
 - **Weekly buffer:** the week closes Sunday 24:00 local; the batch starts Monday 00:00 and submits 2M payouts in \~3 h. To land by Wednesday the service needs them by Tuesday 12:00 (assumed), so there are \~33 h of buffer
-- **Second service, only for payouts never sent:** each courier's bank account is tokenized at both services at onboarding. The service a payout goes to is set by the same compare-and-set that moves it requested → sending. Requested payouts move to B: instant ones once the outage passes 15 min, weekly ones when the buffer drops below 12 h. A payout in sending or unknown at A stays with A until A answers, so nobody can be paid twice
 - **Visible state:** the app shows each payout's state; ops sees the breaker, the backlog and the time left to the cutoff. Earnings (DD1) don't depend on the service and keep flowing
-- **Reconciliation:** runs per service, each against its own settlement file (DD2)
 
-**Size:** A down for 6 h from Monday 00:00: the 2M weekly payouts wait (buffer is 33 h, so they stay with A), and the first 15 min of instant ones (15 × 60 s × \~6/s ≈ 5k) wait before B takes the rest. When A is back, 2M at 200/s drain in \~2.8 h, so weekly pay is submitted by \~09:00 Monday, far ahead of the Tuesday cutoff. At most \~30/s × 10 s timeout = 300 instant payouts are caught in unknown at A when it fails
+**Size:** the service down for 24 h from Monday 00:00: the 2M weekly payouts and \~500k instant ones wait in our ledger, couriers see "sending soon". From Tuesday 00:00, 2.5M at 200/s drain in \~3.5 h, instant first, so weekly pay is submitted by \~03:30 Tuesday, ahead of the 12:00 cutoff. At most \~30/s × 10 s timeout = 300 instant payouts are caught in unknown when it fails
 
-**When things fail:** A comes back → unknown payouts are resolved by id first, then sending resumes; B is down too → everything waits in our ledger, couriers see the delay, weekly still has its buffer; A is up but slow → timeouts count as errors for the breaker
+**When things fail:** the service comes back → unknown payouts are resolved by id first, then sending resumes; an outage past \~30 h → weekly pay misses Wednesday, couriers see why and ops is paged well before the cutoff; the service is up but slow → timeouts count as errors for the breaker
 
-**Trade-off:** I chose a queue plus a weekly batch that starts with a \~33 h buffer, and a second service only for payouts never sent, because the buffer absorbs most outages for weekly pay and moving only unsent payouts keeps exactly-once without coordinating two services. One service is simpler (one integration, one settlement file, one bank token per courier); I'd drop B if outages last hours, not days, and couriers accept a delayed cash-out with a clear message.
+**Trade-off:** I chose an accept-then-send queue plus a weekly batch with a \~33 h buffer over a second payment service, because the buffer covers a day-long outage and a delayed cash-out with a clear message meets the SLA. If asked: a second service is better if instant cash-outs must keep flowing during outages; I'd add it only for payouts never sent.
 
-**In the interview:** "Payout requests only write our ledger, workers send them later with the same id behind a circuit breaker, instant goes first, the weekly batch starts with a 33-hour buffer, and only payouts that were never sent may switch to a second payment service, so the SLA survives an outage without paying anyone twice."
+**In the interview:** "Payout requests only write our ledger; workers send them later with the same id behind a circuit breaker, instant first, and the weekly batch starts with a 33-hour buffer, so a day-long outage still pays by Wednesday."

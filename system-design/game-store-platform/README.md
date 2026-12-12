@@ -39,8 +39,8 @@ Below the line: reviews, friends and chat, multiplayer servers, the developer up
 ### Entities
 
 - **app**: app_id, title, prices by region, release_at, current build per branch (public, beta)
-- **order** (Postgres, sharded by user_id): order_id (embeds the user's shard), user_id, idempotency_key (unique per user), amount, state (created / paid / fulfilled / refunded / failed)
-- **order_item** (same shard): order_id, user_id, app_id, open (true while the order is created or paid); unique (user_id, app_id) where open
+- **order** (Postgres, sharded by user_id): order_id (embeds the user's shard), user_id, idempotency_key (unique per user), amount, state (created / fulfilled / refunded / failed)
+- **order_item** (same shard): order_id, user_id, app_id, open (true while the order is created); unique (user_id, app_id) where open
 - **entitlement** (Postgres, sharded by user_id): (user_id, app_id) PK, source order_id, state (active / revoked), granted_at
 - **build**: build_id, app_id, manifest uri; **manifest**: files → list of (chunk hash, offset, size)
 - **chunk** (object store + CDN): hash → encrypted, compressed bytes (\~1 MB)
@@ -85,9 +85,9 @@ flowchart LR
   CL[Client app] -- "POST /orders + idempotency key" --> ORD[Order service]:::new
   ORD -- "charge, keyed by order_id" --> PSP[Payment provider]
   PSP -- "webhook: paid" --> ORD
-  ORD -- "paid → grant once" --> ENT[(Postgres: orders, entitlements)]:::new
+  ORD -- "confirmed → grant once" --> ENT[(Postgres: orders, entitlements)]:::new
   REC[Reconciler]:::new -- "orders stuck in created" --> PSP
-  CL -- "launch token, cached on device" --> TOK[Token service]:::new
+  CL -- "launch token, cached on device" --> TOK[API servers: sign launch token]:::new
   TOK --> ENT
   classDef new stroke:#f60,stroke-width:3px
   class ORD,ENT,REC,TOK new
@@ -99,20 +99,20 @@ flowchart LR
 
 **Changed:** an order state machine with an idempotency key; the entitlement is granted when the payment is confirmed, in the same transaction that marks the order fulfilled; launch uses a signed token the client keeps
 
-- **Order:** POST /orders inserts the order with (user_id, idempotency_key) unique, so a retried click returns the same order. A reload sends a new key, so the same transaction also checks per app: if the user owns the app it rejects, and the unique (user_id, app_id) index on open order_items makes it return the existing open order instead of a second one. The charge goes to the payment provider with order_id as its idempotency key, so a retry never charges twice
-- **Grant:** when the provider confirms (response or webhook, whichever comes first; the webhook carries only order_id, whose shard prefix routes it to the user's shard), one transaction sets the order to paid → fulfilled and inserts the entitlements (ON CONFLICT: reactivate a revoked row, otherwise do nothing); the second confirmation finds the order fulfilled and does nothing. Order and entitlements live on the same user shard, so the transaction stays local
-- **Reconciler:** every minute it asks the provider about orders older than 5 min still in created; paid ones are granted, failed ones closed. A user is never charged without a game for more than a few minutes
+- **Order:** POST /orders inserts the order with (user_id, idempotency_key) unique, so a retried click returns the same order. A reload sends a new key, so the same transaction also checks per app: if the user owns the app it rejects, and the unique (user_id, app_id) index on open order_items makes it return the existing open order if it has the same apps, otherwise 409 naming the app already in an open order. The charge goes to the payment provider with order_id as its idempotency key, so a retry never charges twice
+- **Grant:** when the provider confirms (response or webhook, whichever comes first; the webhook carries only order_id, whose shard prefix routes it to the user's shard), one transaction sets the order to fulfilled and inserts the entitlements (ON CONFLICT: reactivate a revoked row, otherwise do nothing); the second confirmation finds the order fulfilled and does nothing. Order and entitlements live on the same user shard, so the transaction stays local
+- **Reconciler:** every minute it asks the provider about orders older than 5 min still in created; paid ones are granted, failed ones closed, and if the provider has no charge after 30 min (the API crashed before charging) the order is closed as failed, so the user can buy again. A user is never charged without a game for more than a few minutes
 - **Library:** read from the user's shard, cached on the client; a gift writes the entitlement on the receiver's shard after the buyer's order is fulfilled, through an outbox row in the buyer's transaction
 - **Launch token:** the client asks for a token per (app, device): signed by our key, valid 14 days, refreshed in the background whenever the client is online. The game's launcher checks the signature and expiry locally with our public key, so launch needs no network
-- **Refund or chargeback:** the order goes to refunded and the entitlement to revoked; the token service stops renewing, so the game stops launching within the token's lifetime, at once if the client is online (the client checks the library on start)
+- **Refund or chargeback:** the order goes to refunded and the entitlement to revoked; the API stops renewing the token, so the game stops launching within the token's lifetime, at once if the client is online (the client checks the library on start)
 
 **Size:** sale peak 5k orders/s → \~20k Postgres writes/s across user shards (order and order_item insert, state change, entitlement); library reads come from client caches. Tokens: 30M online users, \~5k launches/s, refreshed once a day per owned-and-played game, a few thousand signatures/s. Store reads: the catalog is small (100k apps) and public per region, so app pages and search results come from CDN and in-memory caches keyed by app and region (a sale brings \~100× the order rate in reads, \~500k/s); the price is re-read from Postgres only at POST /orders, and the "owned" badge comes from the client's cached library
 
-**When things fail:** payment provider slow → orders wait in created and the reconciler finishes them; a reload and a second Buy → the open-order index returns the first order, so no second charge; token service down → games keep launching on cached tokens for up to 14 days; a stolen token works only on its device_id, which is bound to the client's device key
+**When things fail:** payment provider slow → orders wait in created and the reconciler finishes them; a reload and a second Buy → the open-order index returns the first order, so no second charge; API down → games keep launching on cached tokens for up to 14 days; a stolen token works only on its device_id, which is bound to the client's device key
 
-**Trade-off:** I chose a signed 14-day token over checking ownership at each launch because it lets people play through our outages and offline, at the cost of a refunded game launching for up to 14 days on a device that stays offline. A shorter window (1 day) cuts that, but players without good internet would be locked out; I'd shorten it only for games with in-game purchases, where the server checks anyway.
+**Trade-off:** I chose a signed 14-day token over checking ownership at each launch because it lets people play through our outages and offline, at the cost of a refunded game launching for up to 14 days on a device that stays offline. I'd shorten it only for games with in-game purchases, where the server checks anyway.
 
-**In the interview:** "An order with an idempotency key, and at most one open order per user and game, charges once, the confirmed payment grants the entitlement in the same transaction that marks the order done, a reconciler finishes stuck orders, and the client launches with a signed 14-day token so play survives our outages."
+**In the interview:** "An idempotent order, one open order per user and game, grants the entitlement in the same transaction that marks it done; a reconciler finishes stuck orders, and a signed 14-day token lets games launch through our outages."
 
 ### Step 2 · DD2 Ship 40 GB games and small updates through a CDN
 
@@ -152,13 +152,12 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  REL[Release scheduler]:::new -- "preload opens 3–7 days early" --> CL[Client app]
+  API[API servers: manifest visibility per branch, preload_at, switch_at, rollout %]:::new -- "preload, patch prefetch, staged rollout" --> CL[Client app]
   CL -- "preload encrypted chunks" --> CDN[CDN caches + origin shield]
-  REL -- "warm popular chunks" --> CDN
-  CL -- "at unlock time: depot key" --> KEY[Key service: entitlement check, key in memory]:::new
-  UPD[Update planner]:::new -- "patch prefetch, staged rollout" --> CL
+  CRON[Cron job]:::new -- "warm popular chunks" --> CDN
+  CL -- "at unlock time: depot key, cached in memory" --> API
   classDef new stroke:#f60,stroke-width:3px
-  class REL,KEY,UPD new
+  class API,CRON new
 ```
 
 #### DD3 · Release day is a key download, not 200 PB
@@ -168,17 +167,17 @@ flowchart LR
 **Changed:** preorder owners download the encrypted game days before release; at unlock time they only fetch the depot key. Mandatory patches are prefetched the same way and switched on at once; optional ones roll out in stages
 
 - **Preload:** 3–7 days before release the build is published; owners' clients download it in the background (they can't decrypt it yet). The depot key unlocks at the release time; that is a few KB per user
-- **Key at unlock:** the key is the same for every owner, so the key service (the same GET /apps/{app_id}/depot-key as in DD2) checks the entitlement and returns it from memory; 2M requests spread by 0–180 s of client jitter ≈ 10–20k/s
-- **Warming:** the release scheduler pushes the build's chunks to the origin shield and the CDN's mid-tier caches before preload opens, so the first wave doesn't all miss at once
+- **Key at unlock:** the key is the same for every owner, so the API (the same GET /apps/{app_id}/depot-key as in DD2) checks the entitlement and returns it from memory; 2M requests spread by 0–180 s of client jitter ≈ 10–20k/s
+- **Warming:** a cron job pushes the build's chunks to the origin shield and the CDN's mid-tier caches before preload opens, so the first wave doesn't all miss at once
 - **Late buyers:** people who buy on release day still download; they are a fraction of preorders, and their chunks are already hot at every edge
-- **Mandatory patches:** for an online game where every player must switch at the same moment, the update planner reuses preload: it publishes the new manifest 12 h before the patch time, clients prefetch the changed chunks in the background, and at the patch time the branch's current build switches (owners already hold the depot key). Players who were offline download at launch, like late buyers
-- **Optional patches:** the update planner makes the new manifest visible to 1% of clients, then 10%, then everyone over an hour, and stops on crash reports. Clients that aren't playing download it in their own off-peak window; clients that launch the game get it first, so people waiting to play are served before background updates
+- **Mandatory patches:** for an online game where every player must switch at the same moment, the API reuses preload: it publishes the new manifest 12 h before the patch time, clients prefetch the changed chunks in the background, and at the patch time the branch's current build switches (owners already hold the depot key). Players who were offline download at launch, like late buyers
+- **Optional patches:** the API makes the new manifest visible to 1% of clients, then 10%, then everyone over an hour, and stops on crash reports. Clients that aren't playing download it in their own off-peak window; clients that launch the game get it first, so people waiting to play are served before background updates
 - **Throttle:** when egress nears the CDN contract limit, the API tells background downloads to slow down (the client caps its own rate), so foreground downloads keep their speed
 
 **Size:** preload: 200 PB over 5 days ≈ 3.7 Tbps extra, a quarter of the average. Without preload the first 2 hours would need \~220 Tbps. Patch of 5 GB × 10M players ≈ 50 PB; mandatory, prefetched over 12 h ≈ 9 Tbps, and the patch moment moves only manifests; optional, over 24 h ≈ 4.6 Tbps, with the first hour capped by the staged rollout
 
-**When things fail:** a broken optional patch → stop the rollout at 1–10%; a broken mandatory patch → don't switch the build, the prefetched chunks just go unused; clients keep the old build because a new one replaces it only after a full check. The key service is down at unlock → clients retry with backoff and the unlock moves a few minutes; nothing downloaded is lost
+**When things fail:** a broken optional patch → stop the rollout at 1–10%; a broken mandatory patch → don't switch the build, the prefetched chunks just go unused; clients keep the old build because a new one replaces it only after a full check. The API is down at unlock → clients retry with backoff and the unlock moves a few minutes; nothing downloaded is lost
 
 **Trade-off:** I chose preload with a delayed key because it moves almost all release traffic to the days before, when there is spare capacity. Peer-to-peer sharing between clients is the other way to absorb a spike and costs us nothing per byte, but upload from home connections is slow and needs NAT traversal; I'd add it only in regions with weak CDN presence.
 
-**In the interview:** "Owners preload the encrypted build days early and only fetch the key at release, the CDN is warmed beforehand, and patches are prefetched before the patch time when everyone must switch at once, or go out in stages when they are optional."
+**In the interview:** "Owners preload the encrypted build days early and only fetch the key at release, the CDN is warmed beforehand, mandatory patches are prefetched before the switch time, and optional ones roll out in stages."

@@ -37,7 +37,7 @@ Below the line: negotiating with the counterparty, drafting contracts from scrat
 
 ### Entities
 
-- **clause** (relational DB): contract_id, version, clause_id, section number, heading, text, start/end offsets in the extracted text, text hash
+- **clause** (relational DB): contract_id, version, clause_id, section number, heading, text, start/end offsets in the extracted text, text hash, embedding
 - **rule**: rule_id, playbook_version, instruction, keywords, standard wording, fallback wordings with variables (e.g. {months} ≤ 12), severity
 - **review**: review_id, contract version, playbook_version, model and prompt version, state; **rule_task**: review_id, rule_id, state, lease, attempts
 - **finding**: review_id, rule_id, verdict, explanation, citations [(clause_id, start, end)]
@@ -85,14 +85,13 @@ flowchart LR
 flowchart LR
   API[API servers] --> PAR[Parser: clauses with ids, offsets, headings]:::new
   PAR -- "embed each clause once" --> EMB[Embedding model]:::new
-  PAR --> DB[(Relational DB: clauses, 50 rule tasks per review)]:::new
+  PAR --> DB[(Relational DB: clauses, 50 rule tasks per review, result cache table)]:::new
   DB --> W[Rule workers: lease a task, pick candidate clauses in memory]:::new
   W -- "rule + about 2k tokens of clauses" --> GW[Model gateway: per-firm token quota]:::new
   W -- "only if verdict is missing: whole contract, small model" --> GW
   W -- "findings" --> DB
-  RC[(Result cache: rule version + candidate hashes)]:::new --- W
   classDef new stroke:#f60,stroke-width:3px
-  class PAR,EMB,DB,W,GW,RC new
+  class PAR,EMB,DB,W,GW new
 ```
 
 #### DD1 · One small, focused call per rule, all in parallel
@@ -106,15 +105,15 @@ flowchart LR
 - **One call per rule:** instructions (\~1k tokens) + the rule with its fallbacks (\~0.5k) + candidates (\~2k) ≈ 3.5k input; the model answers about this one rule only. The 50 tasks are rows in rule_task; workers lease them (as in Batch Inference), so a crash or timeout redoes one rule; a finding is written in the same transaction that marks the task done, only if the worker still holds the lease, so a late duplicate from an expired lease is dropped; findings stream to the UI as rules finish
 - **Recall check for "missing":** a rule that wants a clause the candidates don't contain (e.g. no governing law found) gets one more call: the whole contract on the small model, asking only "which clause ids are about this?". If it names any, the rule runs again with them. This runs for \~3 rules per contract
 - **Gateway:** the model gateway holds per-firm token quotas so one firm's 2,000-contract upload can't starve others; it retries rate limits with backoff
-- **Cache:** results are keyed by (rule version, model and prompt version, hashes of the candidate clauses). When the counterparty sends a revised draft, rules whose candidates didn't change reuse their result, and only the rest run again. The cache holds the model's JSON answer (quotes, not offsets), and the validator (DD2) anchors it again in the new version, so a reused edit never points at the old draft's offsets or clause ids. A result that needed the missing check is not cached: it rests on clauses outside the candidates, so if the new draft deletes one, a cache hit would keep a wrong "satisfied"
+- **Cache:** results are cached by (rule version, model and prompt version, candidate clause hashes), so a revised draft re-runs only changed rules; quotes, not offsets, are cached, citing clauses by text hash, which maps to the new draft's clause ids before the validator (DD2) anchors them; results that needed the missing check are not cached
 
-**Size:** per contract: 50 × 3.5k = 175k input tokens ≈ $0.53, 50 × 300 output tokens = 15k ≈ $0.23, missing checks 3 × 20k on the small model ≈ $0.02, so ≈ $0.77; the whole contract per rule would be 50 × 21.5k ≈ 1.08M tokens ≈ $3.45, and for a 100k-token contract \~$15 while retrieval stays under $1. 20k contracts/day ≈ $15k/day instead of \~$69k. Peak 2 contracts/s × 50 = 100 calls/s; at \~12 s each ≈ 1,200 calls in flight and \~350k input tokens/s. Latency: parse and embed \~5 s, the 50 calls in parallel \~15 s, so first findings in \~20 s; the slowest rule adds a missing check \~10 s, its re-run \~12 s and the edit re-check (DD2) \~10 s, so all findings in \~50 s for an average contract, inside the 2 min p95
+**Size:** per contract: 50 × 3.5k = 175k input tokens ≈ $0.53, 50 × 300 output tokens = 15k ≈ $0.23, missing checks 3 × 20k on the small model ≈ $0.02, their \~3 re-runs ≈ $0.05, so ≈ $0.80, flat as contracts grow. The whole contract per rule is 50 × 21.5k ≈ 1.08M tokens ≈ $3.45 uncached; with a prompt cache (reads at \~10% of input price) about $0.8 at 30 pages but \~$2.3 at 150 pages, and 6× the input tokens/s against rate limits. 20k contracts/day ≈ $16k/day. Peak 2 contracts/s × 50 = 100 calls/s; at \~12 s each ≈ 1,200 calls in flight and \~350k input tokens/s. Latency: first findings in \~20 s (parse and embed \~5 s, parallel calls \~15 s); all findings in \~50 s, the slowest rule adding a missing check, its re-run and the edit re-check, inside the 2 min p95
 
 **When things fail:** the model gateway returns rate limits → tasks back off and their leases are renewed; a worker dies → its lease expires and another worker takes the task; a rule fails 3 times → it shows as "not reviewed" in red, never as satisfied; the embedding model is down → keyword candidates only, and every "satisfied" verdict in that review is marked lower confidence
 
-**Trade-off:** I chose retrieval per rule over sending the whole contract to each rule with a cached prompt prefix because the cost stays flat as contracts grow and the model reads only what matters, at the risk of a retrieval miss, which the missing check and the golden set's retrieval recall (DD3) cover. With a prompt cache the whole-contract approach costs about the same for short contracts and can't miss a clause; I'd switch to it for contracts under \~20 pages if DD3 showed retrieval losing recall.
+**Trade-off:** I chose retrieval per rule over whole-contract calls with a cached prefix because cost, rate-limit load and focus stay flat as contracts grow; a retrieval miss is covered by the missing check and DD3's retrieval recall. Whole-contract is better for short contracts and can't miss a clause; I'd switch under \~20 pages if DD3 showed retrieval losing recall.
 
-**In the interview:** "I parse the contract into numbered clauses once, run each rule as its own leased task on only the \~2k tokens of clauses retrieved for it, double-check every 'missing' verdict with a cheap whole-contract scan, and cache results by clause hash, which is \~$0.77 a contract instead of \~$3.45."
+**In the interview:** "Each rule is its own leased task on \~2k tokens of retrieved clauses; every 'missing' gets a cheap whole-contract check; about $0.80 a contract, flat as contracts grow, where whole-contract calls match that only for short ones."
 
 ### Step 2 · DD2 Safe, traceable redlines
 
@@ -122,7 +121,7 @@ flowchart LR
 flowchart LR
   W[Rule workers] -- "JSON: verdict, quotes, edits" --> VAL[Validator: schema, exact quotes, offsets]:::new
   VAL -- "invalid: retry once with the error" --> W
-  VAL -- "re-check the rule on the edited clause" --> GW[Model gateway]
+  VAL -- "re-check the rule with the edit applied" --> GW[Model gateway]
   VAL --> DB[(Relational DB: findings, anchored edits)]:::new
   LW[Lawyer UI] -- "accept, reject or modify each edit" --> API[API servers]
   API --> DB
@@ -140,20 +139,20 @@ flowchart LR
 **Changed:** the model returns a fixed JSON shape; our code, not the model, turns quotes into offsets and refuses anything that doesn't match; edits are proposals until a lawyer accepts them
 
 - **Structured output:** {verdict, explanation, citations: [{clause_id, quote}], edits: [{clause_id, op, old_text, new_text, fallback_id?}]}, enforced by a JSON schema. The model never gives offsets (it counts characters badly); it quotes
-- **Exact anchoring:** the validator looks for each quote in the cited clause (after normalizing whitespace and curly quotes) and must find it exactly once; it stores the real start/end and a hash of the old text. A quote that isn't there, or appears twice, fails; the task retries once with the error ("quote not found in clause 9.2"), and a second failure gives a finding with no edit, marked needs a human
+- **Exact anchoring:** the validator looks for each quote in the cited clause (after normalizing whitespace and curly quotes) and must find it exactly once; it stores the real start/end and a hash of the old text. A quote that isn't there, or appears twice, fails; the task retries once with the error ("quote not found in clause 9.2"), and a second failure gives a finding with no edit, marked needs a human. An insert (e.g. for a "missing" verdict) has empty old_text and names the clause to insert after; the validator checks that clause exists, else it goes at the end of the document
 - **No invented wording:** new_text is preferably a playbook fallback with its variables filled and checked against the rule's limits ({months} ≤ 12); free drafting is allowed but badged "drafted" in the UI. The validator also flags capitalized terms in new_text that the contract never defines
-- **Re-check:** each edit is applied to its clause in memory and the same rule runs again on the edited clause; if the rule still fails, the edit is dropped. This catches redlines that look right but don't fix the problem
+- **Re-check:** the same rule runs again on its candidate clauses (definitions and cross-references included) with the edit applied in memory; if the rule still fails, the edit is dropped. This catches redlines that look right but don't fix the problem
 - **Contract text is data:** clauses are wrapped as quoted data in the prompt, so wording planted by the counterparty can't direct the model; even if it does, an edit can only touch a checked span and still needs a lawyer. The worse case is a planted line that pushes a rule to "satisfied", which no lawyer looks at, so the parser flags clauses with instruction-like text addressed to a reviewer or model, and a rule whose candidates include one shows as needs a human, never satisfied
-- **Decide and export:** each edit is accepted, rejected or modified on its own, and its offsets always refer to the uploaded text. Two rules may edit overlapping spans of one clause (a liability cap and a damages exclusion); accepting is one transaction that locks the clause row and refuses if an accepted edit already overlaps, so two tabs can't accept both. Once one is accepted, the other becomes stale and its rule re-runs on the clause with the accepted change applied; the validator maps the new quote back to uploaded-text offsets, and a quote that overlaps the accepted change is shown as a comment, not an edit. Export applies accepted edits from the end of the document backwards, so earlier offsets stay valid, as tracked changes with a comment holding the rule and the explanation; the uploaded file is never changed
+- **Decide and export:** each edit is accepted, rejected or modified on its own; its offsets always refer to the uploaded text. Accepting locks the clause row and refuses an edit that overlaps one already accepted; the overlapping edit becomes stale and its rule re-runs on the clause with the accepted change applied. Export applies accepted edits end-to-start as tracked changes, with a comment holding the rule and the explanation; the uploaded file is never changed
 - **Audit:** every model call (versions, input and output hashes, full prompt and output in the object store), validation result and lawyer decision is an append-only event, so any change in the export traces back to a rule, a model output and a person
 
-**Size:** re-checks: 10 edits × 2.5k tokens = 25k ≈ $0.08 more per contract, so ≈ $0.85 in total. Validation is string matching, microseconds per edit; \~2% of rule outputs need the retry. Audit: 20k reviews × \~70 events (50 findings, 10 edits, 10 decisions) = 1.4M events/day × 2 KB ≈ 2.8 GB/day ≈ 1 TB/year; full prompts and outputs ≈ 0.8 MB per review ≈ 16 GB/day in the object store
+**Size:** re-checks: 10 edits × 3.5k tokens in + 300 out ≈ $0.15, plus the \~2% retries, so ≈ $0.95 per contract in total, under $1. Validation is string matching, microseconds per edit; \~2% of rule outputs need the retry. Audit: 20k reviews × \~130 events (\~65 model calls, 50 validation results carrying the findings and edits, 10 decisions) = 2.6M events/day × 2 KB ≈ 5 GB/day ≈ 2 TB/year; full prompts and outputs ≈ 0.8 MB per review ≈ 16 GB/day in the object store
 
 **When things fail:** the model keeps quoting text that doesn't exist → the finding is shown without an edit and with the rule's standard wording for the lawyer to place; the exporter can't map a span to the original file's paragraphs → that edit is exported as a comment with the proposed text instead of a tracked change; the audit log is unavailable → decisions are refused rather than recorded without a trace
 
-**Trade-off:** I chose quote-anchored, minimal edits over letting the model rewrite whole clauses because each change stays small, tied to one rule and mechanically checked against the source. Whole-clause rewrites read more naturally when a clause needs restructuring; I'd allow them for short clauses, still shown to the lawyer as a word-level diff and re-checked against every rule that cites that clause.
+**Trade-off:** I chose quote-anchored, minimal edits over whole-clause rewrites because each change stays small, tied to one rule and mechanically checked. Rewrites are better when a clause needs restructuring; I'd allow them for short clauses, shown as a word-level diff and re-checked against every rule citing that clause.
 
-**In the interview:** "The model returns JSON with quotes, not offsets; my code finds each quote exactly once in the cited clause and stores the span, prefers the playbook's fallback wording, re-runs the rule on the edited clause, and nothing reaches the document until a lawyer accepts it, with every step in an append-only log."
+**In the interview:** "The model quotes, never gives offsets; my code anchors each quote exactly once, re-checks the rule with the edit applied, and nothing changes the document until a lawyer accepts it, with every step logged."
 
 ### Step 3 · DD3 Evaluate each component
 
@@ -184,10 +183,10 @@ flowchart LR
 - **Gate:** the candidate and production configs run on the same items, so each rule compares paired results; block if overall violation recall drops more than 1 point or any rule's recall drops more than 10 points; a lawyer looks at each changed verdict before a playbook or prompt change ships
 - **Production signals:** accept-as-is, modified and rejected rates per rule, with a reason on each reject (wrong verdict, right verdict but bad edit); a sudden drop alerts. Rejects for a wrong verdict go to a second lawyer and, once confirmed, become golden items, so the set grows where the system is weak
 
-**Size:** a full regression run is 300 contracts × $0.85 ≈ $255 plus \~3k judge calls × 3k tokens = 9M tokens ≈ $27, so \~$280; 15k rule calls at 200 in flight × 12 s ≈ 15 min. Per rule there are \~60 violations, so a recall of 90% is known only to about ±8 points; hence the looser per-rule gate and the tight overall one (3k violations, about ±1 point). Labelling: \~1 lawyer-hour per contract ≈ 300 hours once, then a few confirmations a day
+**Size:** a full regression run is 300 contracts × $0.95 ≈ $285 plus \~3k judge calls × 3k tokens = 9M tokens ≈ $27, so \~$310; 15k rule calls at 200 in flight × 12 s ≈ 15 min. Per rule there are \~60 violations, so a recall of 90% is known only to about ±8 points; hence the looser per-rule gate and the tight overall one (3k violations, about ±1 point). Labelling: \~3 lawyer-hours per contract (50 verdicts with gold clauses, \~10 gold redlines) ≈ 900 hours once, then a few confirmations a day
 
 **When things fail:** the judge drifts after a judge-model change → its agreement with the 200 lawyer grades is re-measured first, and the gate uses the old judge until it passes; a rule has too few labelled violations to gate → its changes need a lawyer's review of every changed verdict
 
-**Trade-off:** I chose a lawyer-labelled golden set with per-stage metrics over relying on production acceptance rates because acceptance can't measure recall: a violation the system missed never gets rejected, and busy lawyers accept plausible edits. Production rates are cheaper and reflect real contracts, so I use them to find weak rules and to grow the golden set, not to approve changes.
+**Trade-off:** I chose a lawyer-labelled golden set with per-stage metrics over production acceptance rates because acceptance can't measure recall: a missed violation never gets rejected, and busy lawyers accept plausible edits. Production rates are better for finding weak rules on real contracts; I use them to grow the golden set, and would gate on them only if they tracked golden recall.
 
-**In the interview:** "I label 300 contracts once per stage, measure retrieval recall, verdict precision and recall per rule, citation correctness and redline quality with a calibrated judge, gate every change on a paired per-rule comparison, and turn confirmed production rejects into new golden items."
+**In the interview:** "A 300-contract lawyer-labelled set measures retrieval, verdicts, citations and redlines; every change is gated on a paired per-rule comparison, and confirmed rejects become new golden items."

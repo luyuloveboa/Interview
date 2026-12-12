@@ -42,7 +42,7 @@ Below the line: calendar sharing and delegation (a UNION branch over a calendar_
 All on Postgres; the core DDL is in DD1.
 
 - **user**, **calendar** (owner, primary or not)
-- **event**: the organizer's calendar, title, span (time range), time zone, rrule, busy / free, cancelled, version, time_version
+- **event**: the organizer's calendar, title, location, description, span (time range), time zone, rrule, busy / free, cancelled, version, time_version
 - **attendee**: (event, email) with user_id when it's one of our users, rsvp, the time_version it answers, reminder offsets, a copy of the event's span
 - **occurrence**: one row per instance: original start, actual time range, cancelled, modified (an exception), overridden title
 - **occurrence_rsvp**: an attendee's answer (by email) for one instance only
@@ -75,7 +75,7 @@ flowchart LR
 
 **Problems:**
 
-1. The view misses a meeting that started before the window (an 11 pm–1 am call, a 3-day offsite), shows an event twice when it's on my calendar and I'm invited, and the OR across two tables can't use one index; 13 TB doesn't fit one Postgres
+1. The view misses a meeting that started before the window (an 11 pm–1 am call, a 3-day offsite), shows an event twice when it's on my calendar and I'm invited, and the OR across two tables can't use one index; 16 TB doesn't fit one Postgres
 2. One row per instance can't express "every Monday, forever", "change all" rewrites hundreds of rows per attendee, and edits to single instances are lost when the series changes
 3. A time change to a 10k-person meeting sends 10k emails inside the request and races with RSVPs; the cron misses or repeats reminders when it restarts or an event moves
 
@@ -112,6 +112,7 @@ CREATE TABLE events (
   calendar_id  bigint NOT NULL REFERENCES calendars,         -- the organizer's calendar
   organizer_id bigint REFERENCES users,                      -- null on a mirror of another org's event (DD3)
   title        text NOT NULL,
+  location     text, description text,
   span         tstzrange NOT NULL CHECK (NOT isempty(span)), -- [start, end) in UTC; series: first start to last end
   time_zone    text NOT NULL,                                -- tz database name, used to expand the rule
   rrule        text,                                         -- null = single event (DD2)
@@ -153,7 +154,8 @@ CREATE TABLE occurrence_rsvp (   -- "decline only this one" (DD2)
 CREATE TABLE outbox (            -- written in the edit's transaction (DD3)
   event_id bigint NOT NULL, version int NOT NULL, kind text NOT NULL,
   removed_emails text[],                                     -- attendees this edit took off
-  cursor_email text, done_at timestamptz,                    -- notifier progress
+  cursor_email text, done_at timestamptz,                    -- email fan-out progress
+  mirrors_done_at timestamptz,                               -- all other-org mirrors updated
   created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (event_id, version));
 ```
@@ -199,13 +201,13 @@ GROUP BY u.user_id;
 - **Shard by organization:** a directory maps org → shard; users, calendars, events, attendees and instances of an org live together, so both queries are local joins. Free/busy for users of other orgs runs the same SQL on their shards in parallel and merges the multiranges; an invite to another org is mirrored there (DD3)
 - **Reads on the primary:** \~440 window reads/s per shard at \~1 ms each is cheap, and I see my own edit at once; the two replicas are for failover, and a commit waits for either one (synchronous_standby_names = ANY 1), so one replica down never stalls writes
 
-**Size:** per year: events 4.3M/day × 1 KB ≈ 4.3 GB/day; attendees 21.5M rows/day × 150 B ≈ 3.2 GB/day; instances \~30M rows/day (DD2) × 150 B ≈ 4.5 GB/day; ≈ 12 GB/day (row sizes include indexes) ≈ 4.4 TB/year, 3 years online ≈ 13 TB → 16 shards × \~800 GB (older years go to an archive). Peak per shard: 7k ÷ 16 ≈ 440 window reads/s, 350 × 8 ÷ 16 ≈ 175 per-user free/busy lookups/s, \~56 writes/s. The largest org (300k users, 1% of users) is \~130 GB, so it fits on a shard
+**Size:** per year: events 4.3M/day × 1 KB ≈ 4.3 GB/day; attendees 21.5M rows/day × \~250 B ≈ 5.4 GB/day; instances \~30M rows/day (DD2) × \~175 B ≈ 5.3 GB/day; ≈ 15 GB/day (row sizes include indexes) ≈ 5.5 TB/year, 3 years online ≈ 16 TB → 16 shards × \~1 TB (older years go to an archive). Peak per shard: 7k ÷ 16 ≈ 440 window reads/s, 350 × 8 ÷ 16 ≈ 175 per-user free/busy lookups/s, \~56 writes/s. The largest org (300k users, 1% of users) is \~160 GB, so it fits on a shard
 
 **When things fail:** a shard primary dies → the synchronous replica that has the commit is promoted in \~30 s, so no committed edit is lost, and only that shard's orgs see errors meanwhile; one shard is slow during a cross-org free/busy → after 300 ms that user is returned as "unknown" instead of failing the whole query; an org outgrows its shard → copy it to a new shard by logical replication (ids are global, so nothing collides), pause its writes for seconds, flip the directory
 
-**Trade-off:** I chose one event row plus attendee rows, sharded by organization, over a private copy of each event per attendee sharded by user. Org sharding keeps every query a local join and an edit a single-row change; per-user copies are better for a consumer product where invites cross users at random and every read must be one-user-local, at the cost of N writes per edit.
+**Trade-off:** I chose one event row plus attendee rows, sharded by organization, over a copy per attendee sharded by user, because every query stays a local join and most edits are one row (only a time change touches every attendee). Per-user copies are better for a consumer product where invites cross users at random; I'd switch if cross-org invites dominated.
 
-**In the interview:** "Times are ranges; the organizer is an attendee too, so the window query is one GiST lookup on my attendee rows by (user, span), joined to instances with &&, which catches edge overlaps and can't duplicate, and free/busy is the same join merged with range_agg."
+**In the interview:** "Times are ranges and the organizer is an attendee, so my window is one GiST lookup on my attendee rows by (user, span), joined to instances with &&: edges included, no duplicates; free/busy is the same join merged with range_agg."
 
 ### Step 2 · DD2 Recurring events with exceptions
 
@@ -227,15 +229,15 @@ flowchart LR
 - **Time zones:** the rule is expanded in the event's time_zone, so "9:00 every Monday" stays 9:00 local across daylight saving and the UTC instant moves by an hour in March and November. Expanding in UTC would move the meeting
 - **Span:** a series' span is [first start, last end), or [first start, infinity) without UNTIL or COUNT; the DD1 queries use it only to pick candidate events, and the occurrences join keeps the instances inside the window, so the queries don't change
 - **Exceptions:** move one instance → its row gets a new during and modified = true, original_start stays (it is the instance's identity, the RECURRENCE-ID), and every attendee but the organizer gets a needs_action occurrence_rsvp row for it (one INSERT … SELECT from attendees, upserting, O(attendees) like any time change; keyed by email, so attendees from other orgs, whose user_id is null here, are covered and their answers can come back), since both the series answer and any earlier per-instance answer were for the old time; cancel one → cancelled = true; a new title → the override column. A move outside the span widens the span in the same transaction, on the event and its attendee copies (one UPDATE, RSVPs kept). "Decline only this one" is an occurrence_rsvp row; the series answer covers the rest
-- **Rule edit ("all"):** one transaction: bump version, then upsert the generated instances, `INSERT … ON CONFLICT (event_id, original_start) DO UPDATE SET during = excluded.during WHERE NOT occurrences.modified`, then delete instances whose original_start the new rule no longer produces. Exceptions on surviving instances stay, and so do their per-instance RSVPs unless the instance's time changed; the foreign key removes those of deleted instances, and the UI warns that those exceptions will be lost
+- **Rule edit ("all"):** one transaction: bump version, then upsert the generated instances, `INSERT … ON CONFLICT (event_id, original_start) DO UPDATE SET during = excluded.during WHERE NOT occurrences.modified`, then delete instances whose original_start the new rule no longer produces. Exceptions on surviving instances stay, and so do their per-instance RSVPs unless the instance's time changed; the foreign key removes those of deleted instances, and the UI warns that those exceptions will be lost; a start-time change gives every instance a new original_start, so all exceptions are dropped (the UI warns)
 - **"This and following":** set UNTIL on the old series just before the chosen instance, create a new series from it with the attendees copied, in one transaction on the shard; exceptions after the split are dropped (the UI warns)
 - **Horizon:** the materializer picks series with materialized_until < now + 11 months (partial index on materialized_until WHERE rrule IS NOT NULL) and extends them to now + 13 months, one series per transaction with the same upsert, so a rerun is harmless; it locks the events row first (SELECT … FOR UPDATE, which a rule edit's UPDATE also takes), so it can't write instances of a rule that changed under it. A view past the horizon (someone opens 2029) expands the rule in the API for the part after materialized_until and applies any modified rows; free/busy covers the horizon only
 
-**Size:** 50M active series × \~60 instances a year (mostly weekly, some daily) ≈ 3B rows for the 12-month horizon × 150 B ≈ 450 GB, \~28 GB per shard; per attendee it would be × 5 = 15B rows. New series: 0.3M/day × \~60 = 18M rows/day, plus the rolling extension 50M × 60 ÷ 365 ≈ 8M/day, plus 4M singles ≈ 30M instance rows/day (\~350/s). A rule edit on a daily series rewrites ≤ \~400 instance rows plus, if the time changes, one row per attendee (DD3), instead of \~400 per attendee
+**Size:** 50M active series × \~60 instances a year (mostly weekly, some daily) ≈ 3B rows for the 12-month horizon × \~175 B ≈ 525 GB, \~33 GB per shard; per attendee it would be × 5 = 15B rows. New series: 0.3M/day × \~60 = 18M rows/day, plus the rolling extension 50M × 60 ÷ 365 ≈ 8M/day, plus 4M singles ≈ 30M instance rows/day (\~350/s). A rule edit on a daily series rewrites ≤ \~400 instance rows plus, if the time changes, one row per attendee (DD3), instead of \~400 per attendee
 
 **When things fail:** the materializer crashes → each series is its own transaction and the upsert is idempotent, so it resumes; it falls behind → there are still 11 months materialized; a time zone's DST rules change in the tz database → re-materialize series WHERE time_zone = that zone with the same job
 
-**Trade-off:** I chose materializing per event for a 12-month horizon over expanding rules at read time, because the window, free/busy and reminder queries stay plain indexed SQL and a rule edit costs hundreds of instance rows plus one per attendee, not hundreds per attendee. Expanding at read stores nothing and is better when series are edited far more often than read, or when queries routinely look years ahead.
+**Trade-off:** I chose materializing instances per event for 12 months over expanding rules at read time, because window, free/busy and reminder queries stay plain indexed SQL and a rule edit costs hundreds of rows, not hundreds per attendee. Read-time expansion is better when series are edited far more than read, or queries look years ahead.
 
 **In the interview:** "The RRULE stays the truth; I materialize one row per instance per event for 12 months, expanded in the event's time zone, exceptions are instance rows flagged modified that regeneration never overwrites, and the window SQL doesn't change."
 
@@ -262,15 +264,15 @@ flowchart LR
 - **Lost updates:** `UPDATE events SET …, version = version + 1 WHERE event_id = :id AND version = :seen`; 0 rows → 409, the client reloads and reapplies. Two organizers or a delegate can't overwrite each other
 - **RSVP race:** `UPDATE attendees SET rsvp = :r WHERE event_id = :id AND user_id = :me AND time_version = :seen`. The edit and the RSVP write the same row, so the row lock orders them, and under READ COMMITTED the second re-checks its WHERE on the newest row: an accept for the old time matches 0 rows → 409, and the app shows the new time. A per-instance answer is an upsert, `INSERT … SELECT … FROM occurrences WHERE lower(during) = :seen_start FOR SHARE ON CONFLICT … DO UPDATE`, so it is ordered with a move of that instance the same way: it lands first and the move resets it to needs_action, or it matches 0 rows → 409. No counters live on the event row (10k replies would make it hot); the organizer's summary is `SELECT rsvp, count(*) FROM attendees WHERE event_id = :id GROUP BY rsvp`, a few ms, cached for 10 s
 - **Notices:** the edit inserts an outbox row (event_id, version, kind) in its transaction. The notifier waits until the event has had no newer row for 60 s, at most 5 min (organizers edit in bursts → one notice), then pages through attendees by primary key, 1k at a time, saving its cursor, and hands each to the notification system with key (event_id, version, email), which drops repeats. A newer version mid-way → it restarts with that one. Removed attendees are listed in the outbox row, since their rows are gone, and skipped versions' lists are merged in, so no removal goes unannounced. Replies to the organizer are an hourly digest for events over 50 attendees
-- **Other organizations:** on the organizer's shard, attendees from other orgs have user_id null; each who is our user (email → org from the directory) gets a mirror on their own shard and primary calendar: the event (organizer_id null, origin_event_id, origin_org_id and origin_version set), its instances, and an attendee row with their user_id, so window, free/busy and reminder queries treat it as local. The notifier sends mirror updates right away, without the 60 s wait, including a cancel to the mirror of each removed attendee, so the meeting leaves their calendar, free/busy and reminders; the importer upserts only WHERE the stored origin_version < the incoming one, so retries and out-of-order updates do nothing, and it never copies the organizer's RSVP onto the mirror: it resets it to needs_action only when time_version changed, so a title edit can't wipe an answer still on its way back; their RSVP travels back the same way: it bumps the mirror's own version (the importer compares origin_version, so nothing clashes) and writes an outbox row of kind rsvp, sent right away, and the organizer's shard (origin_org_id → directory) applies it with the same time_version check, so an answer to an old time is dropped. Anyone else gets an email with the standard calendar attachment, its SEQUENCE set to time_version; their reply comes back to our inbound address and is applied by email with the same check
+- **Other organizations:** each attendee who is our user in another org gets a mirror on their own shard (the event with origin_event_id and origin_version, its instances, their attendee row), so their queries stay local. The notifier sends mirror updates at once, without the 60 s wait and cancels included, and sets mirrors_done_at when all are applied; the importer applies only a newer origin_version and resets the RSVP only when time_version changed. Their RSVP comes back through their shard's outbox and is applied with the same time_version check. Non-users get an iCalendar email with SEQUENCE = time_version; replies come back by email with the same check
 
 **Size:** notices: 21.5M invites + 6M edits × 5 attendees ≈ 50M a day (\~600/s, peak \~2k/s); a 100k-person update is 100 pages, out in under a minute at the notification system's rate. Events with ≥ 1k attendees are \~0.1% of events (\~4k/day, \~250 per shard); even if each gets a time change, that is \~10 an hour per shard, each one UPDATE of ≤ 100k attendee rows, under 2 s
 
-**When things fail:** the notifier dies mid fan-out → the outbox row is still unsent and the cursor saved, so at most one page is resent and dropped by its key; a mirror shard is down → the outbox row isn't marked done, so the notifier keeps retrying that shard, and the version check makes a late or repeated update harmless; the 1–2 s attendee UPDATE of the 100k event → RSVPs to that event wait on row locks for that long, nobody else notices
+**When things fail:** the notifier dies mid fan-out → the outbox row is still unsent and the cursor saved, so at most one page is resent and dropped by its key; a mirror shard is down → mirrors_done_at stays null, so the notifier keeps retrying that shard while the email fan-out finishes on its own, and the version check makes a late or repeated update harmless; the 1–2 s attendee UPDATE of the 100k event → RSVPs to that event wait on row locks for that long, nobody else notices
 
 **Trade-off:** I chose one event row with attendee rows, so only time changes are O(attendees), over a copy per attendee, where every edit is O(attendees) but reads never join. For events past \~100k people I'd invite a group instead: one (event, group) row, a UNION branch over my groups, and attendee rows created only when someone answers.
 
-**In the interview:** "A big-event edit is one row unless the time changes, then one UPDATE resets RSVPs and bumps time_version; version checks stop lost updates, RSVPs only count for the time they saw, and an outbox drives a debounced, paged fan-out with idempotency keys."
+**In the interview:** "A big-event edit is one row unless the time changes; then one UPDATE resets RSVPs and bumps time_version. Version checks stop lost updates, RSVPs count only for the time they saw, and an outbox drives a debounced, paged fan-out."
 
 ### Step 4 · DD4 Reminders at scale
 

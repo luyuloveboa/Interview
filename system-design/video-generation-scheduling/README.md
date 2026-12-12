@@ -28,15 +28,15 @@ Below the line: the model itself, training, editing an existing video, billing
 
 ### API
 
-- POST /videos {prompt, image?, seconds, resolution} → {job_id, state, eta}
+- POST /videos {prompt, image?, seconds, resolution, idempotency_key} → {job_id, state, eta} (a retried POST with the same key returns the same job)
 - GET /videos/{job_id} → state, queue position, eta, progress (step k of n), url when done
 - POST /videos/{job_id}:cancel
 - Notification on completion (push / webhook)
 
 ### Entities
 
-- **job** (Postgres): job_id PK, user_id, tier, shape (seconds, resolution → GPUs, est. GPU-seconds), state (queued / running stage X / done / failed / cancelled), priority, submitted_at, attempt (fencing token), failures (job's own errors, fail at 3), checkpoint uri, output uri
-- **user_usage** (Redis): user_id → running jobs, GPU-seconds used today
+- **job** (Postgres): job_id PK, user_id, idempotency_key (unique per user), tier, shape (seconds, resolution → GPUs, est. GPU-seconds), state (queued / running stage X / done / failed / cancelled), priority, submitted_at, attempt (fencing token), failures (job's own errors, fail at 3), checkpoint uri, output uri
+- **user_usage** (scheduler memory, rebuilt from job rows indexed by user_id, state): user_id → running jobs, recent GPU-seconds
 - **node** (scheduler memory, rebuilt from heartbeats): node_id, free GPUs, model loaded, health
 
 ## Part 2 · Design, step by step
@@ -114,11 +114,10 @@ flowchart LR
 flowchart LR
   US[User] --> API[API servers: admission control, ETA]:::new
   API --> PG[(Jobs DB)]
-  API --> UU[(Redis: per-user running jobs, usage)]:::new
-  PG --> SCH[Denoise scheduler: queue per tier, tier shares, backfill]:::new
+  PG --> SCH[Denoise scheduler: queue per tier, tier shares, per-user counts, backfill]:::new
   SCH --> DN[Denoise pool]
   classDef new stroke:#f60,stroke-width:3px
-  class API,UU,SCH new
+  class API,SCH new
 ```
 
 #### DD2 · At peak, paid jobs first, nobody hogs, free users get an honest answer
@@ -127,7 +126,7 @@ flowchart LR
 
 **Changed:** queues per tier with shares, a cap on running jobs per user, backfill for packing, and admission control at submit
 
-- **Per-user cap:** free users run 1 job at a time, paid 5, enterprise by contract; more jobs wait in the user's own list and don't enter the scheduler's queue until a slot frees
+- **Per-user cap:** free users run 1 job at a time, paid 5, enterprise by contract; more jobs wait in the user's own list and don't enter the scheduler's queue until a slot frees. The scheduler counts running jobs and recent GPU-seconds per user in memory, rebuilt from the jobs table, so no separate counter can leak
 - **Tiers:** the scheduler keeps a queue per tier and gives GPUs by share (enterprise 50%, paid 40%, free 10% of GPU-seconds); a tier that uses less leaves its share to the others and takes it back by preemption (DD3). Unused share passes down the tiers in order (enterprise, then paid, then free); free keeps a 10% floor plus whatever is left. A tier's share means its share after this: with enterprise at 20%, paid's share is 40% + 30% = 70% and free's is 10%, so paid at 60% with free at 20% is below its share and can preempt free. Inside a tier, the user with the fewest recent GPU-seconds goes first
 - **Packing:** when an 8-GPU job is next but no node has 8 free GPUs, the scheduler reserves the node that will free up soonest and meanwhile backfills small jobs that will finish before then. An 8-GPU job of a tier running below its share gets a node within \~15–50 s (15 s before preempting, then up to 30 s for 1-GPU user jobs to finish): the scheduler picks a node whose 4- and 8-GPU jobs are all from tiers running above their share or the lowest tier, preempts them and any lowest-tier work there (DD3) and lets its 1-GPU user jobs finish (≤ 30 s); if no node qualifies, it falls back to reserving the node that frees up soonest. A free 8-GPU job waiting more than 2 min gets a node drained for it
 - **Admission control:** the API estimates wait time from the tier's queue length in GPU-seconds divided by the tier's current GPU rate. Free requests whose estimate is above 15 min are turned away with "high demand, try later" instead of waiting; paid requests always queue and get an estimate
@@ -139,7 +138,7 @@ flowchart LR
 
 **Trade-off:** I chose tier shares with per-user caps and admission control because demand passes capacity every day, so somebody must wait and it should be the free tier, told up front. Strict priority (paid always first) is simpler but can starve free users for hours; I'd use it only for an emergency tier.
 
-**In the interview:** "Each user can run only a few jobs at once, tiers get GPU shares, with unused share passing down to the next tier and backfill to pack slices, and when the free tier's estimated wait passes 15 minutes the API says so at submit instead of queueing forever."
+**In the interview:** "Users get a few concurrent jobs, tiers get GPU shares with unused share passing down, backfill packs slices, and if the free tier's wait passes 15 minutes, the API says so at submit."
 
 ### Step 3 · DD3 Node failures, preemption and cancel
 
@@ -164,13 +163,13 @@ flowchart LR
 - **Node failure:** 3 missed heartbeats (15 s) → the scheduler marks the slice lost, bumps the job's attempt (the fencing token; it doesn't count toward failing the job) and puts it back at the front of its tier's queue; the new slice resumes from the checkpoint. A node that comes back is fenced: its writes carry the old attempt and are rejected
 - **Preemption:** when a job of a tier running below its share waits more than 15 s, the scheduler may preempt jobs of any tier running above its share (the same rule as DD2 packing); it picks victims on one node, so that the GPUs freed there add up to the slice needed. A victim finishes its current step (\~4 s for a large job), uploads its latent right away and releases its GPUs; it requeues at the front of its tier, keeping its progress. 1-GPU user jobs are never preempted: they finish within 30 s anyway; lowest-tier work (DD2 Off-peak) is preempted at its next step or checkpoint whatever its size
 - **Cancel:** sets the job state; the worker checks it each step and stops, freeing the slice within one step (≤ \~4 s for a large job)
-- **Exactly once:** the output and the charge are keyed by job_id and recorded only by the current attempt, so a retry never makes two videos or two charges
+- **Exactly once:** the output and the charge are keyed by job_id and recorded only by the current attempt, so a retry never makes two videos or two charges; a duplicate submit maps to the same job_id through its idempotency key
 - **Poison jobs:** a job whose own errors reach 3 (on different nodes) fails for good, so one bad prompt can't take down slice after slice; node losses and preemptions don't count
 
 **Size:** checkpoint upload \~300 MB every \~35 s for a large job ≈ 10 MB/s per job, and \~100 MB every \~12 s for a 4-GPU job ≈ 8 MB/s; at peak \~1,000 of each running ≈ 10 + 8 ≈ 20 GB/s into the object store in total, still fine for a regional store. Lost work on a node failure ≤ 10 steps ≈ 20% of a long job's GPU time, ≤ 30 s for a short job, only for the jobs on that node
 
 **When things fail:** object store slow → the worker keeps denoising and skips that checkpoint (less safety, no stall). Many nodes fail at once (a rack) → their jobs requeue at the front with their checkpoints; paid ones are placed first
 
-**Trade-off:** I chose checkpointing latents every 10 steps because the latent is small compared with the GPU time it represents, and it makes preemption as cheap as failure recovery. Rerunning from scratch is simpler and fine for 30-second jobs, so 1-GPU user jobs skip checkpoints entirely; I'd skip them for 4-GPU jobs too if node failures were rare enough that losing 60 s × 4 GPUs now and then cost less than the uploads.
+**Trade-off:** I chose checkpointing latents every 10 steps because the latent is small compared with the GPU time it represents, and it makes preemption as cheap as failure recovery. Rerunning from scratch is simpler and fine for 30-second jobs, so 1-GPU user jobs skip checkpoints entirely; I'd skip them for 4-GPU jobs too if node failures were rare.
 
-**In the interview:** "Long jobs save the latent every 10 steps and on preemption, so a dead node costs at most 10 steps and a preemption about one; when a tier below its share has waited 15 s, the scheduler preempts jobs of any tier above its share at the next step, saving their latent first, and every write is tagged with the attempt so a retry never produces two videos or two charges."
+**In the interview:** "Long jobs save the latent every 10 steps and on preemption, so a dead node costs at most 10 steps; preemption happens at a step boundary, and every write carries the attempt, so a retry never makes two videos or charges."

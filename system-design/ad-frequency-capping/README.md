@@ -100,11 +100,11 @@ flowchart LR
 - **Trim:** each write drops buckets older than 30 days and keys with no buckets left; the record has a 30-day TTL from its last write, so viewers who stop watching cost nothing
 - **Store:** sharded by viewer_id, one replica per shard; one record means one network round trip however many candidates there are
 
-**Size:** a viewer sees in 30 days \~40 line items, 30 campaigns, 20 advertisers, 10 categories ≈ 100 keys × \~20 B (8 B key + a few 3 B day pairs) ≈ 2 KB per record. 80M viewers with an impression in 30 days × 2 KB ≈ 160 GB; with one replica 320 GB per region, \~10 nodes with 64 GB and headroom. Reads: one per ad break, \~17k/s at peak; writes: one per impression, \~67k/s at peak. The 43B-row table is gone from the request path
+**Size:** a viewer sees in 30 days \~40 line items, 30 campaigns, 20 advertisers, 10 categories ≈ 100 keys; a daily viewer fills \~35 (key, day) pairs a day, so \~1k pairs × 3 B + 100 keys × 8 B ≈ 4 KB, \~3 KB averaged over lighter viewers. 80M viewers with an impression in 30 days × 3 KB ≈ 240 GB; with one replica (and DD2's dedup ids) \~540 GB, \~12 nodes of 64 GB with headroom (6 primaries). Reads: one per ad break, \~17k/s at peak; writes: one per impression, \~67k/s at peak. The 43B-row table is gone from the request path
 
 **When things fail:** a shard's primary dies → its replica takes over; the replica may lack the last second of increments, so a few viewers can get one ad over a cap; a record is lost → that viewer's counts restart from zero (over-delivery for one viewer); DD2 adds snapshots and a log to rebuild
 
-**Trade-off:** I chose day buckets because their size doesn't depend on the cap and daily and multi-day windows read the same data. Keeping the last M impression timestamps per key is exact to the second, but its size grows with the largest cap and it still needs the viewer's time zone for calendar days; I'd switch to it, or add hour buckets, only if we sell short windows like "1 per 30 minutes".
+**Trade-off:** I chose day buckets because their size doesn't depend on the cap and daily and multi-day caps read the same data. Per-impression timestamps are exact to the second but grow with the largest cap; I'd switch, or add hour buckets, only if we sold windows like "1 per 30 minutes".
 
 **In the interview:** "Each viewer has one record holding per-day counts for every line item, campaign, advertiser and category they've seen; a daily cap reads today's bucket, a 14-day cap sums 14, and the check is one read per ad break."
 
@@ -117,10 +117,9 @@ flowchart LR
   LOG --> UP[Counter updaters: one writer per partition, dedup by impression_id]:::new
   UP --> CS[(Counter store)]
   CS -- "hourly snapshot" --> OS[(Object store)]:::new
-  LOG -- "mirror into same viewer partition" --> LOG2[(Other region's log and updaters)]:::new
   LOG --> REP[Billing and reporting]
   classDef new stroke:#f60,stroke-width:3px
-  class BC,LOG,UP,OS,LOG2 new
+  class BC,LOG,UP,OS new
 ```
 
 #### DD2 · Every played ad counted once, within seconds
@@ -129,28 +128,27 @@ flowchart LR
 
 **Changed:** beacons are appended to a durable log partitioned by viewer_id; one updater owns each partition, so each viewer's record has one writer, which applies an impression only if its id is new
 
-- **Beacon:** the ad server signs a token per ad slot with impression_id, viewer_id, the four keys, local_day and its region; the player sends it when the ad starts, keeps it in a local queue and retries with backoff until a 2xx, for up to 24 h. Collectors check the signature and drop tokens older than 24 h, so nobody can forge impressions to inflate or reset someone's counts
+- **Beacon:** the ad server signs a token per ad slot with impression_id, viewer_id, the four keys and local_day; the player sends it when the ad starts, keeps it in a local queue and retries with backoff until a 2xx, for up to 24 h. Collectors check the signature and drop tokens older than 24 h, so nobody can forge impressions to inflate or reset someone's counts
 - **Durable before ack:** a collector answers 204 only after the log has the event on 3 replicas; if the log is unreachable the collector returns an error and the player retries later
-- **Single writer:** partitions are by viewer_id with the same hash as the store's shards (each shard owns whole partitions), so all of a viewer's impressions go to one updater in order. It reads the record, skips impression_ids it has seen, adds the counts, stores the new id list, and writes the record back in one write; no locks, because nothing else writes that record (the ad server only reads). The write is a compare-and-set on the record's version, so a stale owner still running after its partition moved fails and can't overwrite newer counts
+- **Single writer:** partitions are by viewer_id with the same hash as the store's shards (each shard owns whole partitions), so all of a viewer's impressions go to one updater in order. It reads the record, skips impression_ids it has seen, adds the counts, stores the new id list, and writes the record back in one write; no locks, because nothing else writes that record (the ad server only reads). The write is a compare-and-set on the record's version, so a stale owner still running after its partition moved fails and can't overwrite newer counts. A collector-side script that dedups and increments in the store would also work, but the log is needed anyway for billing and rebuilds, so the updater is just one more consumer
 - **Dedup:** the record keeps the impression_ids of the last 48 h, longer than the 24 h retry limit, so a late retry or a replay after a crash is a no-op
 - **Offsets:** the updater commits its log offset after the record writes of a micro-batch (every 200 ms); after a crash the new owner replays from the last offset and dedup absorbs the repeats
 - **Freshness:** beacon to counter is \~1 s typical, < 5 s at p99; a viewer's next ad break is \~10 min later, and ads inside the same break are covered by the ad server's in-memory picks (DD1)
-- **Regions:** each region's events are mirrored into the other region's log on the same viewer_id partition, so that partition's one updater applies both regions' impressions and each region keeps a full counter store; dedup makes the two copies converge. Each region's billing and reporting take only events whose token that region signed (the token names it), from its own and mirrored events, deduped by impression_id, so a beacon retried into both regions is billed once
 
-**Size:** 67k events/s × \~300 B ≈ 20 MB/s into the log at peak; 3 days of retention ≈ 1.44B × 3 × 300 B ≈ 1.3 TB, × 3 replicas ≈ 3.9 TB. 64 partitions → \~1k events/s each at peak. Updaters: up to 67k read-modify-writes/s ≈ 134k store operations/s across \~10 nodes, \~13k per node. Dedup ids: 36/day × 2 days × 8 B ≈ 600 B for viewers active in the last 2 days, \~50M × 600 B ≈ 30 GB more in the store
+**Size:** 67k events/s × \~300 B ≈ 20 MB/s into the log at peak; 3 days of retention ≈ 1.44B × 3 × 300 B ≈ 1.3 TB, × 3 replicas ≈ 3.9 TB. 64 partitions → \~1k events/s each at peak. Updaters: up to 67k read-modify-writes/s ≈ 134k store operations/s on \~6 primaries, \~22k each, well within an in-memory store. Dedup ids: 36/day × 2 days × 8 B ≈ 600 B for viewers active in the last 2 days, \~50M × 600 B ≈ 30 GB more in the store
 
-**When things fail:** an updater dies → its partitions move to another updater, which replays from the last commit; dedup makes it safe. A shard's primary dies → the replica may lack writes whose offsets were already committed, so the updaters of its partitions rewind \~1 min and replay; the ids live in the same record as the counts, so dedup skips what the replica already has. A store shard is down → only its own partitions pause (partitions map to shards), their updates wait in the log (3 days of room) and apply when it is back; other partitions keep flowing. A record or shard is lost → rebuild from the last hourly snapshot plus replay of the log since then (dedup again). Updaters lag → counts go stale and a viewer's next break may slip past a cap; lag over 60 s alerts and we add updaters (partitions move without losing order)
+**When things fail:** an updater dies → its partitions move to another updater, which replays from the last commit; dedup makes it safe. A shard's primary dies → the replica may lack writes whose offsets were already committed, so the updaters of its partitions rewind to before the failover minus the replication-lag alarm threshold (e.g. 5 min) and replay; the ids live in the same record as the counts, so dedup skips what the replica already has. A store shard is down → only its own partitions pause (partitions map to shards), their updates wait in the log (3 days of room) and apply when it is back; other partitions keep flowing. A record or shard is lost → rebuild from the last hourly snapshot plus replay of the log since then (dedup again). Updaters lag → counts go stale and a viewer's next break may slip past a cap; lag over 60 s alerts and we add updaters (partitions move without losing order)
 
-**Trade-off:** I chose to count at the impression, through a log with one writer per viewer, so only ads that really played count and retries are free. Counting at decision time, written by the ad server itself, is simpler and has no lag, but it counts the 10–15% of chosen ads that never play (viewer leaves, player closes), so capped line items under-deliver; I'd switch to it when the server stitches ads into the stream, where a chosen ad almost always plays.
+**Trade-off:** I chose to count played impressions through a log with one writer per viewer, so only ads that really play count and retries are free. Counting at decision time is simpler with no lag, but counts the 10–15% of chosen ads that never play; I'd switch for server-stitched streams, where chosen ads almost always play.
 
-**In the interview:** "The player retries a signed beacon until we've written it to a replicated log partitioned by viewer, one updater per partition owns each viewer's record and skips impression ids it has already applied, so every played ad counts exactly once within a few seconds."
+**In the interview:** "The player retries a signed beacon until it's in a replicated log partitioned by viewer; one updater per partition owns each viewer's record and skips impression ids it has seen, so every played ad counts once within seconds."
 
 ### Step 3 · DD3 The check in the request path: ad order snapshot in memory, one parallel read
 
 ```mermaid
 flowchart LR
   ADV[Advertiser UI] --> DB[(SQL DB: advertiser, campaign, line item, creative, cap rules)]:::new
-  DB -- "changes every 60 s" --> SB[Snapshot builder: flatten caps per line item]:::new
+  DB -- "changes every 15 s" --> SB[Snapshot builder: flatten caps per line item]:::new
   SB -- "versioned snapshot" --> OS[(Object store)]:::new
   OS --> AS[Ad server: order snapshot in memory]:::new
   PL[Player] -- "ad break" --> AS
@@ -167,16 +165,16 @@ flowchart LR
 **Changed:** the ad order tree is the source of truth in the SQL DB, but the ad server works from an in-memory snapshot in which every line item carries its four keys and the flattened list of cap rules from itself and all its parents; the one counter read starts at request start, in parallel with targeting, with a hard timeout
 
 - **Ad order model:** advertiser (category_id) → campaign (dates, budget) → line item (targeting, price, flight, status) → creatives. Caps live in cap_rule rows that point at any level; a category cap applies across every advertiser in that category
-- **Flatten:** the snapshot builder reads changed rows every 60 s and, for each active line item, writes {four keys, rules: [(key, max, window)]}; a line item under a campaign capped at 10 per 14 days and its own 3 per day carries both rules. Ad servers load the new version and swap it in atomically, so a request sees one consistent version; a new cap is live within \~1 min and uses counts already there, because counts are kept per key, not per rule
+- **Flatten:** the snapshot builder reads changed rows every 15 s and, for each active line item, writes {four keys, rules: [(key, max, window)]}; a line item under a campaign capped at 10 per 14 days and its own 3 per day carries both rules. Ad servers load the new version and swap it in atomically, so a request sees one consistent version; a new cap is live within \~1 min and uses counts already there, because counts are kept per key, not per rule
 - **Parallel read:** viewer_id is known at request start, so the read of the viewer record (\~1 ms typical, \~5 ms p99 in-region) runs while targeting picks the \~200 candidates (\~20 ms); by the time candidates are ready, the counts usually are too
 - **Evaluate:** for each candidate, sum the needed buckets and compare with each rule: \~200 candidates × \~4 rules = \~800 checks in memory, well under 1 ms
 - **Timeout:** if the read hasn't answered in 10 ms, the ad server fills the break from line items with no caps and house ads only; it never waits, and it never shows a capped ad without counts. The share of such requests is a key alarm
 - **Bad viewer ids:** a client sending ad requests in a loop for one viewer hits a per-viewer request limit at the edge, so one hot record can't overload a shard
 
-**Size:** snapshot: 100k active line items × \~1 KB (keys, rules, targeting) ≈ 100 MB in each ad server's memory, rebuilt from changes every 60 s. Counter reads: \~17k/s at peak, one \~2.6 KB record each (2 KB of counts + 0.6 KB of dedup ids, ≈ 44 MB/s), small next to the updaters' \~134k operations/s. Check time: \~20 ms of targeting hides the \~1–5 ms read; evaluation < 1 ms; p99 of the cap check ≤ 10 ms by the timeout
+**Size:** snapshot: 100k active line items × \~1 KB (keys, rules, targeting) ≈ 100 MB in each ad server's memory, rebuilt from changes every 15 s. Counter reads: \~17k/s at peak, one \~4.6 KB record each (a daily viewer's \~4 KB of counts + 0.6 KB of dedup ids, ≈ 80 MB/s), small next to the updaters' \~134k operations/s. Check time: \~20 ms of targeting hides the \~1–5 ms read; evaluation < 1 ms; p99 of the cap check ≤ 10 ms by the timeout
 
 **When things fail:** the SQL DB is down → advertisers can't edit, but ad servers keep serving from the last snapshot; a bad snapshot (too few line items, failed checks) → the builder refuses to publish and servers keep the previous version; a counter shard is slow → only requests for its viewers fall back to uncapped ads, the rest are unaffected
 
-**Trade-off:** I chose to read raw counts and evaluate rules in the ad server, because a changed cap applies at once with no recomputation and the record stays one small read. The alternative is for updaters to keep a per-viewer "capped-out" list, which makes the check a set lookup, but every cap change or local midnight would have to recompute it for millions of viewers; I'd switch only if records grew to tens of KB per viewer.
+**Trade-off:** I chose to evaluate raw counts in the ad server, so a cap change applies at once with no recomputation. A per-viewer "capped-out" list makes the check a set lookup, but every cap change or local midnight recomputes millions of viewers; I'd switch only if records grew to tens of KB.
 
-**In the interview:** "The ad server keeps the advertiser, campaign, line item tree in memory with each line item's caps from all its parents flattened onto it, starts the single counter read in parallel with targeting, checks every candidate in memory, and on a 10 ms timeout serves only uncapped ads."
+**In the interview:** "The ad server keeps the order tree in memory with each line item's caps flattened onto it, reads the counter record in parallel with targeting, checks candidates in memory, and on a 10 ms timeout serves only uncapped ads."

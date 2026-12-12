@@ -22,7 +22,7 @@ Below the line: AI answers over the results (see RAG Document Q&A), typeahead (s
 ### Non-functional requirements
 
 - **Permission-correct:** never show a result the source would deny, as of the latest change we've received; a revocation applies within \~1 min of the source telling us
-- **Fresh:** an edit, new item or delete is searchable within \~5 min p95 (\~1 min for apps with webhooks; a delete the source never reports, by the next reconcile: daily, every few days for the largest tenants)
+- **Fresh:** an edit, new item or delete is searchable within \~5 min p95 (\~1 min for apps with webhooks; a delete the source never reports, by the next reconcile: daily, weekly for the largest tenants)
 - **Fast and relevant:** search p95 < 500 ms; hybrid BM25 + vector ranking
 - **Isolated:** tenants never see each other's data; one tenant's backfill or query burst doesn't slow others
 - **Scale (assumed):** 1,000 tenants, 2M employees (average 2k, largest 100k); \~5k items per employee → 10B items, \~1.5 chunks per item → 15B chunks; \~100 changes per employee per day → 200M/day ≈ 2.3k/s, peak \~7k/s; 10 searches per employee per day → 20M/day ≈ 230/s, peak \~1k/s; each source app allows us \~1,000 requests/min per (tenant, app)
@@ -111,9 +111,9 @@ flowchart LR
 
 **When things fail:** directory sync stale → last synced groups (removals land when it catches up; the item-level final check still applies); item store unreachable → fail closed, return an error, never unchecked results; a source that sends no permission events is polled for them every 2 min (DD2)
 
-**Trade-off:** I chose early binding (principals on the chunks, groups expanded at query time) plus a final check against our own store, because a search costs no source API calls and filters inside the index. Late binding (asking the source per result) is always current, but costs calls per search and empties pages; I'd use it only for an app that reports no permission changes at all, and only on the final top 10.
+**Trade-off:** I chose early binding plus a final check against our item store, because a search then costs no source API calls and filters inside the index. Late binding (asking the source per result) is always current but costs calls per search and empties pages; I'd use it only on the top 10 for an app that reports no permission changes.
 
-**In the interview:** "Each chunk carries the flattened principals allowed to read it, the user is expanded into user plus groups at query time and the index filters on that, and a final check against our item store drops anything deleted or revoked that the index hasn't caught up with."
+**In the interview:** "Each chunk carries its flattened allowed principals; at query time I expand the user into user plus groups and filter inside the index, then a final check against our item store drops anything revoked or deleted."
 
 ### Step 2 · DD2 Connectors: freshness under rate limits
 
@@ -139,19 +139,19 @@ flowchart LR
 **Changed:** webhooks and polling both only mark a (tenant, app) dirty; a fetch worker then pulls the delta since our stored cursor, spending tokens from one budget per (tenant, app) in priority order
 
 - **Webhooks as hints:** the receiver checks the signature, then marks that (tenant, app) dirty and returns at once; it never trusts the payload's content. A lost webhook is caught by the next poll, and order doesn't matter because the worker reads the current state and keeps the newer source_version
-- **Polling:** every 2 min per (tenant, app) for apps without webhooks or with unreliable ones; a delta call returns changes since the cursor in pages of 100, and the cursor is saved once the page's changes are written and its body fetches queued, so it never waits on bodies
+- **Polling:** every 2 min for every (tenant, app), so a lost webhook costs at most 2 min; a delta call returns changes since the cursor in pages of 100, and the cursor is saved once the page's changes are written and its body fetches queued, so it never waits on bodies
 - **Coalesce:** the delta cursor is per (tenant, app) and the queue keeps one pending pull per (tenant, app), so a burst of webhooks across many containers becomes one pull that pages through every change since the cursor; a doc being edited has its body fetched at most once a minute, so 50 saves become one fetch
 - **Three lanes:** 1) the delta pull itself (cheap list pages): each page's permission changes and deletes are applied at once, 2) body fetches for the page's edits and new items, 3) backfill and reconcile. One token bucket per (tenant, app) in the KV store, set to 80% of the app's limit; lane 1 takes first, lane 3 only leftovers. A 429 halves the bucket and honors Retry-After; it grows back 10% a minute
 - **Skip work:** an unchanged content_hash skips chunking and embedding; an ACL-only change only re-tags (DD1)
 - **Backfill and reconcile:** a new connection lists newest first, so recent items are searchable early. A reconcile lists all ids and finds deletes the source never reported, daily for a typical tenant, every few days for the largest
 
-**Size:** largest tenant, worst case all in one app: 10M changes/day ≈ 6.9k/min; 10% are doc edits ≈ 690/min, \~300/min after the 1-min debounce (assumed) → 300 body fetches; the other \~6.2k/min come in delta pages of 100 ≈ 62 calls → \~360 calls/min, under our 800/min. At the 3× peak that is \~1.1k/min, over 800: lane 3 pauses and the per-doc debounce widens to a few minutes until lane 2 fits; spread over 4 apps it fits as is (\~270/min each). Backfill of a 2k-employee tenant: 10M items → 100k list pages + 1M doc bodies (10% docs) = 1.1M calls ÷ 800/min ≈ 1,375 min ≈ 23 h in one app, \~6 h spread over 4 apps. Reconcile: 10M ids ÷ 100 per page = 100k calls/day ≈ 70/min. Embedding at peak: \~7k items/s × 1.5 chunks ≈ 10k chunks/s × 200 tokens = 2M tokens/s ÷ \~100k tokens/s per GPU (small model, assumed) = 20 GPUs. Latency: webhook \~1 s + delta pull \~2 s + embed \~2 s + visible in index \~30 s (DD3) ≈ 35 s; poll-only apps add up to 2 min
+**Size:** largest tenant, worst case all in one app: 10M changes/day ≈ 6.9k/min; 10% are doc edits ≈ 690/min, \~300/min after the 1-min debounce (assumed) → 300 body fetches; the other \~6.2k/min come in delta pages of 100 ≈ 62 calls (assumed: chat, ticket and email deltas return content inline; only docs need a body fetch, and an app that returns ids only must offer a batch fetch) → \~360 calls/min, under our 800/min. At the 3× peak that is \~1.1k/min, over 800: lane 3 pauses and the per-doc debounce widens to a few minutes until lane 2 fits; spread over 4 apps it fits as is (\~270/min each). Backfill of a 2k-employee tenant: 10M items → 100k list pages + 1M doc bodies (10% docs) = 1.1M calls ÷ 800/min ≈ 1,375 min ≈ 23 h in one app, \~6 h spread over 4 apps. Reconcile: 10M ids ÷ 100 per page = 100k calls/day ≈ 70/min. Largest tenant (500M items over 4 apps): a reconcile is 5M calls ≈ 1–2 days on lane-3 leftovers (\~8 days if all in one app), so weekly; its first backfill is \~55M calls ≈ 2 weeks, newest first. Embedding at peak: \~7k items/s × 1.5 chunks ≈ 10k chunks/s × 200 tokens = 2M tokens/s ÷ \~100k tokens/s per GPU (small model, assumed) = 20 GPUs. Latency: webhook \~1 s + delta pull \~2 s + embed \~2 s + visible in index \~30 s (DD3) ≈ 35 s; poll-only apps add up to 2 min
 
 **When things fail:** source down or throttling → backoff, the item stays at its last version and the status page shows "last synced"; a backlog → lane 2 waits behind lane 1, lane 3 stops; credentials revoked → connection paused and admin alerted; if a source can't be synced for 24 h its results are hidden, since we can no longer see its revocations
 
-**Trade-off:** I chose webhooks as hints plus a 2-minute cursor poll, because webhooks give \~1 min freshness and polling makes lost or missing webhooks harmless. Webhooks alone are cheaper but silently drift; polling alone is simpler but costs budget every 2 min per tenant and app; I'd slow polling to 15 min for apps whose webhooks prove reliable, to give backfill more budget.
+**Trade-off:** I chose webhooks as hints plus a 2-minute cursor poll, because webhooks give \~1 min freshness and polling makes lost or missing webhooks harmless. Webhooks alone are cheaper but silently drift; polling alone gives only 2-min freshness; I'd slow polling to 15 min for apps whose webhooks prove reliable, to cut \~2k mostly empty polls/min.
 
-**In the interview:** "A webhook or a 2-minute poll only marks the tenant and app dirty; a worker pulls the delta since our cursor under one token bucket per tenant and app, with permission changes and deletes first and backfill last, and skips embedding when the content hash didn't change."
+**In the interview:** "A webhook or 2-minute poll only marks a tenant and app dirty; a worker pulls the delta since our cursor under one token bucket, permission changes and deletes first, backfill last."
 
 ### Step 3 · DD3 Index: separate indexing and serving, tenant shards, hybrid ranking
 
@@ -161,12 +161,11 @@ flowchart LR
   LOG --> W[Index writers: build and merge segments]:::new
   W -- "new segment every 15 s" --> OBJ[(Object store: segments)]:::new
   OBJ --> S[Serving replicas, 2 per shard]:::new
-  Q[Query service] -- "tenant to shards" --> MAP[(Tenant shard map)]:::new
+  Q["Query service: fuse + ranker in-process"]:::new -- "tenant to shards" --> MAP[(Tenant shard map)]:::new
   Q -- "BM25 + vector, filtered" --> S
-  Q -- "fuse + feature ranker" --> RK[Ranker]:::new
   Q -- "final check" --> ITEM[(Item store)]
   classDef new stroke:#f60,stroke-width:3px
-  class LOG,W,OBJ,S,MAP,RK new
+  class LOG,W,OBJ,S,MAP,Q new
 ```
 
 #### DD3 · Fast, relevant search with indexing off the serving path
@@ -178,7 +177,7 @@ flowchart LR
 - **Separate indexing and serving:** each shard's writer consumes its log partition and every 15 s publishes a small segment (BM25 postings, HNSW graph on 8-bit vectors, allow and tenant fields, delete bitmap) to the object store; replicas download it in seconds. Per item, a writer keeps the content (or delete) with the newest source_version and the allow list with the newest acl_version, so a late, older write (two racing fetches, a re-tag built from old vectors) can't roll either back. Merges run on writers and replicas swap in the merged segment. A new replica or a reshard just loads segments, no re-embedding
 - **Tenant shards:** small tenants are packed into shared shards, and every query gets tenant_id from the token; a tenant past \~100 GB gets dedicated shards split by item hash, so a query only touches its tenant's shards. Moving a tenant first sends its new writes to both shards' logs, then rebuilds its segments on the new shard from item-store blobs (stored vectors), then flips the shard map; the newest-version rule makes the overlap harmless, so no write made during the move is lost. Per-tenant query and write quotas; the busiest tenants get extra replicas
 - **Hybrid retrieval:** per shard, BM25 (title boosted) and vector search each return top 100 with the filter applied inside the search (a very selective filter switches to an exact scan, as in Vector Database). Chunks collapse to their best per item, then reciprocal rank fusion
-- **Ranking:** a small gradient-boosted model over the top 100: fused score, title match, recency (fast decay for chat, slow for docs), opens in the tenant over 30 days, and closeness to the author (same team, people I message). One model for all tenants, trained on clicks, with no content features; then the final check (DD1) and snippets
+- **Ranking:** in the query service, over the top 100: fused score, title match, recency (fast decay for chat, slow for docs), opens in the tenant over 30 days, and closeness to the author (same team, people I message). At launch these are fixed hand-tuned weights; once clicks accumulate, a small gradient-boosted model over the same features, one for all tenants, with no content features. Then the final check (DD1) and snippets
 
 **Size:** per chunk ≈ 384 B vector + \~100 B graph links ≈ 0.5 KB → 15B × 0.5 KB = 7.5 TB in memory; at 150 GB per node (256 GB RAM) → \~50 shards, × 2 replicas = 100 serving nodes. BM25 postings \~30% of \~10 TB text (\~1 KB per item) ≈ 3 TB, \~60 GB per shard on SSD. Average tenant 10M items × 1.5 × 0.5 KB = 7.5 GB → \~20 tenants per shared shard; the largest, 500M items → 750M chunks ≈ 375 GB → 4 dedicated shards of \~95 GB. Peak 1k q/s over 50 shards ≈ 20 q/s per shard, 10 per replica. Writes at peak 10k chunks/s ≈ 200/s per shard. Latency: query embed \~10 ms + filtered search \~50 ms + fusion and ranker \~20 ms + final check \~10 ms + snippets \~20 ms ≈ 110 ms, well inside 500 ms p95
 
@@ -186,4 +185,4 @@ flowchart LR
 
 **Trade-off:** I chose tenant-routed shards (packed when small, split when large) because a query touches one or a few shards and a tenant's load stays on them. Hashing all chunks over all shards spreads load evenly but makes every query fan out to 50 shards; I'd switch only if most tenants each outgrew a shard, since tenant routing would then fan out anyway.
 
-**In the interview:** "Writers build segments from a log every 15 seconds and replicas just load them, tenants are routed to their own shards, packed when small and split when large, and each query fuses filtered BM25 and vector results before a small feature ranker."
+**In the interview:** "Writers build segments from a log every 15 seconds and replicas just load them, tenants are routed to their own shards, and each query fuses filtered BM25 and vector results before a small feature ranker."

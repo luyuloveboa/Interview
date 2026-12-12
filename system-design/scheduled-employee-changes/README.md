@@ -8,7 +8,7 @@
 
 An HR web app stores one row per employee (name, title, department, manager, salary) behind `GET /employees/{id}` and `PATCH /employees/{id}`, which apply at once. Add: an admin schedules a change that takes effect on a future date ("title becomes Director on Jan 1"). Show scheduled and past changes in the History tab. Part 2: how a change becomes effective. Part 3: backdated changes. In the AI-assisted variant, about 20 minutes are left to code the backend and tests.
 
-Assumptions to confirm: the effective date is a calendar date in the company's time zone; fields are manager, department, salary, title; several fields can change in one submission; cancel of a pending change is in scope for the API version and out of scope for the UI version.
+Assumptions to confirm: the effective date is a calendar date in the company's time zone; fields are manager, department, salary, title; several fields can change in one submission; cancel of a pending change is in scope for the API version and out of scope for the UI version; payroll learns of applied and backdated changes through the existing event bus (if not, history rows are the audit trail and payroll polls them).
 
 ## Scale
 
@@ -46,9 +46,8 @@ flowchart LR
   Cron[Existing job runner] --> Applier[Applier job]
   Applier --> DB
   DB --> Outbox[(outbox table)]
-  Outbox --> Bus[Existing event bus]
+  Outbox --> Relay[Relay] --> Bus[Existing event bus]
   Bus --> Payroll[Payroll]
-  Bus --> Access[Access control]
 ```
 
 ## Deep dive 1 · Apply at write time or at read time?
@@ -61,13 +60,13 @@ flowchart LR
 
 **Chosen: both, with clear roles.**
 
-1.  One rule decides every field: among rows that are not CANCELLED or FAILED and have `effective_date <= today(company tz)`, the winner is the row with the largest `(effective_date, revision)`. The row in `employees` is only a cache of this rule. The API read path runs it: if a field's winner is still PENDING, show its value; if the winner is APPLIED, the row already has it. One indexed query on a handful of rows. So the API is right at the boundary whether or not the job ran, and an older pending row can never cover a newer applied one.
-2.  The applier folds due rows into `employees` shortly after midnight in each company's time zone, so readers that query the table directly are right within minutes, and the overlay usually finds nothing to add.
+1.  One rule decides every field: among rows that are not CANCELLED or FAILED and have `effective_date <= today(company tz)`, the winner is the row with the largest `(effective_date, revision)`. The row in `employees` is only a cache of this rule. The API read path runs it and always returns the winner's `new_value`, whatever its status; it never trusts the row for a field that has history. One indexed query on a handful of rows, so there is no gap between reading the row and reading history for the applier to commit into. So the API is right at the boundary whether or not the job ran, and an older pending row can never cover a newer applied one.
+2.  The applier folds due rows into `employees` shortly after midnight in each company's time zone, so readers that query the table directly are right within minutes, and the row usually agrees with the overlay.
 3.  Every code path that reads the row today goes through one repository function; I list them (profile, org chart, search indexer, exports) and switch them to it. Direct table readers that can't move are told the row may lag by the job's delay.
 
 **Changes due now are written like a PATCH:** a direct PATCH, and any scheduled change whose effective date is today or earlier (a backdated one), is written as an APPLIED history row with a new revision, the row update (by the rule above) and an outbox row, all in one transaction. So the applier only ever handles future rows that become due. A PATCH wins for today. A pending change for a later date still applies on its date; the UI shows "a change to this field is scheduled for Jan 1" when the admin edits, so nobody is surprised.
 
-**Trade-off:** I chose an overlay on reads plus a background fold, over pure write-time application, because correctness at midnight no longer depends on a job; the cost is a second small query on API reads and one place in the code that must be used everywhere.
+**Trade-off:** I chose an overlay on reads plus a background fold, over pure write-time application, because correctness at midnight no longer depends on a job; pure write-time is better when every reader hits the raw table and minutes of lag are fine; I'd switch if the overlay query showed up in read latency.
 
 **In the interview:** "Per field, the latest row by effective date then revision wins; reads apply that rule, so they are right at midnight even if the job is late, and the job just updates the cached row."
 
@@ -82,13 +81,13 @@ flowchart LR
 
 **Run twice, or a stale worker:** step 3 only moves rows that are still PENDING, inside the same transaction that holds the row lock. A second worker blocks on the lock, then finds nothing pending and does nothing. A cancel also locks the employee row and checks `status = 'PENDING'`, so cancel and apply cannot both win.
 
-**Downstream (payroll, access control):** the outbox row is written in the same transaction as the change, so there is no "applied but never announced." A relay publishes outbox rows to the event bus the company already runs (or the consumers poll the outbox if there is none). Delivery is at least once; consumers dedupe on the change id, so the effect happens once.
+**Downstream (payroll):** the outbox row is written in the same transaction as the change, so there is no "applied but never announced." A relay publishes outbox rows to the event bus the company already runs (or the consumers poll the outbox if there is none). Delivery is at least once; consumers dedupe on the change id, so the effect happens once.
 
 **The January 1 spike:** 2M rows due on one date. The time zones spread it over a few hours (most companies sit in a few zones), and per company it is a batch job of short transactions. Reads are already correct through the overlay, so a slow fold is a lag, not an error. The event fan-out is the part to watch: payroll gets 2M events, and I let it consume at its own pace.
 
 **Validation on writes:** unknown employee or field → 404/422; effective date before hire date or after termination → 422; cancelling a change that is no longer PENDING, or whose effective date has arrived (readers already see it, even if the applier has not run) → 409. A change that took effect is corrected with a new row (deep dive 3). Recording a termination cancels that employee's pending changes dated after it, in the same transaction. A manager change that would create a reporting loop is checked against the org chart as it will be on that date and on every later date with a pending manager change, and checked again at apply time, because a backdated change can still slip in between. A loop found at apply time marks the change FAILED (the read rule skips FAILED rows) and alerts the admin. For the minutes between midnight and the applier, the overlay can show such a change; I accept that, because the schedule-time check makes it very rare.
 
-**Trade-off:** I chose a row lock plus a conditional status update over a distributed lock for the applier, because the database already gives me mutual exclusion per employee; the cost is that two workers serialize on the same employee, which is rare.
+**Trade-off:** I chose a row lock plus a conditional status update over a distributed lock for the applier, because the database already gives me mutual exclusion per employee; a distributed lock is better when the work spans several databases; I'd switch if apply moved off the employee DB.
 
 **In the interview:** "The applier locks the employee row and flips PENDING to APPLIED in one transaction, so running it twice does nothing; an outbox row in that transaction tells payroll, at least once, deduped by change id."
 
@@ -102,9 +101,9 @@ flowchart LR
 
 **Audit trail:** rows are never edited or deleted. A correction is a new row; a cancel sets status and who did it. `created_at` records when we learned it; `effective_date` records when it is true. That is the two-time history auditors ask for, in one table.
 
-**Downstream:** the outbox event carries the field, `effective_date`, `revision`, a `retroactive` flag and the field's winning value as of today. A losing change (a PATCH already beat it, or a later-dated row covers it) still sends an event, and events can arrive out of order, so consumers keep the highest `(effective_date, revision)` they have seen per field and apply the same rule as deep dive 1; access control just uses the winning value. Payroll owns the money: it computes the back pay or the clawback for the closed periods. Access control usually only cares about today's state.
+**Downstream:** the outbox event carries the field, `effective_date`, `revision`, a `retroactive` flag and the field's winning value as of today. A losing change (a PATCH already beat it, or a later-dated row covers it) still sends an event, and events can arrive out of order, so consumers keep the highest `(effective_date, revision)` they have seen per field and apply the same rule as deep dive 1. Payroll owns the money: it computes the back pay or the clawback for the closed periods.
 
-**Trade-off:** I chose to store per-field effective-dated rows and compute state from them, over keeping full snapshots per date, because backdated changes and "state on date X" become one query; the cost is that rebuilding a full profile for a date reads several rows.
+**Trade-off:** I chose to store per-field effective-dated rows and compute state from them, over keeping full snapshots per date, because backdated changes and "state on date X" become one query; snapshots are better when most reads are full profiles as of past dates; I'd switch if such reads dominated.
 
 **In the interview:** "History is keyed by effective date, so a backdated change is just an earlier row; state on any date is the latest row per field, and payroll gets a retroactive event."
 
@@ -118,5 +117,5 @@ Order them on a timeline with an injected clock:
 4.  Cancel pending (200), cancel applied (409), cancel twice, cancel on the effective date before the applier ran (409)
 5.  Validation: unknown employee, unknown field, date before hire, date after termination; a termination cancels pending changes dated after it
 6.  Backdated change: accepted, applied in the write transaction, event has `retroactive=true`; a backdated change older than an already applied one leaves the current value alone
-7.  Applier run twice gives the same result; applier late (read is still right)
+7.  Applier run twice gives the same result; applier late (read is still right); applier commits mid-read (read still returns the new value)
 8.  A losing change's event delivered after the winner's leaves the consumer's value unchanged

@@ -49,9 +49,9 @@ Below the line: billing, firmware updates, forecasting which devices to use, dev
 **Core**
 
 - **device**: device_id PK, home_id, type, region and feeder (the grid segment it sits on), capabilities (max kW it can shed), opted in to grid events
-- **shadow** (Cassandra, key device_id): desired settings {homeowner settings, version, opted_out_event_id}, desired override {event_id, override_version, action, expires_at, duration}, reported {state, versions applied, at}, connected, last_seen
+- **shadow** (Cassandra, key device_id): desired settings {homeowner settings, version, opted_out_event_id}, desired override {event_id, override_version, action, expires_at, duration}, reported {state, versions applied, at} (connected and last_seen come from Redis: the connection registry and latest value)
 - **grid_event**: event_id PK, region, target_kw, start, end, state, counts, control group device ids, created_by
-- **event_device** (Cassandra, key (event_id, batch)): the chosen device ids of that batch; the planner updates it on add / release
+- **event_device** (Cassandra, key (event_id, batch)): the chosen device ids of that batch, each with its frozen pre-event 15-min average; the planner updates it on add / release
 
 **Telemetry**
 
@@ -118,13 +118,13 @@ flowchart LR
 - **Late and offline data:** a device that was offline uploads its buffered readings with their original timestamps; those more than a few minutes late land in raw storage, and an hourly batch job recomputes the affected rollups from raw. Live readings go into windows by the broker's receive time, so a device's wrong clock can't make them late; the device's own timestamp is used only for buffered uploads, shifted by the clock offset measured from its first live message after reconnecting
 - **Retention:** raw Parquet 30 days; 1-minute rollups 1 year, 1-hour rollups 2 years
 
-**Size:** 1M messages/s × 200 B = 200 MB/s into Kafka (\~1 MB/s per partition); raw storage 200 MB/s × 86,400 ≈ 17 TB/day before compression, \~2–3 TB after, ≈ 80 TB for 30 days. Redis keeps the latest value per device (1M overwrites/s, pipelined, on a sharded cluster of \~10–20 nodes) plus home, feeder and region rollups; a home's live view reads its devices, operators read feeder and region rollups. The time-series DB gets 1-minute device rollups and 10 s feeder and region rollups
+**Size:** 1M messages/s × 200 B = 200 MB/s into Kafka (\~1 MB/s per partition); raw storage 200 MB/s × 86,400 ≈ 17 TB/day before compression, \~2–3 TB after, ≈ 80 TB for 30 days. Redis keeps the latest value per device (1M overwrites/s, pipelined, on a sharded cluster of \~10–20 nodes) plus home, feeder and region rollups; a home's live view reads its devices, operators read feeder and region rollups. The time-series DB gets 1-minute device rollups (10M × 1,440 ≈ 14B points/day, \~170k writes/s, \~10 TB/year compressed) and 10 s feeder and region rollups
 
 **When things fail:** a broker dies → its devices reconnect to another broker within seconds (random backoff, so 100k devices don't reconnect at once) and send their buffer. Stream processor restarts → it resumes from Kafka offsets and its checkpointed window state, so rollups don't double count
 
 **Trade-off:** I chose MQTT brokers plus Kafka because the same connection carries commands back and Kafka absorbs bursts after an outage. Devices posting HTTP batches every minute is simpler and cheaper on connections, but gives no fast path back to the device; I'd use it only for telemetry-only devices like plain meters.
 
-**In the interview:** "Devices hold MQTT connections to a broker fleet, telemetry goes into Kafka by device, and a stream processor keeps 10-second rollups per home, feeder and region in Redis and a time-series DB, so dashboards read precomputed numbers instead of summing raw rows."
+**In the interview:** "Devices hold MQTT connections to a broker fleet, telemetry goes into Kafka by device, and a stream processor keeps 10-second rollups per home, feeder and region in Redis and a time-series DB, so dashboards never sum raw rows."
 
 ### Step 2 · DD2 Commands: desired and reported state
 
@@ -149,11 +149,11 @@ flowchart LR
 **Changed:** each device has one desired state with a version and one reported state; we push the whole desired state, never a list of commands; a reconciler resends until they match
 
 - **Shadow:** desired has two parts with their own versions: the homeowner's settings, and an optional grid override (DD3) that only the planner writes; reported = what the device says it is doing, with the versions it applied. Stored in Cassandra by device_id
-- **Write path:** a new setting writes the settings part with version + 1 (a conditional write on the old version, so two homeowner apps can't both win), then the API looks up the device's broker in the connection registry and publishes the whole desired state on devices/{id}/desired
+- **Write path:** the API first adds the device to the reconciler's pending set (harmless if nothing changes, since a resend reads the shadow), then writes the settings part with version + 1 (a conditional write on the old version, so two homeowner apps can't both win), then the API looks up the device's broker in the connection registry and publishes the whole desired state on devices/{id}/desired
 - **Device:** applies each part only if its version is higher than the last one it applied for that part, so duplicates and reordering are harmless. It always enforces its own safety limits (battery never below 20%, thermostat only within the homeowner's comfort band) whatever it is told, then publishes reported with the version
 - **Effective state:** the device computes it: the grid override while it is active and the homeowner opted in, otherwise the homeowner's settings. When the override expires, the device falls back by itself. A homeowner who changes a setting during an event opts that device out of it: the same versioned settings write sets opted_out_event_id to the active override's event_id, and the device ignores any override with that event_id, so a reboot or reconnect doesn't re-apply it; the closed loop (DD3) replaces the lost cut
 - **Offline devices:** on reconnect, the device asks for its current desired state and applies it; there is no backlog to replay, so a device offline for a week jumps straight to the latest settings
-- **Reconciler:** every publish adds the device to a pending set (a Redis sorted set by send time); the reconciler reads reported messages from Kafka, updates the shadow and removes devices whose versions caught up. Every 30 s it resends to connected devices pending for more than 30 s; after 3 tries it marks the device "not applying" for the dashboard. No full scan of 10M rows
+- **Reconciler:** the pending set is a Redis sorted set by send time; the reconciler reads reported messages from Kafka, updates the shadow and removes devices whose versions caught up. Every 30 s it resends to connected devices pending for more than 30 s; after 3 tries it marks the device "not applying" for the dashboard. No full scan of 10M rows
 
 **Size:** a few thousand homeowner changes per second, trivial. Connection registry: 10M entries in Redis, updated on every connect. A command round trip: API → broker → device → broker ≈ 200–500 ms on a good link
 
@@ -161,7 +161,7 @@ flowchart LR
 
 **Trade-off:** I chose desired / reported state with versions because only the latest intent matters for a device, so outages and duplicates can't apply something stale. A durable command queue per device fits actions that must each happen once, like "run a self-test"; I'd add one for those few action types only.
 
-**In the interview:** "Each device has a versioned desired state and a reported state; I push the whole desired state, the device ignores anything older than what it applied, a reconciler resends until reported catches up, and a device coming back online just fetches the latest desired state."
+**In the interview:** "Each device has a versioned desired state and a reported state; I push the whole desired state, the device ignores anything older than what it applied, and a reconciler resends until reported catches up."
 
 ### Step 3 · DD3 Grid events: fan-out, fail-safe, closed loop
 
@@ -175,8 +175,8 @@ flowchart LR
   PL -- "per-broker device lists" --> BR[MQTT brokers: local fan-out]:::new
   PL -- "chosen device ids per batch" --> ED[(Event devices)]
   BR --> DV[Devices]
-  SP[Stream processor: chosen devices' drop vs 15-min average, minus control group]:::new --> PL
-  ED -- "event's devices" --> SP
+  SP[Stream processor: chosen devices' drop vs frozen baseline, minus control group]:::new --> PL
+  ED -- "event's devices + baselines" --> SP
   classDef new stroke:#f60,stroke-width:3px
   class PL,BR,SP new
 ```
@@ -187,12 +187,12 @@ flowchart LR
 
 **Changed:** a planner picks enough devices, writes expiring overrides in bulk, and sends each broker one batch for its own devices; it then watches measured load and adds devices if the cut falls short
 
-- **Pick:** when the event's start time arrives, the planner reads each opted-in, connected device's average power over the 15 min before the event (the stream processor keeps it in Redis next to the latest value) and flexibility, and picks devices (largest first, spread across feeders) until the expected cut is target × 1.2. In this example the region's opted-in fleet is mostly thermostats shedding \~0.25 kW each, so 240 MW takes \~1M devices. It also holds back a control group: a few thousand similar opted-in devices (same type and feeder) that it leaves out on purpose. A device already in another active event, whose homeowner changed settings in the last hour, or that is near its safety limit, is skipped
+- **Pick:** when the event's start time arrives, the planner reads each opted-in, connected device's average power over the 15 min before the event (the stream processor keeps it in Redis next to the latest value) and flexibility, and picks devices (largest first, spread across feeders) until the expected cut is target × 1.2. In this example the region's opted-in fleet is mostly thermostats shedding \~0.25 kW each, so 240 MW takes \~1M devices. It stores each chosen device's 15-min pre-event average in event_device as a frozen baseline, and holds back a control group: a few thousand similar opted-in devices left out on purpose (their baselines frozen too). A device already in another active event, whose homeowner changed settings in the last hour, or that is near its safety limit, is skipped
 - **Write:** the override is the same for every device in the event: {event_id, override_version, action, expires_at, duration}. override_version is a number that only grows across all events (a counter in the grid_event store), so every new event and every cancel beats anything a device has applied. The planner owns this field, so it writes it with plain (unconditional) writes. Expiry is enforced on the device: it ends the override at the earlier of expires_at and "received + duration" on its own monotonic clock, with a hard maximum of 4 h, so a wrong clock or our whole system failing can't keep it on. The server sends duration as the time left (expires_at − now by the server's clock) in every batch and every reconnect fetch, and drops an override that has already ended, so a device that reconnects late never restarts it
-- **Fan-out:** the planner groups the chosen devices by broker (connection registry) and works per batch of \~1k devices: write those shadows and the batch's event_device row, then send the broker one message with the device ids and the shared override; the broker publishes to each device locally. Batches run in parallel across brokers, so delivery overlaps the writes
-- **Closed loop:** every 10 s the stream processor sums each chosen device's drop (the event's event_device rows) from its own 15-min average, then subtracts the drop the control group shows over the same time (scaled per device), so natural drops like a compressor cycling off or an EV finishing charging don't count as cut. Only devices that reported in the window count; a device silent for more than 30 s counts as not cut, so a broker outage never looks like a bigger cut. If that cut is short after 30 s, the planner adds more devices; if it overshoots a lot, it releases some. Devices whose settings hold opted_out_event_id = this event are skipped when adding or releasing and don't count toward the cut. A baseline from similar days is used only for settlement reports afterwards
-- **End:** whenever an override ends, by expiry or cancel, devices return to normal with a random delay of 0–5 min (the jitter is after the end, so the cut lasts the whole event), so 1M devices don't all turn back on in the same second (a rebound spike). Cancel = a new override_version with action "none", written only to devices whose shadow still holds this event_id, sent the same way
-- **Guard rails:** an event needs the operator role and a region limit per operator; anything above the limit needs a second approver. Every event is in an audit log
+- **Fan-out:** the planner groups the chosen devices by broker (connection registry) and works per batch of \~1k devices: add the batch to the pending set, write those shadows and the batch's event_device row, then send the broker one message with the device ids and the shared override; the broker publishes to each device locally. Batches run in parallel across brokers, so delivery overlaps the writes
+- **Closed loop:** every 10 s the stream processor sums each chosen device's drop from its frozen baseline (a rolling average would absorb the cut within 15 min), then subtracts the control group's drop (scaled per device), so natural drops like a compressor cycling off don't count as cut. Only devices that reported in the window count; a device silent for more than 30 s counts as not cut, so a broker outage never looks like a bigger cut. If that cut is short after 30 s, the planner adds more devices; if it overshoots a lot, it releases some. Opted-out devices don't count toward the cut
+- **End:** whenever an override ends, by expiry or cancel, devices return to normal with a random delay of 0–5 min (the jitter is after the end, so the cut lasts the whole event), so 1M devices don't all turn back on in the same second (a rebound spike). Cancel = a new override_version with action "none" for this event's devices, sent the same way; the event stays active until the cancel writes finish, and new events skip devices of active events, so plain writes can't cancel a newer event
+- **Guard rails:** operator role, a per-operator region limit (above it, a second approver), and an audit log
 
 **Size:** 240 MW ÷ \~0.25 kW per thermostat ≈ 1M plain shadow writes in \~5 s ≈ 200k writes/s spread over the cluster, fine for Cassandra (no Paxos). Each broker gets \~10 batches of 1k and publishes \~10k messages, a few seconds, overlapping the writes, so 1M devices get the override in under 10 s. Acknowledgements: each device publishes reported as soon as it applies, so 1M acks arrive within \~10–20 s, before DD2's 30 s resend timeout
 
@@ -200,4 +200,4 @@ flowchart LR
 
 **Trade-off:** I chose expiring overrides inside the desired state because they reuse DD2's path and end safely without us. A dedicated push channel that sends "stop now / resume now" messages is more direct, but a lost "resume" leaves homes without heat or charging; I'd only use it for sub-second frequency response, which runs on the device anyway.
 
-**In the interview:** "A planner picks enough opted-in devices with a 20% margin, writes an override with an expiry into each shadow, and hands each broker its own list to fan out; devices end the override themselves with random jitter, and the planner measures the cut against each device's 15-minute average minus a control group's change, and adds devices if it falls short."
+**In the interview:** "A planner picks opted-in devices with a 20% margin, writes an expiring override into each shadow and has each broker fan out locally; devices end it themselves with jitter, and a closed loop against frozen baselines and a control group adds devices if short."

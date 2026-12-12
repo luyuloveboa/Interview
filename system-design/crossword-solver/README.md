@@ -4,7 +4,7 @@
 
 > Part 2 · Design: every clue gets ranked candidate answers from a clue table and a clue model, and every word list lookup is an AND of in-memory bitsets per (length, position, letter); a depth-first search fills the most constrained slot first, propagates crossing letters, tries answers by score and keeps the best fill found before a deadline; solves run as coalesced jobs on a worker pool, solved puzzles are cached, and better fills stream to the user as they are found
 
-Diagrams are Mermaid. Orange = new or changed in that step. Leased jobs on a queue work as in [Job Scheduler](../job-scheduler/README.md), and batching model calls on GPUs as in [Batch Inference](../ai-batch-inference/README.md); this design focuses on what differs: candidate lookup by letter pattern, the fill search, and serving a puzzle that a million people open in the same hour.
+Diagrams are Mermaid. Orange = new or changed in that step. Leased jobs work as in [Job Scheduler](../job-scheduler/README.md), and batching model calls on GPUs as in [Batch Inference](../ai-batch-inference/README.md); this design focuses on what differs: candidate lookup by letter pattern, the fill search, and serving a puzzle that a million people open in the same hour.
 
 **About the question:** it is reported often but with few details, so the statement here is reconstructed. Assumptions: American-style grids (every white cell is in an across and a down entry, no rebus or cryptic clues); the input is a typed grid and clue text, not a photo; "solve" means return the most likely full grid, with a confidence per entry, within a time limit; the clue model already exists and we only serve it.
 
@@ -79,7 +79,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  API[API servers: solve inside the request] -- "all clues of the puzzle" --> CAND[Candidate service]:::new
+  API[API servers: solve inside the request] -- "all clues of the puzzle" --> CAND[Candidate lookup: a library, not a service]:::new
   CAND -- "lookup, fill on miss" --> RC[(Redis: clue candidate cache)]:::new
   CAND -- "exact match counts" --> PG[(Postgres: past clues and answers)]
   CAND -- "clue batch" --> GPU[Clue model on GPUs: scores every answer of the length]:::new
@@ -93,7 +93,7 @@ flowchart LR
 
 **Problem:** the search asks, hundreds of thousands of times a second, "which words of length 7 fit ?A??E?S, best first"; a scan is 500k string compares, and without a score per answer the search can't tell a likely word from a valid one
 
-**Changed:** a candidate service gives each clue a ranked list from the clue table and a clue model; every solver holds the word list as bitsets, so a pattern query is an AND of a few bitsets
+**Changed:** a candidate library (in the API now, in the solver workers after DD3) gives each clue a ranked list from the clue table and a clue model; every solver holds the word list as bitsets, so a pattern query is an AND of a few bitsets
 
 - **Pattern index:** words are grouped by length and numbered 0..N−1 within their length. For each (length, position, letter) there is one bitset with a bit set for every word that has that letter there. "?A??E?S" is the AND of three bitsets; the popcount of the result is the number of matching words, which the search needs too (DD2). Built once a day from the word list and loaded into every solver
 - **Candidates from the clue table:** the clue is normalized (lowercase, punctuation dropped except "?" and quotes, which mark wordplay) and looked up exactly; answers of the right length get a boost by how often they were the answer. Repeated clues are common, so this alone gets many entries right
@@ -105,9 +105,9 @@ flowchart LR
 
 **When things fail:** the model is slow or down → solve with the clue table and word frequencies only, and mark the result low confidence; the cache is down → go straight to the model; a bad index build → solvers keep the previous version; cached candidates are answer strings, so they hold for either version
 
-**Trade-off:** I chose bitsets per (length, position, letter) because they are 15 MB, answer any pattern with a few ANDs and give the count for free. A hash map from every partial pattern to its words answers in one lookup, but each word of length L has 2^L patterns, so it only fits for short words; I'd add it only if profiling showed short-word lookups dominate.
+**Trade-off:** I chose bitsets per (length, position, letter) because they take 15 MB, answer any pattern with a few ANDs and give the count for free. A map from every partial pattern to its words is one lookup, but a word of length L has 2^L patterns; I'd add it only if short-word lookups dominated a profile.
 
-**In the interview:** "Each clue gets its top 200 answers from the clue table and a clue model, with a floor for every other word and a penalized wildcard for words not in the list, and the word list lives in every solver as one bitset per length, position and letter, so any pattern is an AND of a few bitsets."
+**In the interview:** "Each clue gets top-200 answers from past clues and a clue model, with a floor and a wildcard; the word list is a bitset per length, position and letter, so any pattern is a few ANDs."
 
 ### Step 2 · DD2 The fill search
 
@@ -131,39 +131,37 @@ flowchart LR
 **Changed:** the grid is a constraint problem (slots are variables, crossings are constraints, the score of a fill is the sum of its answers' log-probabilities), solved by depth-first search with propagation, branch and bound and a deadline
 
 - **State:** each slot has a live set (a bitset over its length bucket, starting with every word, cut by any givens) and its candidate scores from DD1
-- **Propagation:** each crossing cell keeps the set of letters still possible in both of its slots; a slot's live set is the AND over its cells of the words with an allowed letter there; repeat until nothing changes. A slot with an empty set falls back to its wildcard (DD1): it takes the heavy penalty, stops constraining its cells and gets its letters from the crossing words, so the bound cuts the branch unless no real word fits
+- **Propagation:** each crossing cell keeps the set of letters still possible in both of its slots; a slot's live set is the AND over its cells of the words with an allowed letter there; repeat until nothing changes. A slot with an empty set falls back to its wildcard (DD1), whose penalty lets the bound cut the branch unless no real word fits
 - **Which slot next:** the slot with the fewest live answers above 1% probability, ties to the one whose best answer is most confident; a slot with no answer above 1% counts by its live popcount, so a clue the model knows nothing about waits for crossings. Early on that picks confident clues, later the slots pinned by crossings
-- **Which answer:** live answers in score order. After placing one, only its crossing slots are re-checked (forward checking); if one becomes empty it falls to its wildcard; the bound undoes the branch (from a trail of changed sets, then the next answer is tried) unless no real word fits
+- **Which answer:** live answers in score order. After placing one, only its crossing slots are re-checked (forward checking); a branch the bound cuts is undone from a trail of changed sets, and the next answer is tried
 - **Early mistakes:** a confident wrong first answer would hide the right grid under a huge subtree, so the search runs in rounds that allow 0, 1, 2… choices other than a slot's top live answer (limited discrepancy), which reaches "the model was wrong on one entry" quickly
 - **Branch and bound:** the bound of a branch is its score plus the best live score of every empty slot; branches that can't beat the 20th-best full fill kept are cut. Kept fills are deduplicated by fill hash, since seeds and rounds find the same fill again, so the 20 kept fills are a real top 20 for the confidence below. The first full fill usually comes in < 1 s, then keeps improving
-- **Stop and answer:** stop at the deadline or when no better fill has come for 20% of the time limit (2 s of a 10 s solve, 1 min of a 5-minute pre-solve). The answer is the best fill; an entry's confidence is the share of the top 20 full fills that agree on it, each fill weighted by exp(score − best score), capped at the larger of its answer's own clue-model probability and the lowest clue-model probability among its crossing entries (plain probabilities, not capped confidences, so it isn't circular), since crossings can force every fill to agree on a guess or few fills may be found, while confident crossings can still vouch for an answer the model ranked low; an entry filled by its wildcard is always marked low. With no full fill, return the partial fill that placed the most cells (ties by score), with blanks
+- **Stop and answer:** stop at the deadline or when no better fill has come for 20% of the time limit (2 s of a 10 s solve, 1 min of a 5-minute pre-solve). The answer is the best fill; an entry's confidence is the share of the top 20 full fills that agree on it, weighted by exp(score − best score) and capped by the clue model's probability for it (or its crossings', if higher), so forced agreement on a guess isn't reported as certain; wildcard entries are always low. With no full fill, return the partial fill that placed the most cells (ties by score), with blanks
 - **Givens:** default mode returns the best fill and marks user letters that disagree; fill_around_givens fixes them first, which cuts most branches
 
 **Size:** a step is one placement plus forward checks on \~7 crossings, each a bitset AND: \~10–20 µs, so 50k–100k steps/s per core. Memory per search: 140 slots × \~9 KB live sets ≈ 1.2 MB plus the trail. A typical 15×15 needs a few hundred thousand steps; a hard 21×21 runs to its deadline
 
 **When things fail:** givens leave a slot with no word in the list → its wildcard keeps them and the entry is flagged for the user to check; no full fill by the deadline → the best partial with the hard cells blank; an answer not in the word list → its slot's wildcard takes the letters the crossings force, so the crossings stay right and that entry comes back low confidence
 
-**Trade-off:** I chose depth-first search with discrepancy rounds and branch and bound because it finds a full fill fast, keeps improving until the deadline and needs memory only for one path. Beam search over partial fills (keep the best 1,000 at each depth) is simpler to reason about and parallelizes well, but it can drop the right fill and never backtracks; I'd switch to it if the scores were so well calibrated that the top few answers per slot almost always contain the right one.
+**Trade-off:** I chose depth-first search with discrepancy rounds and branch and bound because it finds a fill fast, improves until the deadline and needs memory for one path. Beam search parallelizes better but can drop the right fill and never backtracks; I'd switch if the top few answers per slot almost always held the right one.
 
-**In the interview:** "The grid is a constraint problem: propagate crossing letters, fill the slot with the fewest likely answers first, try answers by score with forward checking, allow a few deviations from the top choice in rounds, cut branches that can't beat the 20th-best fill kept, and at the deadline return the best fill with per-entry confidence or the best partial."
+**In the interview:** "Propagate crossings, fill the most constrained slot first, try answers by score, allow a few deviations in rounds, cut branches that can't beat the 20th-best fill, and return the best fill with confidences at the deadline."
 
 ### Step 3 · DD3 Solving as a service
 
 ```mermaid
 flowchart LR
   CL[Puzzle app or user] -- "POST /solves" --> API[API servers: canonical puzzle_key]:::new
-  API -- "lookup" --> RES[(Redis: solved puzzles, object store behind)]:::new
-  API -- "miss: insert or join open job" --> JOB[(Postgres: solve jobs)]:::new
-  JOB --> Q[Queue: interactive and batch lanes]:::new
-  PUB[Publisher upload before release] -- "pre-solve" --> Q
-  Q -- "short lease, heartbeat" --> W[Solver workers: 4 cores per job, shared top 20]:::new
-  W --> CAND[Candidate service]
-  W -- "each better fill" --> PS[Pub/sub per job]:::new
+  API -- "lookup; poll job latest fill" --> RES[(Redis: solved puzzles + latest fill per job, object store behind)]:::new
+  API -- "server-sent events" --> CL
+  API -- "miss: insert or join open job" --> JOB[(Postgres: solve jobs with lane column)]:::new
+  PUB[Publisher upload before release] -- "pre-solve job, batch lane" --> JOB
+  JOB -- "lease: SKIP LOCKED, interactive lane first, heartbeat" --> W[Solver workers: 4 cores per job, shared top 20]:::new
+  W --> CAND[Candidate lookup library]
   W -- "each better fill: job latest key, compare-and-set" --> RES
-  PS -- "server-sent events" --> API
   W -- "final fill: compare-and-set" --> RES
   classDef new stroke:#f60,stroke-width:3px
-  class API,RES,JOB,Q,PUB,W,PS new
+  class API,RES,JOB,PUB,W new
 ```
 
 #### DD3 · One solve per puzzle, streamed while it runs
@@ -175,15 +173,16 @@ flowchart LR
 - **Cache first:** the API canonicalizes the puzzle into puzzle_key and looks up (puzzle_key, givens_hash, solver_version). For mode best, givens_hash is empty, so every reader of the daily puzzle hits the same entry; the user's letters are compared with it in the API and conflicts are marked. Every solution carries its quality flag; only a complete one gets the 30-day TTL, a degraded or partial one gets 1 hour and a queued batch re-solve that replaces it
 - **Coalescing:** on a miss the API inserts a job; a unique index on (puzzle_key, givens_hash, solver_version) over open jobs makes a second request join the existing job instead of starting another. An interactive request that joins a queued or paused batch job promotes it to the interactive lane; time_limit_ms is not in the key, so each waiter gets the job's latest fill at its own deadline
 - **Pre-solve:** partner apps upload their puzzles before release; these run in the batch lane with a 5-minute limit, so release-hour requests are cache hits and get a better answer than a 10 s solve
-- **Lanes:** interactive jobs (a user is waiting, 10 s; fill_around_givens 1 s on 2 cores) go first; batch jobs (pre-solves, re-solves after a model or solver update) use only idle cores
-- **Workers:** a worker leases a job (3 s lease, renewed every second), fetches the puzzle's candidates in one call and runs 4 searches on 4 cores with different tie-breaking seeds; they share the top 20 fills in memory so each cuts with the shared 20th-best score. Search run times vary a lot between seeds, so the fastest of 4 usually wins
-- **Partial results:** each better fill, partial or full, ranked as in DD2 by cells placed, then score (a sum of log-probabilities, so a fill with fewer entries scores higher), is published to the job's channel and written to Redis under job:{id}:latest, never under the solution key, with a compare-and-set that refuses a fill that ranks lower or an older attempt number; the API subscribes first, then reads the job state and latest, streams each fill as a server-sent event, and closes the stream on the job's final done or partial event or at the request's deadline; a poll sees the latest. At the end the worker writes the solution to the object store and to the solution key with a compare-and-set that replaces only a lower quality, or the same quality with a lower score, marks the job done or partial, then publishes that as the final event
-- **Versioning:** solver_version (model and search only) is in the cache key, so an update never mixes versions; the daily word list build is left out, since new words don't make a complete fill wrong; on a miss under a new version the API serves the newest cached solution of any older version if it has one and queues a batch re-solve, so an upgrade doesn't turn every cached puzzle into an interactive solve
+- **Lanes:** the lane is a column on the job row, and a worker leases with FOR UPDATE SKIP LOCKED ordered by lane, then age (\~8 jobs/s needs no separate queue): interactive jobs (a user is waiting, 10 s; fill_around_givens 1 s on 2 cores) go first; batch jobs (pre-solves, re-solves after a model or solver update) use only idle cores
+- **Workers:** a worker leases a job (3 s lease, renewed every second), looks up the puzzle's candidates in one batch and runs 4 searches on 4 cores with different tie-breaking seeds; they share the top 20 fills in memory so each cuts with the shared 20th-best score. Search run times vary a lot between seeds, so the fastest of 4 usually wins
+- **Streaming:** each better fill (ranked as in DD2: cells placed, then score) goes to Redis under job:{id}:latest, never the solution key, with a compare-and-set that refuses a lower-ranked fill or an older attempt; the API polls that key every \~250 ms and streams each change as a server-sent event until the job is done or partial or the request's deadline passes; GET /solves reads the same key
+- **Final:** the worker writes the solution to the object store and the solution key (compare-and-set: replaces only a lower quality, or the same quality with a lower score), then marks the job done or partial
+- **Versioning:** solver_version (model and search only) is in the cache key, so an update never mixes versions; the daily word list build is left out, since new words don't make a complete fill wrong; on a miss the API tries the previous solver_version's key (one extra GET) and, on a hit, serves it and queues a batch re-solve, so an upgrade doesn't turn every cached puzzle into an interactive solve
 
-**Size:** 10M requests/day vs \~200k distinct puzzles + \~500k fill-around-givens jobs ≈ 700k jobs, so \~93% of requests never reach a solver. Compute: 200k × 4 cores × \~3 s ≈ 2.4M core-seconds/day (\~28 cores) + 500k × 2 core-seconds ≈ 1M (\~12 cores) ≈ 40 cores on average, \~120 at peak → 4 machines of 32 cores, 6 for headroom and a zone loss. Release hour: \~1,000/s, nearly all Redis hits. Cache: \~2 KB per solution, (200k puzzles + 500k fill-around-givens)/day × 30 days ≈ 42 GB in Redis, older ones in the object store
+**Size:** 10M requests/day vs \~200k distinct puzzles + \~500k fill-around-givens jobs ≈ 700k jobs, so \~93% of requests never reach a solver. Compute: 200k × 4 cores × \~3 s ≈ 2.4M core-seconds/day (\~28 cores) + 500k × 2 core-seconds ≈ 1M (\~12 cores) ≈ 40 cores on average, \~120 at peak → 4 machines of 32 cores, 6 for headroom and a zone loss. Pre-solves cost ≤ 4 cores × 5 min = 1,200 core-seconds each and run on the \~150 idle cores (\~13M core-seconds/day), so \~10k/day fit; more need extra machines. Streams: \~1k open × 4 polls/s ≈ 4k Redis GETs/s. Release hour: \~1,000/s, nearly all Redis hits. Cache: \~2 KB per solution, (200k puzzles + 500k fill-around-givens)/day × 30 days ≈ 42 GB in Redis, older ones in the object store
 
 **When things fail:** a worker dies → its lease lapses within 3 s and another worker reruns the job with only the time left, starting from job:{id}:latest as its best fill (its score is the bound only if it is a full fill), so it never pushes or caches anything worse than users saw; if the deadline passes first, the job is marked partial with the latest streamed fill; the latest streamed fill stays visible meanwhile, and the attempt-tagged compare-and-set means a late write from the old worker can't replace a better one. The solver pool is overloaded → interactive deadlines shrink to 3 s and batch jobs pause, so answers get rougher but stay on time; those are cached as degraded and re-solved later. The model is down → fills are cached as degraded the same way. Redis is lost → misses go to the object store, then to coalesced jobs
 
-**Trade-off:** I chose a job queue with coalescing and a solution cache because solves are seconds long and most requests repeat a few puzzles. Solving inside the request is simpler and fine while traffic is low and every puzzle is new; I'd keep it until hard puzzles start holding API servers or a daily puzzle is solved more than once.
+**Trade-off:** I chose leased jobs in Postgres with coalescing and a solution cache because solves are seconds long and most requests repeat a few puzzles. Solving inside the request is simpler and fine while traffic is low and every puzzle is new; I'd keep it until hard puzzles start holding API servers or a daily puzzle is solved more than once.
 
-**In the interview:** "The API looks up a canonical puzzle key in a solution cache, coalesces misses into one leased job per puzzle, pre-solves published puzzles before release, runs 4 seeded searches per job that share a bound, streams each better fill to the user until the deadline, and caches degraded answers only briefly until a re-solve replaces them."
+**In the interview:** "Cache by canonical puzzle key, coalesce misses into one leased job, pre-solve published puzzles, run 4 seeded searches sharing a bound, and stream each better fill until the deadline."

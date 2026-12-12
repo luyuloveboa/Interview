@@ -101,16 +101,15 @@ flowchart LR
 - **Failure:** a decline or error → paying → failed WHERE status = paying, held −= rooms in the same transaction; only if that matched, void (key booking_id:void). The reconciler does the same for paying older than 15 min, and re-sends capture (same key) for confirmed bookings whose payment_status isn't captured, so a crash between commit and capture can't leave a room sold but unpaid. Both transitions are conditional on status under the booking's row lock, so a late success and the reconciler can't both win
 - **Expiry:** the sweeper runs every 10 s per shard: held bookings past expires_at, FOR UPDATE SKIP LOCKED; each one, in its own transaction, held → expired WHERE status = held, then held −= rooms. The status change is the guard, so a room is released exactly once; an expired hold that isn't swept yet keeps its rooms out for at most 10 s, which can only under-sell
 - **Invariant:** for every night, held = rooms of its held and paying bookings, and unreflected counts only confirmed ones; a nightly audit recomputes both from booking_night and alerts on any difference
-- **Price:** the hold reads prices from the rows and locks the total; a later rate push doesn't change it. The client shows it before payment if it differs from the search result
 - **What differs from seats:** no row per room; the hotel assigns a room number at check-in, so a count per room type is enough and a stay touches one row per night instead of one per seat. The API rate-limits each user to 3 holds per 10 minutes (bookings are sharded by hotel, so a per-user count isn't a one-shard check), so abandoned holds can't drain a hotel
 
-**Size:** at peak 150 holds/s × 3 nights = 450 row writes/s plus 50 confirms/s × 3 nights = 150, so \~600/s over 8 shards ≈ 75 per shard, nothing for Postgres. Each hold transaction holds its locks \~5 ms, so one room type's nights can take \~200 holds/s, far above the busiest hotel. Inventory: 1.8B rows × \~100 B with index ≈ 180 GB, \~23 GB per shard; a daily job adds the night 365 days out and drops past ones. Bookings: 1M/day × \~1 KB ≈ 1 GB/day, kept online a year
+**Size:** at peak 150 holds/s × 3 nights = 450 row writes/s plus 50 confirms/s × 3 nights = 150, so \~600/s, which one primary could take; the 8 shards are for partner pushes, 15k row writes/s at peak (DD3), so \~75 hold writes/s and \~1.9k push rows/s each. Each hold transaction holds its locks \~5 ms, so one room type's nights can take \~200 holds/s, far above the busiest hotel. Inventory: 1.8B rows × \~100 B with index ≈ 180 GB, \~23 GB per shard; a daily job adds the night 365 days out and drops past ones. Bookings: 1M/day × \~1 KB ≈ 1 GB/day, kept online a year
 
 **When things fail:** a shard primary dies → failover to its synchronous standby in \~30 s, no hold lost, holds for its hotels fail meanwhile (search keeps working, DD2); the sweeper stops → expired holds keep rooms off sale, an alert fires, nothing oversells; a client retries a hold after a timeout → same idempotency key, same booking
 
-**Trade-off:** I chose counters with row locks in the sharded inventory database over decrementing counters in Redis as in a flash sale, because a few hundred holds per second fit easily and the hold stays in the same transaction as the booking, with one source of truth. A Redis counter is better when one item gets thousands of holds per second (a flash sale); a row per room unit is better when guests pick a specific room.
+**Trade-off:** I chose row-locked counters in the sharded inventory database over Redis counters, because a few hundred holds/s fit easily and the hold commits with the booking in one source of truth. Redis is better when one item takes thousands of holds/s (a flash sale); a row per room is better when guests pick a specific room.
 
-**In the interview:** "Inventory is a counter per hotel, room type and night, sharded by hotel; a hold locks the stay's nights in order and moves rooms into held in one transaction with a 10-minute expiry, confirm moves them out, and every status change is conditional, so nothing is released or sold twice."
+**In the interview:** "Inventory is a counter per hotel, room type and night; a hold locks the nights in order and moves rooms into held with a 10-minute expiry, and every status change is conditional, so nothing is sold or released twice."
 
 ### Step 2 · DD2 Search at 10k/s: in-memory availability index
 
@@ -143,44 +142,41 @@ flowchart LR
 
 **When things fail:** a shard is down → search still answers from the index, holds for its hotels fail until failover; Kafka or capture lags → the index ages, holds keep everything correct, and an alert fires on lag > 30 s and on the stale-hold rate > 1%; a node dies → the load balancer drops it and a new one starts from the snapshot
 
-**Trade-off:** I chose the full index in memory on every node over a search engine with nested per-night documents or a result cache with a short TTL, because 16 GB fits in one machine, the check is a few array reads, and staleness is bounded by the feed, not by a TTL. A search engine is better when text and map search over many attributes dominate; I'd shard the index by city once it outgrows a node, for example with many rate plans per room type.
+**Trade-off:** I chose the whole index in memory on every node over a search engine or a TTL result cache, because 16 GB fits one machine, the check is a few array reads, and staleness is bounded by the feed. A search engine is better when text and map search dominate; I'd shard by city once the index outgrows a node.
 
-**In the interview:** "Search reads an in-memory index of availability and price per room type and night that every node holds whole, fed by change data capture a second or two behind; it may show a room that just sold, but the hold re-checks the database, so it can't sell it."
+**In the interview:** "Search reads an in-memory availability index every node holds whole, fed by change data capture a second or two behind; it may show a room that just sold, but the hold re-checks the database, so it can't sell it."
 
 ### Step 3 · DD3 Syncing with partners and reconciliation
 
 ```mermaid
 flowchart LR
   CM[Partner channel managers] -- "push counts, rates, as_of" --> ING[Partner ingest]:::new
-  ING --> KP[Kafka: partner updates, key = hotel_id]:::new
-  KP --> AP[Applier: newer as_of only, mark our sales reflected]:::new
-  AP --> DB[(Postgres shards: inventory, bookings)]
+  ING -- "one transaction per push: newer as_of only, mark our sales reflected" --> DB[(Postgres shards: inventory, bookings)]
   BK[Booking service] -- "reserve or cancel, key = booking_id" --> CM
   RS[Resync and reservation check]:::new -- "full counts weekly, reservations daily" --> CM
-  RS --> KP
+  RS --> ING
   DB -- "change data capture" --> SN[Search nodes]
   classDef new stroke:#f60,stroke-width:3px
-  class ING,KP,AP,RS,BK new
+  class ING,RS,BK new
 ```
 
 #### DD3 · Our counts follow the hotel's, and a stale push can't undo our sale
 
 **Problem:** most hotels sell one pool of rooms on many sites; their channel manager pushes the absolute number free now. A push computed before it processed our sale arrives after it and puts the room back; two sites can sell the last room at the same moment; pushes arrive late and out of order
 
-**Changed:** pushes go through Kafka to an applier that keeps the newest as_of per row; we subtract our own sales until a count newer than the partner's acknowledgment arrives; in pooled mode the partner accepts every booking before we confirm it; resyncs catch drift
+**Changed:** ingest applies each push, keeping the newest as_of per row; we subtract our own sales until a count newer than the partner's acknowledgment arrives; in pooled mode the partner accepts every booking before we confirm it; resyncs catch drift
 
-- **Ingest:** validate, publish to a topic keyed by hotel_id (acks=all), then return 202. The applier writes a message's rows in one transaction, each only if its as_of > partner_as_of, so a late or repeated push does nothing; a row whose count didn't change still gets the newer partner_as_of (and marks sales reflected), or an older push arriving later would win
-- **Reflected:** at confirm the partner's accept returns partner_ts, stored as ack_ts on the booking's nights. A push for a night with as_of > ack_ts already counts that booking: in the same transaction the applier marks those booking_night rows reflected and subtracts their rooms from unreflected. Until then our sale stays subtracted, so available = partner_avail − unreflected − held is right before and after the partner sees it. If the row's partner_as_of is already past ack_ts when we commit, the sale is marked reflected at once. Partners without timestamps: a push received more than 2 min after the ack counts it
+- **Ingest:** validate, then write the push's rows in one transaction on the hotel's shard, sorted by (room_type, night) like holds, confirms and cancels so they can't deadlock, each only if its as_of > partner_as_of, and return 202 after commit (429 over the partner's share); so a late or repeated push does nothing; a row whose count didn't change still gets the newer partner_as_of (and marks sales reflected), or an older push arriving later would win
+- **Reflected:** at confirm the partner's accept returns partner_ts, stored as ack_ts on the booking's nights. A push for a night with as_of > ack_ts already counts that booking: in the same transaction ingest marks those booking_night rows reflected and subtracts their rooms from unreflected. Until then our sale stays subtracted, so available = partner_avail − unreflected − held is right before and after the partner sees it. If the row's partner_as_of is already past ack_ts when we commit, the sale is marked reflected at once. Partners without timestamps: a push received more than 2 min after the ack counts it
 - **Partner accepts first (pooled mode):** confirm = authorize → reserve with the partner (idempotency key = booking_id, 5 s timeout, so confirm stays < 10 s) → commit (DD1) → capture. Rejected: fail, release, void, and set partner_avail = 0 on those nights until the partner's next count. Timeout: the user sees "confirming", a worker retries the same booking_id for 10 min; any retry after a crash is safe because the partner dedups on it. The 15-min reconciler fails what is still unknown and sends a cancel with the same booking_id, retried until acknowledged
 - **Allotment mode:** some hotels give us a fixed number of rooms and never count our sales; their bookings are never marked reflected, so the same formula reads allotment − sold − held, our count is the truth and the booking is delivered with retries as in Webhook Delivery
 - **Cancel:** booking → cancelled and its nights marked reflected in one transaction, removing any rooms still in unreflected; a cancel is sent to the partner. Rooms it had already counted come back with its next push, so in between we under-sell, never over-sell
-- **Reconciliation:** weekly, each hotel's full 365-night counts are re-pushed or pulled (a seventh of hotels a day), and daily the next 30 nights; daily, our confirmed bookings with arrivals in the next 30 days are compared with the partner's reservation list: missing there → re-send with the same booking_id; cancelled there but confirmed here → a support case. Drift per partner is a metric
-- **Still possible:** two sites sell the last room before either count moves; the partner rejects ours at reserve and the user is told before being charged. If a partner accepts and later can't honor it, support moves the guest to a comparable hotel at our cost
+- **Reconciliation:** weekly full counts (a seventh of hotels a day), daily the next 30 nights, and a daily check of our next-30-day bookings against the partner's list: missing there → re-send with the same booking_id; cancelled there but confirmed here → a support case. Drift per partner is a metric
 
 **Size:** pushes peak 1.5k/s × 10 rows = 15k row writes/s, \~190 transactions/s and \~1.9k rows/s per shard. Resync: 1.8B ÷ 7 ≈ 260M rows/day + 1M hotels × 5 × 30 nights = 150M rows/day ≈ 410M/day, \~4.7k rows/s if spread over a day, run off-peak at a 10k rows/s cap, below the 15k/s peak the DD2 feed is sized for. Reserve calls: 50/s at peak. unreflected rows: 3M nights booked a day; pooled ones are mostly reflected within seconds, so the partial index (pooled nights only, ack_ts not null) holds thousands of rows; allotment nights stay unreflected by design and are not in it
 
-**When things fail:** a partner stops pushing → its counts age and we alert; pooled bookings still need the partner's accept, so stale counts cost "just sold out" answers, not overbooking; a partner's reserve API is down → its bookings stay "confirming" and fail after 15 min with the card voided; a flood of pushes from one channel manager → Kafka buffers it, ingest caps each partner at its share, and DD2 lag shows it
+**When things fail:** a partner stops pushing → its counts age and we alert; pooled bookings still need the partner's accept, so stale counts cost "just sold out" answers, not overbooking; a partner's reserve API is down → its bookings stay "confirming" and fail after 15 min with the card voided; a flood of pushes from one channel manager → ingest answers 429 past its share and the partner retries; a shard is down → pushes for its hotels get 503 and are retried, the resync catches any dropped; two sites still sell the last room at once → the partner rejects ours at reserve, before capture; a partner accepts and later can't honor it → support moves the guest at our cost
 
-**Trade-off:** I chose taking the partner's pushed counts and subtracting our unacknowledged sales over asking the partner live on every search, because 10k searches/s across thousands of hotels can't call partner APIs, and the live check happens where it matters, at reserve. Live calls on every search are better for a small catalog whose partners answer fast, and I'd use them on the hotel page for partners whose drift stays high.
+**Trade-off:** I chose pushed counts minus our unacknowledged sales over asking partners live on every search, because 10k searches/s can't call partner APIs and the live check happens at reserve. Live calls are better for a small, fast catalog; I'd add them on the hotel page for partners whose drift stays high.
 
-**In the interview:** "Partners push absolute counts with a timestamp; we keep only the newest per night and subtract our own sales until a count newer than the partner's acknowledgment arrives, the partner accepts each booking before we capture, and a weekly resync plus a daily reservation check catch drift."
+**In the interview:** "Partners push absolute counts with a timestamp; I keep the newest per night and subtract our sales until a newer count includes them; the partner accepts each booking before we capture, and resyncs catch drift."
