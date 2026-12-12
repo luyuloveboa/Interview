@@ -1,5 +1,7 @@
 # Distributed Cache · system design, step by step
 
+**Company tags:** `Google` `xAI` `CoreWeave`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/QrvC8EFYFP9PJ8wiLTDsJi · PDF: [distributed-cache.pdf](distributed-cache.pdf)
 
 > Part 2 · Design: an LRU hash map per node, sharded by consistent hashing, replicated for availability

@@ -1,5 +1,7 @@
 # Search Typeahead · system design, step by step
 
+**Company tags:** `Glean`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/XtnNckV3MHsUPYTXyvRRJG · PDF: [search-typeahead.pdf](search-typeahead.pdf)
 
 > Part 2 · Design: a daily Spark job builds a prefix trie with each prefix's top 10 precomputed; every server holds it in memory; a streaming job publishes boosted trending queries that servers merge in within minutes

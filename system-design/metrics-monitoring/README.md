@@ -1,5 +1,7 @@
 # Metrics Monitoring · system design, step by step
 
+**Company tags:** `xAI` `Salesforce` `CoreWeave`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/8UacYgCqFr1J6ex9iv2mLD · PDF: [metrics-monitoring.pdf](metrics-monitoring.pdf)
 
 > Part 2 · Design: Kafka buffers ingest; recent data from the TSDB, long ranges from S3 rollups

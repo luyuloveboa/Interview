@@ -1,5 +1,7 @@
 # Payment system · system design, step by step
 
+**Company tags:** `OpenAI` `Netflix` `Databricks`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/PvhQkQdU4qGNcRxAGi3SbA · PDF: [payment.pdf](payment.pdf)
 
 > Part 2 · Design: start simple; each deep dive adds components

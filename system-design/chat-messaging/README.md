@@ -1,5 +1,7 @@
 # Chat / Instant Messaging · system design, step by step
 
+**Company tags:** `Anthropic` `OpenAI` `Databricks`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/R1RAR3sXMo5k1S3n2cnTdb · PDF: [chat-messaging.pdf](chat-messaging.pdf)
 
 > Part 2 · Design: WebSocket gateways routed via Redis, one message store ordered by a per-conversation seq, sync by cursor

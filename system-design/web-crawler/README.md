@@ -1,5 +1,7 @@
 # Web Crawler · system design, step by step
 
+**Company tags:** `Google`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/TtbxwvKKqzhmSzavX8auQb · PDF: [web-crawler.pdf](web-crawler.pdf)
 
 > Part 2 · Design: a restartable fetch → parse loop with a host-aware frontier and the URL table as the source of truth

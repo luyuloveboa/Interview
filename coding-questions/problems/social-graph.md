@@ -1,5 +1,7 @@
 # Snapshot Social Graph
 
+**Company tags:** `OpenAI`
+
 `follow(a, b)` / `unfollow(a, b)` change the current (working) follow graph; `createSnapshot()` freezes it and returns
 a snapshot id (0, 1, 2, ...); queries then ask about the graph as it was in any earlier snapshot. The prompt stresses
 that "thousands of snapshots" must be handled efficiently, so a snapshot must not copy the graph.

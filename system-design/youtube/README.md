@@ -1,5 +1,7 @@
 # YouTube · system design, step by step
 
+**Company tags:** `OpenAI` `Netflix`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/XmoQtLQpRX4Rbctkhs67SG · PDF: [youtube.pdf](youtube.pdf)
 
 > Part 2 · Design: clients upload in resumable parts straight to S3; a workflow transcodes segments in parallel into an adaptive bitrate ladder; players stream segments from a CDN

@@ -1,5 +1,7 @@
 # Generate Function Profiling Events
 
+**Company tags:** `Anthropic`
+
 A sampling profiler periodically records one thread's call stack: `samples[i] = "<time>:<stack>"`, where
 `stack` joins function names with `->` from outermost to innermost and may be empty (`"42:"`). Turn the
 differences between consecutive samples into a list of events `"start|end:<time>:<function>"`, in the order

@@ -1,5 +1,7 @@
 # Content Moderation Pipeline · system design, step by step
 
+**Company tags:** `OpenAI`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/GhrFiKAtiTTdBxELGBLrvb · PDF: [ai-content-moderation.pdf](ai-content-moderation.pdf)
 
 > Part 2 · Design: cheap hash and rule checks block known-bad content before it posts; an async classifier ensemble scores everything else; a decision engine auto-acts on confident cases and sends the rest to human review ordered by expected harm; every decision is logged and appealable

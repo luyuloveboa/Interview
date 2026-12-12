@@ -1,5 +1,7 @@
 # GPU Credit System
 
+**Company tags:** `OpenAI` `Perplexity`
+
 Implement `grantCredit(id, amount, startTime, expirationTime)`, `subtract(amount, timestamp)` and
 `getBalance(timestamp)`. A grant is valid on `[startTime, expirationTime)` (start inclusive, expiration
 exclusive); grants may overlap in time. Events arrive **out of order**, so `getBalance(t)` must reflect every

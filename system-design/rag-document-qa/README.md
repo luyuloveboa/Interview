@@ -1,5 +1,7 @@
 # RAG Document Q&A · system design, step by step
 
+**Company tags:** `OpenAI` `Harvey`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/VZ5XMw9NTeuKRtTnKVBgFo · PDF: [rag-document-qa.pdf](rag-document-qa.pdf)
 
 > Part 2 · Design: an ingestion pipeline into a hybrid index, permission-filtered retrieval, cited answers

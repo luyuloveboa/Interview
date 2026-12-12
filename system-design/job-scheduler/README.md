@@ -1,5 +1,7 @@
 # Job Scheduler · system design, step by step
 
+**Company tags:** `Salesforce` `DoorDash` `Databricks` `NVIDIA` `Snowflake` `Scale AI`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/N5ri8vUsAdBND7ms5H96MK · PDF: [job-scheduler.pdf](job-scheduler.pdf)
 
 > Part 2 · Design: executions in a time-bucketed table, handed to a delayed queue, run at least once

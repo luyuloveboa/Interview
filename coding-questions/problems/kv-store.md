@@ -1,5 +1,7 @@
 # Design Persistent Key-Value Store
 
+**Company tags:** `OpenAI`
+
 A string-only KV store with `put(key, value)`, `get(key)` (missing key -> `""`), `shutdown()` and `restore()`.
 `shutdown()` writes the whole state to a `Medium` as a **custom binary format** (no Java serialization, no JSON);
 `restore()` reads it back and **fully replaces** the in-memory data. After `shutdown()`, `get` / `put` must throw.

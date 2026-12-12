@@ -1,5 +1,7 @@
 # Design Banking System
 
+**Company tags:** `Anthropic`
+
 Implement a bank whose every operation carries a `timestamp`; timestamps are strictly increasing across
 calls. Accounts are identified by string IDs and hold an integer balance. Invalid operations return a
 sentinel (`false`, `-1` or `""`) and change nothing.

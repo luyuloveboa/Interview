@@ -1,5 +1,7 @@
 # Guess Number with Delay
 
+**Company tags:** `OpenAI`
+
 Find a secret number in `[1, upperBound]` using `GuessServer.check(guess)`, but each call returns the feedback for the
 **previous** guess (`"TOO_LOW"`, `"TOO_HIGH"`, `"CORRECT"`; the very first call returns `"PENDING"`). Every guess must be
 in range and must not repeat (the server throws otherwise). You may return as soon as the secret is uniquely

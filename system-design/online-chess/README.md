@@ -1,5 +1,7 @@
 # Online Chess · system design, step by step
 
+**Company tags:** `OpenAI` `Glean`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/MkLrdRmCwCHZcKoD3BX8wx · PDF: [online-chess.pdf](online-chess.pdf)
 
 > Part 2 · Design: one server owns each game and its clock; everything else is eventually consistent

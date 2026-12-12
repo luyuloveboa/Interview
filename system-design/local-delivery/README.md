@@ -1,5 +1,7 @@
 # Local Delivery Service · system design, step by step
 
+**Company tags:** `DoorDash` `Salesforce`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/BNM2C6XuR7ohXmtLZJjLwg · PDF: [local-delivery.pdf](local-delivery.pdf)
 
 > Part 2 · Design: precomputed reachability for fast reads; one transaction per order

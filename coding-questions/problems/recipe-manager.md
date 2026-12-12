@@ -1,5 +1,7 @@
 # Design Recipe Management System
 
+**Company tags:** `Anthropic`
+
 An in-memory recipe store (`RecipeManager`). Each recipe has a name, a list of ingredients and a list of steps.
 Names are unique **case-insensitively**; ids are `recipe1`, `recipe2`, ... and are never reused after a delete.
 `getRecipe` returns `[name, "ing1,ing2,...", "step1,step2,..."]`, or an empty list if the id does not exist.

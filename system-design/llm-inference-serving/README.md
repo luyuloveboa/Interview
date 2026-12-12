@@ -1,5 +1,7 @@
 # LLM Inference Serving · system design, step by step
 
+**Company tags:** `Anthropic` `OpenAI`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/L64C6bqSfNPnrkRBwYbHyD · PDF: [llm-inference-serving.pdf](llm-inference-serving.pdf)
 
 > Part 2 · Design: continuous batching on GPU replicas, a router sticky by conversation, admission control by priority

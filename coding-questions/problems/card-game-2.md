@@ -1,5 +1,7 @@
 # Design Card Game II
 
+**Company tags:** `Scale AI`
+
 A standard 52-card deck and four players. Design `Card` / `Suit` / `Rank` / `Deck` / `Player` / `Game` (all in one file:
 the first five are nested inside `Game`) and implement
 dealing, trick play and scoring. Cards print as `{rank value:SUIT}`, e.g. `{1:CLUBS}` = ace of clubs,

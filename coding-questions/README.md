@@ -6,39 +6,39 @@
 
 | 题目 | 代码 | 题面 + 思路 |
 |---|---|---|
-| Plant Disease Spread（植物病害扩散，base + FU1–FU4） | `src/plantdisease/{base,fu1,fu2,fu3,fu4}/Solution.java` | [problems/plant-disease.md](problems/plant-disease.md) |
-| GPU Credit System（GPU 额度系统，base + FU1） | `src/gpucredit/{base,fu1}/CreditSystem.java` | [problems/gpu-credit.md](problems/gpu-credit.md) |
-| Rectangle Board（矩形面板，base + FU1–FU3） | `src/rectangleboard/{base,fu1,fu2,fu3}/RectangleBoard.java` | [problems/rectangle-board.md](problems/rectangle-board.md) |
-| Find Cluster Mode and Median（分布式众数 / 中位数，base + FU1） | `src/clustermode/{base,fu1}/Cluster.java` | [problems/cluster-mode-median.md](problems/cluster-mode-median.md) |
-| Repair Bootloader Program（修复引导程序，base + FU1） | `src/bootloader/{base,fu1}/Solution.java` | [problems/bootloader.md](problems/bootloader.md) |
-| Find Duplicate Files（找重复文件，base + FU1） | `src/duplicatefiles/{base,fu1}/DuplicateFileFinder.java` | [problems/duplicate-files.md](problems/duplicate-files.md) |
-| Design Banking System（银行系统，base + FU1–FU3） | `src/bankingsystem/{base,fu1,fu2,fu3}/BankingSystem.java` | [problems/banking-system.md](problems/banking-system.md) |
-| Design In-memory Database with Backup（带 TTL 和备份的内存数据库，base + FU1–FU3） | `src/inmemorydb/{base,fu1,fu2,fu3}/InMemoryDB.java` | [problems/in-memory-db.md](problems/in-memory-db.md) |
-| Generate Function Profiling Events（采样 profiler 事件，base + FU1–FU2） | `src/profilerevents/{base,fu1,fu2}/Solution.java` | [problems/profiler-events.md](problems/profiler-events.md) |
-| Design Durable Function Call Cache（可恢复的函数调用缓存，base + FU1） | `src/memocache/base/FunctionCallCache.java`、`src/memocache/fu1/DurableFunctionCallCache.java` | [problems/memo-cache.md](problems/memo-cache.md) |
-| Design Recipe Management System（菜谱管理，base + FU1–FU3） | `src/recipemanager/{base,fu1,fu2,fu3}/RecipeManager.java` | [problems/recipe-manager.md](problems/recipe-manager.md) |
+| Plant Disease Spread（植物病害扩散，base + FU1–FU4）<br>`OpenAI` `Anthropic` `Google` | `src/plantdisease/{base,fu1,fu2,fu3,fu4}/Solution.java` | [problems/plant-disease.md](problems/plant-disease.md) |
+| GPU Credit System（GPU 额度系统，base + FU1）<br>`OpenAI` `Perplexity` | `src/gpucredit/{base,fu1}/CreditSystem.java` | [problems/gpu-credit.md](problems/gpu-credit.md) |
+| Rectangle Board（矩形面板，base + FU1–FU3）<br>`OpenAI` | `src/rectangleboard/{base,fu1,fu2,fu3}/RectangleBoard.java` | [problems/rectangle-board.md](problems/rectangle-board.md) |
+| Find Cluster Mode and Median（分布式众数 / 中位数，base + FU1）<br>`Anthropic` | `src/clustermode/{base,fu1}/Cluster.java` | [problems/cluster-mode-median.md](problems/cluster-mode-median.md) |
+| Repair Bootloader Program（修复引导程序，base + FU1）<br>`Anthropic` | `src/bootloader/{base,fu1}/Solution.java` | [problems/bootloader.md](problems/bootloader.md) |
+| Find Duplicate Files（找重复文件，base + FU1）<br>`Anthropic` `Harvey` `ElevenLabs` | `src/duplicatefiles/{base,fu1}/DuplicateFileFinder.java` | [problems/duplicate-files.md](problems/duplicate-files.md) |
+| Design Banking System（银行系统，base + FU1–FU3）<br>`Anthropic` | `src/bankingsystem/{base,fu1,fu2,fu3}/BankingSystem.java` | [problems/banking-system.md](problems/banking-system.md) |
+| Design In-memory Database with Backup（带 TTL 和备份的内存数据库，base + FU1–FU3）<br>`Anthropic` `xAI` | `src/inmemorydb/{base,fu1,fu2,fu3}/InMemoryDB.java` | [problems/in-memory-db.md](problems/in-memory-db.md) |
+| Generate Function Profiling Events（采样 profiler 事件，base + FU1–FU2）<br>`Anthropic` | `src/profilerevents/{base,fu1,fu2}/Solution.java` | [problems/profiler-events.md](problems/profiler-events.md) |
+| Design Durable Function Call Cache（可恢复的函数调用缓存，base + FU1）<br>`Anthropic` | `src/memocache/base/FunctionCallCache.java`、`src/memocache/fu1/DurableFunctionCallCache.java` | [problems/memo-cache.md](problems/memo-cache.md) |
+| Design Recipe Management System（菜谱管理，base + FU1–FU3）<br>`Anthropic` | `src/recipemanager/{base,fu1,fu2,fu3}/RecipeManager.java` | [problems/recipe-manager.md](problems/recipe-manager.md) |
 | Design Note-Taking System（笔记系统 SecondBrain，base + FU1–FU3） | `src/secondbrain/{base,fu1,fu2,fu3}/SecondBrainSystem.java` | [problems/second-brain.md](problems/second-brain.md) |
-| Design a Task Assignment System（任务分配，base + FU1–FU3） | `src/taskmanager/{base,fu1,fu2,fu3}/TaskManager.java` | [problems/task-manager.md](problems/task-manager.md) |
+| Design a Task Assignment System（任务分配，base + FU1–FU3）<br>`Anthropic` | `src/taskmanager/{base,fu1,fu2,fu3}/TaskManager.java` | [problems/task-manager.md](problems/task-manager.md) |
 | Design Worker Management System（员工考勤与薪资，base + FU1–FU3） | `src/workermanager/{base,fu1,fu2,fu3}/OfficeManager.java` | [problems/worker-manager.md](problems/worker-manager.md) |
-| Fault-Tolerant Work Queue（带租约、重试和死信队列的任务队列，base + FU1） | `src/workqueue/{base,fu1}/WorkQueue.java` | [problems/work-queue.md](problems/work-queue.md) |
-| Snapshot Social Graph（带快照的关注关系，base + FU1–FU2） | `src/socialgraph/{base,fu1,fu2}/SocialNetwork.java` | [problems/social-graph.md](problems/social-graph.md) |
-| Chat Message Events Aggregation（滑动窗口事件统计，base + FU1–FU2） | `src/chatevents/{base,fu1,fu2}/ChatEventAggregator.java` | [problems/chat-events.md](problems/chat-events.md) |
-| Guess Number with Delay（反馈延迟一次的猜数字，base + FU1） | `src/guessnumber/{base,fu1}/Solution.java` | [problems/guess-number.md](problems/guess-number.md) |
-| Monster Team Battle（回合制怪兽对战，base + FU1–FU2） | `src/monsterbattle/{base,fu1,fu2}/BattleSimulator.java` | [problems/monster-battle.md](problems/monster-battle.md) |
-| Design IP Range Iterator（IPv4 / CIDR / IPv6 迭代器，base + FU1–FU3） | `src/ipiterator/{base,fu1,fu2,fu3}/` | [problems/ip-iterator.md](problems/ip-iterator.md) |
-| Data Labeling Task Scheduler（标注任务排班，base + FU1） | `src/labeling/{base,fu1}/Scheduler.java` | [problems/labeling.md](problems/labeling.md) |
-| Design Persistent Key-Value Store（自定义二进制格式持久化，base + FU1） | `src/kvstore/{base,fu1}/` | [problems/kv-store.md](problems/kv-store.md) |
+| Fault-Tolerant Work Queue（带租约、重试和死信队列的任务队列，base + FU1）<br>`OpenAI` | `src/workqueue/{base,fu1}/WorkQueue.java` | [problems/work-queue.md](problems/work-queue.md) |
+| Snapshot Social Graph（带快照的关注关系，base + FU1–FU2）<br>`OpenAI` | `src/socialgraph/{base,fu1,fu2}/SocialNetwork.java` | [problems/social-graph.md](problems/social-graph.md) |
+| Chat Message Events Aggregation（滑动窗口事件统计，base + FU1–FU2）<br>`OpenAI` | `src/chatevents/{base,fu1,fu2}/ChatEventAggregator.java` | [problems/chat-events.md](problems/chat-events.md) |
+| Guess Number with Delay（反馈延迟一次的猜数字，base + FU1）<br>`OpenAI` | `src/guessnumber/{base,fu1}/Solution.java` | [problems/guess-number.md](problems/guess-number.md) |
+| Monster Team Battle（回合制怪兽对战，base + FU1–FU2）<br>`OpenAI` | `src/monsterbattle/{base,fu1,fu2}/BattleSimulator.java` | [problems/monster-battle.md](problems/monster-battle.md) |
+| Design IP Range Iterator（IPv4 / CIDR / IPv6 迭代器，base + FU1–FU3）<br>`OpenAI` | `src/ipiterator/{base,fu1,fu2,fu3}/` | [problems/ip-iterator.md](problems/ip-iterator.md) |
+| Data Labeling Task Scheduler（标注任务排班，base + FU1）<br>`OpenAI` | `src/labeling/{base,fu1}/Scheduler.java` | [problems/labeling.md](problems/labeling.md) |
+| Design Persistent Key-Value Store（自定义二进制格式持久化，base + FU1）<br>`OpenAI` | `src/kvstore/{base,fu1}/` | [problems/kv-store.md](problems/kv-store.md) |
 | Design Card Game III（两人三张牌比大小，base + FU1–FU2） | `src/cardgame3/{base,fu1,fu2}/CardGame.java` | [problems/card-game-3.md](problems/card-game-3.md) |
-| Design Card Game II（四人发牌、出牌、计分，base + FU1–FU2） | `src/cardgame2/{base,fu1,fu2}/Game.java` | [problems/card-game-2.md](problems/card-game-2.md) |
+| Design Card Game II（四人发牌、出牌、计分，base + FU1–FU2）<br>`Scale AI` | `src/cardgame2/{base,fu1,fu2}/Game.java` | [problems/card-game-2.md](problems/card-game-2.md) |
 | Maximum Grid Jumping Path（带跳跃次数限制的网格 DP，base + FU1–FU3） | `src/gridjump/{base,fu1,fu2,fu3}/Solution.java` | [problems/grid-jump.md](problems/grid-jump.md) |
-| Dependency Version Check（找最早支持的版本，base + FU1） | `src/versioncheck/{base,fu1}/Solution.java` | [problems/version-check.md](problems/version-check.md) |
-| ChatBot System（Away/Taco/Meet bot，FU1 多频道） | `src/chatbot/{base,fu1}/` | [problems/chatbot.md](problems/chatbot.md) |
-| Toy Language Grammar（toString，FU1 类型推断） | `src/toylang/{base,fu1}/` | [problems/toy-language.md](problems/toy-language.md) |
-| Rectangle Board 计数/撤销（5 个 part） | `src/rectcount/{base,fu1..fu4}/RectangleBoard.java` | [problems/rectangle-count.md](problems/rectangle-count.md) |
-| Cloud Storage System（文件存储 + 用户容量 + 压缩，base + FU1–FU3） | `src/cloudstorage/{base,fu1,fu2,fu3}/CloudStorage.java` | [problems/cloud-storage.md](problems/cloud-storage.md) |
-| Design Cluster Message Aggregation（树形集群上的计数与拓扑重建，base） | `src/clusteraggregation/base/Cluster.java` | [problems/cluster-message-aggregation.md](problems/cluster-message-aggregation.md) |
-| Design In-Memory SQL（建表、插入时推断类型、多条件过滤 + 多列排序，base） | `src/inmemorysql/base/SQLManager.java` | [problems/in-memory-sql.md](problems/in-memory-sql.md) |
-| Design a Spreadsheet with Formula Evaluation（电子表格公式求值，base + FU1 循环检测与缓存） | `src/spreadsheet/{base,fu1}/Spreadsheet.java` | [problems/spreadsheet.md](problems/spreadsheet.md) |
+| Dependency Version Check（找最早支持的版本，base + FU1）<br>`OpenAI` | `src/versioncheck/{base,fu1}/Solution.java` | [problems/version-check.md](problems/version-check.md) |
+| ChatBot System（Away/Taco/Meet bot，FU1 多频道）<br>`OpenAI` | `src/chatbot/{base,fu1}/` | [problems/chatbot.md](problems/chatbot.md) |
+| Toy Language Grammar（toString，FU1 类型推断）<br>`OpenAI` | `src/toylang/{base,fu1}/` | [problems/toy-language.md](problems/toy-language.md) |
+| Rectangle Board 计数/撤销（5 个 part）<br>`OpenAI` | `src/rectcount/{base,fu1..fu4}/RectangleBoard.java` | [problems/rectangle-count.md](problems/rectangle-count.md) |
+| Cloud Storage System（文件存储 + 用户容量 + 压缩，base + FU1–FU3）<br>`Anthropic` | `src/cloudstorage/{base,fu1,fu2,fu3}/CloudStorage.java` | [problems/cloud-storage.md](problems/cloud-storage.md) |
+| Design Cluster Message Aggregation（树形集群上的计数与拓扑重建，base）<br>`OpenAI` | `src/clusteraggregation/base/Cluster.java` | [problems/cluster-message-aggregation.md](problems/cluster-message-aggregation.md) |
+| Design In-Memory SQL（建表、插入时推断类型、多条件过滤 + 多列排序，base）<br>`OpenAI` | `src/inmemorysql/base/SQLManager.java` | [problems/in-memory-sql.md](problems/in-memory-sql.md) |
+| Design a Spreadsheet with Formula Evaluation（电子表格公式求值，base + FU1 循环检测与缓存）<br>`OpenAI` `Harvey` `Ramp` `Google` | `src/spreadsheet/{base,fu1}/Spreadsheet.java` | [problems/spreadsheet.md](problems/spreadsheet.md) |
 | Image Processing Pipeline（批量缩放旋转图片，并行、坏文件容错，base + FU1–FU3）<br>`Anthropic` | `src/imagepipeline/{base,fu1,fu2,fu3}/Pipeline.java` | [problems/image-pipeline.md](problems/image-pipeline.md) |
 | Image Processor Job Service（单线程 FIFO 到线程池、取消、内存上限，base + FU1–FU2）<br>`Anthropic` | `src/imagejobservice/{base,fu1,fu2}/ImageJobService.java` | [problems/image-job-service.md](problems/image-job-service.md) |
 | Agent Tool-Calling Loop（手写 LLM agent 循环、工具出错恢复、并行调用，base + FU1–FU2）<br>`Anthropic` | `src/agentloop/{base,fu1,fu2}/Agent.java` | [problems/agent-loop.md](problems/agent-loop.md) |

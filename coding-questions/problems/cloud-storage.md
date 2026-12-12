@@ -1,5 +1,7 @@
 # Cloud Storage System
 
+**Company tags:** `Anthropic`
+
 A flat file store: there are no directories, `/` is just an ordinary character in a name, and every name is one file.
 Implement a `CloudStorage` class whose operations grow from add/copy/size, to prefix+suffix search, to per-user
 capacity, to compression.

@@ -1,5 +1,7 @@
 # Model Evaluation Platform · system design, step by step
 
+**Company tags:** `Anthropic`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/46egpUTEWV3RLRzWn18Gt8 · PDF: [ai-model-evaluation.pdf](ai-model-evaluation.pdf)
 
 > Part 2 · Design: every eval run is a versioned manifest expanded into per-sample work items; one worker pool generates and grades them, results are stored per sample, and release gates use paired statistics, not single scores

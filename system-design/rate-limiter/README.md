@@ -1,5 +1,7 @@
 # Rate Limiter · system design, step by step
 
+**Company tags:** `Google` `xAI` `Salesforce`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/Wg92MXWRTEs5pWVEfNTR6h · PDF: [rate-limiter.pdf](rate-limiter.pdf)
 
 > Part 2 · Design: token buckets in a sharded Redis, checked at the API gateway

@@ -1,5 +1,7 @@
 # YouTube Top K · system design, step by step
 
+**Company tags:** `Netflix` `Perplexity`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/AR7KDfXas7Ff279ytkiiwC · PDF: [youtube-top-k.pdf](youtube-top-k.pdf)
 
 > Part 2 · Design: an exactly-once Flink job counts views per video and window; per-task top-1000 heaps merge into precomputed lists served from Redis

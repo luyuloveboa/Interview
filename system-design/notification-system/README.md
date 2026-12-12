@@ -1,5 +1,7 @@
 # Notification System · system design, step by step
 
+**Company tags:** `Salesforce` `DoorDash` `CoreWeave`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/5kLoZn9j8nd2NWzVnzB8iJ · PDF: [notification-system.pdf](notification-system.pdf)
 
 > Part 2 · Design: accept once, queue per channel, workers that retry and fail over, preferences checked before enqueue, bulk in its own lane

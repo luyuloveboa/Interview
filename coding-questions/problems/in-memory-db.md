@@ -1,5 +1,7 @@
 # Design In-memory Database with Backup
 
+**Company tags:** `Anthropic` `xAI`
+
 An in-memory database: each record is identified by a string `key` and holds `field -> value` pairs; all
 keys, fields and values are strings. Missing data reads as `""`, deleting something absent returns `false`.
 

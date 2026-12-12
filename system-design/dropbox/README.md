@@ -1,5 +1,7 @@
 # Dropbox · system design, step by step
 
+**Company tags:** `Harvey` `Databricks`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/Ht4agu3u74qFAv1ih96tpp · PDF: [dropbox.pdf](dropbox.pdf)
 
 > Part 2 · Design: bytes go straight to S3 in chunks; a change log per namespace keeps devices in sync

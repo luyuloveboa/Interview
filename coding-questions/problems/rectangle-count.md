@@ -1,5 +1,7 @@
 # Rectangle Board (count / remove / undo)
 
+**Company tags:** `OpenAI`
+
 A `width × height` grid of integer cells. Rectangles have a string id and cover the inclusive cells
 `[x1..x2] × [y1..y2]`; corners may be given in any order and are normalized (`min`/`max`). Answer "how many rectangles
 cover cell (x, y)?", then support replace/remove, a fast count, undo, and bulk removal.

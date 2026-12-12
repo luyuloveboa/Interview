@@ -1,5 +1,7 @@
 # Dependency Version Check
 
+**Company tags:** `OpenAI`
+
 You get a list of version strings `"MAJOR.MINOR.PATCH"` sorted in ascending (release) order and a provided API
 `VersionChecker.isSupported(version)`. Return the **earliest** version that supports a feature while calling
 `isSupported` as few times as possible. At least one version is guaranteed to be supported.

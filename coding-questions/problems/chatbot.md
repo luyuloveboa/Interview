@@ -1,5 +1,7 @@
 # ChatBot System
 
+**Company tags:** `OpenAI`
+
 A chat app logs user messages as `"<name>: <text>"`; after each message, every bot may react by posting its own
 line into the log. `getMessages()` returns the log. Three bots react to slash commands:
 

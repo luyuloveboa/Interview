@@ -1,5 +1,7 @@
 # Monster Team Battle
 
+**Company tags:** `OpenAI`
+
 Two teams of monsters fight turn by turn; return the full event log. Each round, team A's current monster attacks
 team B's current monster; if the defender survives it counterattacks immediately. A monster with HP ≤ 0 dies and the
 next living monster of its team steps in; when a team has no monsters left, the other team wins. Log lines:

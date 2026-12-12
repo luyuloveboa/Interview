@@ -1,5 +1,7 @@
 # Design a Task Assignment System
 
+**Company tags:** `Anthropic`
+
 An in-memory `TaskManager`. Every method takes a `timestamp`. Tasks have a name and an integer priority; ids are
 `taskId1`, `taskId2`, ... (two tasks with the same name and priority still get different ids). Later versions add
 users with a concurrency quota and time-bounded assignments.

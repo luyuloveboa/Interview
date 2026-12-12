@@ -1,5 +1,7 @@
 # GPU Cluster Scheduling + Checkpointing · system design, step by step
 
+**Company tags:** `OpenAI` `NVIDIA`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/R5cWb8pKUX57t5f6u14rzU · PDF: [ai-gpu-cluster-scheduling.pdf](ai-gpu-cluster-scheduling.pdf)
 
 > Part 2 · Design: a gang scheduler places whole jobs on topology-close GPUs, health agents report to it and it restarts failed runs on spare nodes in minutes, async sharded checkpoints keep lost work small, and quotas with preemption share the cluster

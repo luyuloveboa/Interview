@@ -1,5 +1,7 @@
 # Vector Database · system design, step by step
 
+**Company tags:** `OpenAI`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/E9Z4oK1fCTZqdtST22zJ2Y · PDF: [ai-vector-database.pdf](ai-vector-database.pdf)
 
 > Part 2 · Design: IVF-PQ segments on sharded index nodes, a Kafka write log, small mutable segments for freshness, filter bitmaps

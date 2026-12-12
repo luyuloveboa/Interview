@@ -1,5 +1,7 @@
 # LLM API Gateway · system design, step by step
 
+**Company tags:** `Scale AI` `Perplexity`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/RDSaQ9xYFQoHzQRhLeVYy1 · PDF: [llm-api-gateway.pdf](llm-api-gateway.pdf)
 
 > Part 2 · Design: cached key checks, token-based limits with reserve-and-settle, exact usage metering through Kafka

@@ -1,5 +1,7 @@
 # ChatGPT · system design, step by step
 
+**Company tags:** `OpenAI`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/8ptdpGaCZLAaqZXrkmoVXW · PDF: [chatgpt.pdf](chatgpt.pdf)
 
 > Part 2 · Design: decouple generation from the connection; queue GPUs by priority

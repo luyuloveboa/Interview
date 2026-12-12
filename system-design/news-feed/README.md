@@ -1,5 +1,7 @@
 # News Feed · system design, step by step
 
+**Company tags:** `DoorDash`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/4YswAFXmqB7zgHazyxrdaL · PDF: [news-feed.pdf](news-feed.pdf)
 
 > Part 2 · Design: fan out each post to followers' precomputed feeds in Redis, but pull celebrities' posts at read time; hydrate posts from a cache that survives viral posts

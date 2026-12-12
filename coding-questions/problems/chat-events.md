@@ -1,5 +1,7 @@
 # Chat Message Events Aggregation
 
+**Company tags:** `OpenAI`
+
 A variant of LeetCode 362 Design Hit Counter. Each event has a `userId`, a `chatId` and an integer timestamp in
 seconds; a query asks about one user's events in the window `[timestamp - m + 1, timestamp]` (inclusive). The system
 runs for a long time, so memory must stay bounded: history that can never affect a future query must be dropped.

@@ -1,5 +1,7 @@
 # Fault-Tolerant Work Queue
 
+**Company tags:** `OpenAI`
+
 `WorkQueue(taskIds, leaseDuration, maxAttempts)`: tasks start in a ready queue in `taskIds` order. `reserve(now)` takes
 the head and grants a lease `[now, now + leaseDuration)` with a fresh token — the lease is already invalid at the
 expiry instant. Within the lease `complete` succeeds; `fail` or expiry means **retry** (back of the ready queue if

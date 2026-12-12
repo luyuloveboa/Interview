@@ -1,5 +1,7 @@
 # Ticketmaster · system design, step by step
 
+**Company tags:** `Salesforce`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/GWDstpPFBUaSnMkbEG6Pgy · PDF: [ticketmaster.pdf](ticketmaster.pdf)
 
 > Part 2 · Design: browse and search favor availability; booking favors consistency

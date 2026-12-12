@@ -1,5 +1,7 @@
 # Design Cluster Message Aggregation
 
+**Company tags:** `OpenAI`
+
 A distributed system is a rooted n-ary tree of machines (`1 <= n <= 10^4`, unique int IDs). Each `Node` knows its
 `id`, `parentId` (`-1` for the root) and ordered `childIds`, and talks only to its parent and children through
 `cluster.sendAsyncMessage(targetId, message, fromId)`. Implement `Node.receiveMessage(fromId, message)` so that a

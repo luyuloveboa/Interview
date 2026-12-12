@@ -1,5 +1,7 @@
 # Rectangle Board
 
+**Company tags:** `OpenAI`
+
 A `width x height` board. `addRectangle(x1, y1, x2, y2)` places a rectangle (both corners inclusive) and returns
 its id; ids start at 1, increase by one and are **never reused**. Rectangles may overlap; a later rectangle lies
 on top. `getAt(x, y)` returns the id of the topmost rectangle covering the cell, or −1.

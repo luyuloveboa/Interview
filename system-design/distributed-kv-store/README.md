@@ -1,5 +1,7 @@
 # Distributed Key-Value Store · system design, step by step
 
+**Company tags:** `NVIDIA` `Snowflake` `xAI`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/SSgY6sHdm286oHeMY8KgWE · PDF: [distributed-kv-store.pdf](distributed-kv-store.pdf)
 
 > Part 2 · Design: hash-range shards, one Raft group per shard across 3 AZs, an LSM engine on every node

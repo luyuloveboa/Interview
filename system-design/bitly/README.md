@@ -1,5 +1,7 @@
 # Bitly · system design, step by step
 
+**Company tags:** `OpenAI` `xAI` `NVIDIA`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/8k8sDhJvyZhisMCk5YUZHc · PDF: [bitly.pdf](bitly.pdf)
 
 > Part 2 · Design: unique codes from a counter; redirects served from cache and CDN

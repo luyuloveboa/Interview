@@ -1,5 +1,7 @@
 # Design IP Range Iterator
 
+**Company tags:** `OpenAI`
+
 Design iterators (`hasNext()` / `next()`) that walk IP addresses given as strings. The first address returned is the
 start address itself; iteration stops at the edge of the address space (or of the CIDR block). Output addresses are
 in canonical form (IPv4 octets without leading zeros; IPv6 as 8 dot-separated 4-hex-digit lowercase segments).

@@ -1,5 +1,7 @@
 # Data Labeling Task Scheduler
 
+**Company tags:** `OpenAI`
+
 There are `totalTask` tasks (`t1..tT`), `totalModel` models (`m1..mM`) and `totalHuman` annotators (`h1..hH`).
 Return a list of assignments `[task, model, human]` such that every annotator gets **at least `k`** assignments and
 no annotator labels the same task twice. Constraints guarantee `0 <= k <= totalTask`.

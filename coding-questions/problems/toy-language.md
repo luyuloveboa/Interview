@@ -1,5 +1,7 @@
 # Toy Language Grammar
 
+**Company tags:** `OpenAI`
+
 A type `Node` is a primitive (`int`, `char`, `float`, `str`, …), a generic (`T` followed by digits, e.g. `T1`), or a
 tuple of nodes (possibly empty, possibly nested). A `Function` has a list of parameter types and a return type.
 Print types and signatures as strings; then (FU1) infer a function's concrete return type from concrete arguments.

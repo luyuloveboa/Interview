@@ -1,5 +1,7 @@
 # Batch Inference API · system design, step by step
 
+**Company tags:** `Anthropic`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/49kLUJyVrcrACBM3zwxhvr · PDF: [ai-batch-inference.pdf](ai-batch-inference.pdf)
 
 > Part 2 · Design: batches are split into durable shards that workers lease; they run on the online fleet's spare capacity at low priority, ordered by deadline, and every request's result is recorded and billed exactly once

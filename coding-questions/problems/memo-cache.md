@@ -1,5 +1,7 @@
 # Design Durable Function Call Cache
 
+**Company tags:** `Anthropic`
+
 Wrap function calls in an LRU cache (memoization): a call with the same inputs returns the cached result
 instead of running the function again. Arguments and return values are JSON-serializable, and `func_name`
 uniquely identifies a function. The original problem is in Python (`*args, **kwargs`); this is the Java

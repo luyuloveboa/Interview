@@ -1,5 +1,7 @@
 # Plant Disease Spread
 
+**Company tags:** `OpenAI` `Anthropic` `Google`
+
 An `m x n` grid: `0` = healthy, `1` = infected. Every day all cells update **simultaneously**: a healthy
 cell becomes infected if at least `threshold` of its **8 neighbours** are infected (as of the previous day).
 Return how many days pass until the grid stops changing; follow-ups add immunity, recovery, death and firebreaks.

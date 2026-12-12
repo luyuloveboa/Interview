@@ -1,5 +1,7 @@
 # Design In-Memory SQL
 
+**Company tags:** `OpenAI`
+
 Design an in-memory database with `SQLManager`:
 
 | Method | Behaviour |

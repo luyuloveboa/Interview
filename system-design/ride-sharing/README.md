@@ -1,5 +1,7 @@
 # Ride-sharing (Uber) · system design, step by step
 
+**Company tags:** `Salesforce` `DoorDash`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/VfHukUhj7UavrJa6umGwCQ · PDF: [ride-sharing.pdf](ride-sharing.pdf)
 
 > Part 2 · Design: latest driver positions in Redis H3 cells; one offer at a time, a conditional accept in Postgres

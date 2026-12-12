@@ -1,5 +1,7 @@
 # Design a Spreadsheet with Formula Evaluation
 
+**Company tags:** `OpenAI` `Harvey` `Ramp` `Google`
+
 Source: Hack2Hire listing — a variation of LeetCode 3484 Design Spreadsheet. Reported asked by
 OpenAI, Ramp, and Harvey AI. Last reported 1 week ago (per the listing). Graph / DFS. Medium.
 

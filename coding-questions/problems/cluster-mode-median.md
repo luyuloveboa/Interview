@@ -1,5 +1,7 @@
 # Find Cluster Mode and Median
 
+**Company tags:** `Anthropic`
+
 A large integer dataset (values in [−10⁹, 10⁹]) is split evenly across `k` workers; each worker sees only its own
 shard. Workers communicate only through `sendAsyncMessage(target, payload)` / `receive()` (string payloads). No
 worker may collect all the raw data, network traffic should be minimal, and worker 0 outputs the answer.

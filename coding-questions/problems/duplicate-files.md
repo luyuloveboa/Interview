@@ -1,5 +1,7 @@
 # Find Duplicate Files
 
+**Company tags:** `Anthropic` `Harvey` `ElevenLabs`
+
 Walk a simulated file system starting at `/` and return every group of files whose contents are
 byte-for-byte identical (each group has at least 2 files). File contents are only reachable through
 `openStream(path)`, which returns a binary stream. Files can be up to 10⁹ bytes, there are up to 10⁶ files,
