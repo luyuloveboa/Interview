@@ -1,0 +1,173 @@
+# Typing Race Game · system design, step by step
+
+**Company tags:** `OpenAI`
+
+> Part 2 · Design: one game server owns each race; clients send keystroke batches, the server checks them and broadcasts positions; finish order comes from checked client timestamps; after a crash the race is rebuilt from the clients' own keystroke logs
+
+Diagrams are Mermaid (GitHub renders them). Orange = new or changed in that step. Matchmaking queues, picking one server per game and leaderboards work the same way as in [Online Chess](../online-chess/README.md) (DD1, DD2, DD5); this design focuses on what differs: many small updates per second, fair timing, and recovering a race that can't pause.
+
+## Part 1 · Requirements, API and data model
+
+### Functional requirements
+
+Core requirements (assumed; confirm with the interviewer):
+
+1. Join a race: quick match (up to 5 players) or a private room by link
+2. Everyone gets the same passage and the same countdown; while typing, each player sees every racer's progress live
+3. When all finish (or after 3 min), show the ranking by finish time, with WPM and accuracy; keep results for history and a leaderboard
+4. Fault tolerant: a player who drops and reconnects continues the same race; a game server crash doesn't end or reset the race
+
+Below the line: chat, ratings, spectators, detailed anti-bot systems
+
+### Non-functional requirements
+
+- **Live:** others' progress shows \~200 ms after a keystroke, worst case 200 ms + 2 × one-way network latency (100 ms batch + 100 ms tick)
+- **Fair:** finish order doesn't depend on a player's network latency; a cheater can't claim an impossible time
+- **Resilient:** a server crash costs players a few seconds of frozen opponent progress, not their race
+- **Scale (assumed):** 1M concurrent players at peak, races \~1 min, 5 players each → \~200k concurrent races, \~3,300 races start per second
+
+### API
+
+- POST /matchmaking {mode, room_code?} → {race_id, server_url, token}
+- WebSocket wss://{server}/race/{race_id}?token=…
+  - server → client: {race: passage, players, start_at (server time)}, {positions: [player, chars_correct, wpm], ack: signed (chars, last_stamp, log_hash) for this player} every 100 ms, {result}
+  - client → server: {ping} (clock sync), {keys: [(char, ms_since_start)]} every 100 ms, {resume: full keystroke log + last signed ack}
+- GET /players/{id}/history · GET /leaderboard?period=day
+
+### Entities
+
+- **race** (Redis while running, written at start and on reassignment): race_id, passage_id, players, start_at, server_id, epoch
+- **result** (Postgres): (race_id, player_id) PK, epoch, finish_ms, wpm, accuracy, flagged
+- **passage**: passage_id, text, length
+
+## Part 2 · Design, step by step
+
+### Step 0 · Baseline (high-level design)
+
+```mermaid
+flowchart LR
+  CL[Clients] -- "POST progress every 1 s" --> API[API servers]
+  CL -- "GET race state every 1 s" --> API
+  API --> PG[(Postgres: races, progress, results)]
+```
+
+#### Step 0: works, but has problems
+
+**Core 1 · join:** the API puts the player in an open race row, or creates one
+
+**Core 2 · progress:** each client posts its position every second and polls everyone else's
+
+**Core 3 · results:** a client posts "finished" with its time; the API ranks rows
+
+**Core 4 · reconnect:** the client starts polling again; the race lives in Postgres
+
+**Why start here:** the simplest thing that meets every functional requirement; then fix the problems one by one
+
+**Problems:**
+
+1. Polling every second makes opponents jump and lag by up to 2 s; 1M players polling and posting is 2M requests/s into one database
+2. Finish times come from the client as one number: a player can type anything or claim any time, and the start isn't the same moment for everyone
+3. Moving race state to a stateful server for speed means a server crash would lose the race
+
+**Next:** each deep dive fixes one problem; new or changed parts are orange
+
+### Step 1 · DD1 Live progress: one game server per race
+
+```mermaid
+flowchart LR
+  CL[Clients] -- "join" --> MM[Matchmaker]:::new
+  MM -- "race_id → server" --> RD[(Redis: race metadata, room registry)]:::new
+  CL -- "WebSocket: keystroke batches" --> GS[Game server owns the race]:::new
+  GS -- "positions, 10 / s" --> CL
+  GS -- "results, once" --> PG[(Postgres: results)]
+  classDef new stroke:#f60,stroke-width:3px
+  class MM,RD,GS new
+```
+
+#### DD1 · Show every racer's position within 200 ms
+
+**Problem:** polling a database can't give smooth, 200 ms progress for 1M players
+
+**Changed:** the matchmaker assigns each race to one game server; all its players hold a WebSocket to that server, which keeps the race in memory and broadcasts positions
+
+- The matchmaker groups players (quick match waits up to 5 s for 5 players, then starts with fewer), picks the least-loaded game server, writes race metadata (players, passage, start_at, server) to Redis once, and returns the server's address
+- The client sends the keys typed in the last 100 ms with their times; the server checks them against the passage, updates the player's position, and every 100 ms sends one message with all positions to everyone in the race
+- The client draws its own typing at once, and animates opponents smoothly between updates
+- Results go to Postgres once per player per race; the leaderboard is a Redis sorted set, as in chess
+
+**Size:** 1M players × 10 messages/s up ≈ 10M small messages/s in, the same out (one combined message per player per tick). A game server holds \~20k connections (\~4k races), so \~50 servers, \~200k messages/s each in and out. Postgres: 3,300 races/s × 5 results ≈ 17k inserts/s, batched
+
+**When things fail:** see DD3; a slow client only delays its own updates: each socket has a small send queue that keeps only the latest positions message, so the tick never waits on one player
+
+**Trade-off:** I chose one server owning each race because positions are tiny and only matter to 5 people, so no shared store is needed in the hot path. Relaying through a pub/sub system (Redis channels) lets any server hold any player, but adds a hop and a bottleneck for 10M messages/s; I'd use it only if players of one race had to be on different servers.
+
+**In the interview:** "Each race lives in memory on one game server; players send 100 ms keystroke batches over a WebSocket, and the server broadcasts everyone's position 10 times a second."
+
+### Step 2 · DD2 Fair timing and cheating
+
+```mermaid
+flowchart LR
+  CL[Clients: clock sync, stamp keys with ms since start]:::new -- "WebSocket" --> GS[Game server: check text, timing, speed]:::new
+  GS -- "start_at in server time" --> CL
+  GS --> PG[(Postgres: results, flagged)]
+  classDef new stroke:#f60,stroke-width:3px
+  class CL,GS new
+```
+
+#### DD2 · Rank by when you typed, not when your packets arrived
+
+**Problem:** a player 300 ms away from the server would lose close races if the server timed keys on arrival, and a client that just reports its time can lie
+
+**Changed:** clients sync their clock with the server, start together on server time and stamp each key with time since start; the server ranks by those stamps after checking that they are possible
+
+- **Clock sync:** on connect the client pings 5 times; offset = server time − (send + receive) / 2 from the ping with the lowest round trip. The server sends start_at in server time; each client converts it and starts its countdown at the same real moment
+- **Stamps:** each key carries ms since start from the client's monotonic clock; the finish time is the stamp of the last correct character
+- **Checks on the server:**
+  - the typed text must match the passage (errors and corrections are allowed, the final text must match)
+  - stamps only increase, and each batch's stamps must fall in a window set by its arrival: no later than arrival − start (plus 100 ms for clock error), and no earlier than arrival − start − (100 ms batch + one-way latency + 50 ms slack). The server measures latency itself: one-way = (time from sending a tick to receiving the batch that echoes it − the batch's own wait) / 2, capped at 150 ms, so a client can't fake a long distance. A stamp outside the window is moved to its nearest edge, never dropped, so a retransmit, a jitter spike or a very far player costs only that batch a little time. A client that stamps keys early to look faster gains at most \~300 ms
+  - speed above 220 WPM over 10 s, a whole word in one key event (paste), or a very uniform gap between keys (a bot) flag the result
+- **Ranking:** by checked finish time; flagged results show to the player but stay out of the leaderboard until reviewed
+
+**Size:** clock sync is 5 pings per race join; checks are a few comparisons per key, negligible
+
+**When things fail:** a late or early batch (retransmit, jitter) → its stamps are moved to the window's edge, nothing else changes. A client whose clock really jumps (sleep, laptop lid) → stamps go backwards, or 3 batches in a row land more than 1 s outside the window → the server switches that player to arrival time for the rest of the race and marks it
+
+**Trade-off:** I chose client stamps checked against arrival time because they remove latency from the ranking while bounding how much a client can lie (at most \~300 ms faster). Pure server arrival time is simpler and can't be gamed, but punishes far-away players; I'd use it for a casual mode only.
+
+**In the interview:** "Clients sync clocks and start on server time, stamp every key with time since start, and the server ranks by those stamps after checking the text, that stamps never run ahead of arrival, and that the speed is humanly possible."
+
+### Step 3 · DD3 Fault tolerance: reconnects and server crashes
+
+```mermaid
+flowchart LR
+  CL[Clients: keep full keystroke log, keep typing offline]:::new -- "WebSocket" --> GS[Game server]
+  GS -. heartbeat .-> MM[Matchmaker: reassign races, epoch + 1]:::new
+  MM --> RD[(Redis: race metadata, server, epoch)]
+  CL -- "reconnect: resume with full log" --> GS2[Another game server]:::new
+  GS2 -- "load metadata" --> RD
+  GS2 --> PG[(Postgres: results, idempotent)]:::new
+  classDef new stroke:#f60,stroke-width:3px
+  class CL,MM,GS2,PG new
+```
+
+#### DD3 · A race can't pause, so rebuild it from the clients
+
+**Problem:** unlike chess, a race can't pause: players keep typing whatever happens, and a crash must not reset anyone's progress or time
+
+**Changed:** the server stores only the race metadata (once, at start); each client keeps its full keystroke log and resends it on reconnect; another server rebuilds the race from the logs
+
+- **Player drops:** the race goes on for the others; the player's position stays where it was. On reconnect (same token) the client sends {resume: full log}; the server checks it like any batch and the player continues. Their time kept running, which is fair
+- **Client keeps typing:** while disconnected, the client keeps accepting keys and stamping them, so a short outage costs nothing; opponents just look frozen on that screen
+- **Checking keys nobody saw arrive:** every position tick carries an ack for that player, signed with a key all game servers share: (race_id, player_id, chars confirmed, last stamp, running hash of the checked log, updated per batch); race and player must match on resume. On resume, the resent log up to the ack must hash to the ack's value, so earlier keys, errors and stamps can't be rewritten; that part is trusted as already checked. Keys after it have no arrival time, so their stamps must be at least the ack's stamp and at most now − start, pass the speed checks, and are spread out so that part is no faster than the player's own checked pace + 10%; if the unchecked keys (normally a few seconds) change the player's rank, the result is flagged. Dropping the connection on purpose therefore gains nothing
+- **Server crash:** game servers heartbeat to the matchmaker (3 replicas) every second; a server that can't reach a majority (2 of 3) for 2 s closes all its sockets, so a server that is cut off can't keep a race going on its own. When a majority of replicas have missed 3 heartbeats (3 s), the matchmaker reassigns that server's races to other servers, bumping each race's epoch in Redis with a compare-and-set. Clients reconnect through the matchmaker (race_id → new server), the new server loads the metadata (players, passage, start_at) and the race's result rows already in Postgres, so players who finished stay finished, and each client sends its full log; positions are back within a few seconds. A player with no result row who doesn't come back within 30 s is marked did not finish
+- **Old server comes back:** its epoch is stale, so it can't take the race again
+- **Results:** an upsert on (race_id, player_id) that applies only if its epoch is at least the stored one, and a finish time can be replaced only by another finish time, never by did not finish, so a result sent twice is stored once, a stale server's late write can't replace the newer one, and a crash can't erase a real finish
+- The full log is small: a 300-character passage with stamps is \~2–3 KB, so resending all of it is simpler than tracking checkpoints
+
+**Size:** a crash of one server moves \~4k races and 20k players to 49 others: \~80 races (\~80 KB of metadata from Redis) and \~400 reconnects each. Redis writes: one per race start (3,300/s) plus reassignments, not one per keystroke
+
+**When things fail:** Redis down → new races can't start, running races continue (they don't touch Redis); recovery after a crash then waits for Redis. A majority of matchmaker replicas down → game servers close their sockets after 2 s, so the matchmaker runs as 3 replicas in different zones. Client crashes (tab closed) → its log is gone; the player is did not finish unless the tab reopens within 30 s with the log saved in local storage
+
+**Trade-off:** I chose rebuilding from client logs because a race is short and the clients already hold everything, so the server keeps no per-keystroke state anywhere. Replicating every position to Redis or a standby server would make recovery independent of clients, at \~10M writes/s; I'd do that only if races were long enough that losing a client's log mattered.
+
+**In the interview:** "The server writes only the race setup to Redis; every client keeps its whole keystroke log and keeps typing through an outage, and after a crash the matchmaker moves the race to another server with a new epoch, clients resend their logs and the race continues where it was."
