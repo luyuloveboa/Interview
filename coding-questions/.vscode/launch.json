@@ -31,6 +31,17 @@
     { "type": "java", "name": "Chat bot tests", "request": "launch", "mainClass": "chatbot.ChatBotTest" },
     { "type": "java", "name": "Toy language tests", "request": "launch", "mainClass": "toylang.ToyLangTest" },
     { "type": "java", "name": "Rectangle count tests", "request": "launch", "mainClass": "rectcount.RectCountTest" },
-    { "type": "java", "name": "Cloud storage tests", "request": "launch", "mainClass": "cloudstorage.CloudStorageTest" }
+    { "type": "java", "name": "Cloud storage tests", "request": "launch", "mainClass": "cloudstorage.CloudStorageTest" },
+    { "type": "java", "name": "Image pipeline tests", "request": "launch", "mainClass": "imagepipeline.ImagePipelineTest" },
+    { "type": "java", "name": "Image job service tests", "request": "launch", "mainClass": "imagejobservice.ImageJobServiceSuite" },
+    { "type": "java", "name": "Agent loop tests", "request": "launch", "mainClass": "agentloop.AgentLoopTest" },
+    { "type": "java", "name": "Transactional KV tests", "request": "launch", "mainClass": "txkv.TxKVTest" },
+    { "type": "java", "name": "Tokenizer tests", "request": "launch", "mainClass": "tokenizer.TokenizerTest" },
+    { "type": "java", "name": "Web crawler tests", "request": "launch", "mainClass": "webcrawler.WebCrawlerTest" },
+    { "type": "java", "name": "Memory allocator tests", "request": "launch", "mainClass": "memoryallocator.MemoryAllocatorTest" },
+    { "type": "java", "name": "Resumable iterator tests", "request": "launch", "mainClass": "resumableiterator.ResumableIteratorTest" },
+    { "type": "java", "name": "Modal lock tests", "request": "launch", "mainClass": "modallock.ModalLockTest" },
+    { "type": "java", "name": "Notification sender tests", "request": "launch", "mainClass": "notificationsender.NotificationSenderSuite" },
+    { "type": "java", "name": "Graph store tests", "request": "launch", "mainClass": "graphstore.GraphStoreSuite" }
   ]
 }

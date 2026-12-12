@@ -1,6 +1,6 @@
 # coding-questions
 
-三十三道面试题（大多带 follow-up），Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
+四十四道面试题（大多带 follow-up），Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
 新增 / 改动的代码用注释标出来：`// [FU2 NEW]`、`// [FU2 CHANGED]`。
 对比相邻两个版本，就能看到这一步到底改了什么。
 
@@ -39,6 +39,17 @@
 | Design Cluster Message Aggregation（树形集群上的计数与拓扑重建，base） | `src/clusteraggregation/base/Cluster.java` | [problems/cluster-message-aggregation.md](problems/cluster-message-aggregation.md) |
 | Design In-Memory SQL（建表、插入时推断类型、多条件过滤 + 多列排序，base） | `src/inmemorysql/base/SQLManager.java` | [problems/in-memory-sql.md](problems/in-memory-sql.md) |
 | Design a Spreadsheet with Formula Evaluation（电子表格公式求值，base + FU1 循环检测与缓存） | `src/spreadsheet/{base,fu1}/Spreadsheet.java` | [problems/spreadsheet.md](problems/spreadsheet.md) |
+| Image Processing Pipeline（批量缩放旋转图片，并行、坏文件容错，base + FU1–FU3）<br>`Anthropic` | `src/imagepipeline/{base,fu1,fu2,fu3}/Pipeline.java` | [problems/image-pipeline.md](problems/image-pipeline.md) |
+| Image Processor Job Service（单线程 FIFO 到线程池、取消、内存上限，base + FU1–FU2）<br>`Anthropic` | `src/imagejobservice/{base,fu1,fu2}/ImageJobService.java` | [problems/image-job-service.md](problems/image-job-service.md) |
+| Agent Tool-Calling Loop（手写 LLM agent 循环、工具出错恢复、并行调用，base + FU1–FU2）<br>`Anthropic` | `src/agentloop/{base,fu1,fu2}/Agent.java` | [problems/agent-loop.md](problems/agent-loop.md) |
+| Transactional KV Store（值计数、嵌套事务，base + FU1–FU2）<br>`Anthropic` | `src/txkv/{base,fu1,fu2}/KVStore.java` | [problems/transactional-kv.md](problems/transactional-kv.md) |
+| Longest-Match Tokenizer（固定词表贪心最长匹配，base + FU1–FU2）<br>`Anthropic` | `src/tokenizer/{base,fu1,fu2}/Tokenizer.java` | [problems/tokenizer.md](problems/tokenizer.md) |
+| Concurrent Web Crawler（单线程到多线程爬同域名网址，base + FU1–FU2）<br>`Anthropic` | `src/webcrawler/{base,fu1,fu2}/Crawler.java` | [problems/web-crawler.md](problems/web-crawler.md) |
+| Memory Allocator（内存分配器，base + FU1–FU2）<br>`OpenAI` | `src/memoryallocator/{base,fu1,fu2}/MemoryAllocator.java` | [problems/memory-allocator.md](problems/memory-allocator.md) |
+| Resumable Iterator（可保存、恢复的迭代器，嵌套列表，base + FU1–FU2）<br>`OpenAI` | `src/resumableiterator/{base,fu1,fu2}/ListIterator.java` | [problems/resumable-iterator.md](problems/resumable-iterator.md) |
+| Modal Lock（读写模式锁、公平版本，base + FU1）<br>`OpenAI` | `src/modallock/{base,fu1}/ModalLock.java` | [problems/modal-lock.md](problems/modal-lock.md) |
+| Notification Sender（每用户每天总上限和每个推广上限、并发，base + FU1–FU2）<br>`OpenAI` | `src/notificationsender/{base,fu1,fu2}/NotificationSender.java` | [problems/notification-sender.md](problems/notification-sender.md) |
+| Graph Store（带类型和属性的边、自动反向边、入边索引，base + FU1–FU2）<br>`OpenAI` | `src/graphstore/{base,fu1,fu2}/GraphStore.java` | [problems/graph-store.md](problems/graph-store.md) |
 
 ## Multithreading practice
 
@@ -83,7 +94,18 @@ coding-questions/
 │   ├── rectcount/base, fu1..fu4/
 │   ├── cloudstorage/base … fu3/
 │   ├── clusteraggregation/base/
-│   └── inmemorysql/base/
+│   ├── inmemorysql/base/
+│   ├── imagepipeline/base … fu3/   (+ Image.java、ImageCodec.java、ImageStore.java)
+│   ├── imagejobservice/base … fu2/
+│   ├── agentloop/base … fu2/       (+ Messages.java)
+│   ├── txkv/base … fu2/
+│   ├── tokenizer/base … fu2/       (+ Trie.java)
+│   ├── webcrawler/base … fu2/      (+ HtmlParser.java)
+│   ├── memoryallocator/base … fu2/
+│   ├── resumableiterator/base … fu2/ (+ ResumableIterator.java)
+│   ├── modallock/base, fu1/
+│   ├── notificationsender/base … fu2/
+│   └── graphstore/base … fu2/
 ├── test/                    # 测试（只依赖 JDK，不需要 JUnit / Maven）
 │   ├── AllTests.java        # 跑全部测试的入口
 │   ├── plantdisease/PlantDiseaseTest.java
@@ -118,6 +140,17 @@ coding-questions/
 │   ├── cloudstorage/CloudStorageTest.java
 │   ├── clusteraggregation/ClusterAggregationTest.java
 │   ├── inmemorysql/InMemorySQLTest.java
+│   ├── imagepipeline/ImagePipelineTest.java
+│   ├── imagejobservice/ImageJobServiceSuite.java  (+ base/、fu1/、fu2/ 各版本的测试)
+│   ├── agentloop/AgentLoopTest.java
+│   ├── txkv/TxKVTest.java
+│   ├── tokenizer/TokenizerTest.java
+│   ├── webcrawler/WebCrawlerTest.java
+│   ├── memoryallocator/MemoryAllocatorTest.java
+│   ├── resumableiterator/ResumableIteratorTest.java
+│   ├── modallock/ModalLockTest.java
+│   ├── notificationsender/NotificationSenderSuite.java  (+ base/、fu1/、fu2/)
+│   ├── graphstore/GraphStoreSuite.java  (+ base/、fu1/、fu2/)
 │   └── testutil/Check.java
 ├── problems/                # 题面、思路、题目里没说清楚的地方
 ├── run-tests.sh             # macOS / Linux
@@ -163,7 +196,7 @@ coding-questions/
 全部通过时最后一行是：
 
 ```
-ALL PASSED (1787 checks)
+ALL PASSED (2474 checks)
 ```
 
 有失败的话会打印 `FAIL <名字>: got ..., expected ...`，退出码为 1。

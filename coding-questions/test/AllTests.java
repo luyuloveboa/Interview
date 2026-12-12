@@ -46,6 +46,17 @@ public class AllTests {
         SUITES.put("In-memory SQL", inmemorysql.InMemorySQLTest::run);
         SUITES.put("Spreadsheet base", spreadsheet.SpreadsheetBaseTest::run);
         SUITES.put("Spreadsheet", spreadsheet.SpreadsheetTest::run);
+        SUITES.put("Image pipeline", imagepipeline.ImagePipelineTest::run);
+        SUITES.put("Image job service", imagejobservice.ImageJobServiceSuite::run);
+        SUITES.put("Agent loop", agentloop.AgentLoopTest::run);
+        SUITES.put("Transactional KV", txkv.TxKVTest::run);
+        SUITES.put("Tokenizer", tokenizer.TokenizerTest::run);
+        SUITES.put("Web crawler", webcrawler.WebCrawlerTest::run);
+        SUITES.put("Memory allocator", memoryallocator.MemoryAllocatorTest::run);
+        SUITES.put("Resumable iterator", resumableiterator.ResumableIteratorTest::run);
+        SUITES.put("Modal lock", modallock.ModalLockTest::run);
+        SUITES.put("Notification sender", notificationsender.NotificationSenderSuite::run);
+        SUITES.put("Graph store", graphstore.GraphStoreSuite::run);
     }
 
     public static void main(String[] args) throws Exception {
