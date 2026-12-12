@@ -31,7 +31,7 @@ Below the line: building puzzles (the fill engine helps, but it's another produc
 ### API
 
 - POST /solves {rows, cols, blacks, clues: {across, down}, givens?, mode: best | fill_around_givens, time_limit_ms? (default 10 s for best, 1 s for fill_around_givens, capped at 30 s)} → {job_id, state, grid?} (grid at once on a cache hit)
-- GET /solves/{job_id} → state (queued / running / done / partial), grid, confidence per entry (the client marks its own letters that disagree with the grid)
+- GET /solves/{job_id} → state (queued / running / paused / done / partial), grid, confidence per entry (the client marks its own letters that disagree with the grid)
 - GET /solves/{job_id}/stream → server-sent events, one per better fill
 
 ### Entities
