@@ -31,6 +31,7 @@
     { "type": "java", "name": "Chat bot tests", "request": "launch", "mainClass": "chatbot.ChatBotTest" },
     { "type": "java", "name": "Toy language tests", "request": "launch", "mainClass": "toylang.ToyLangTest" },
     { "type": "java", "name": "Rectangle count tests", "request": "launch", "mainClass": "rectcount.RectCountTest" },
+    { "type": "java", "name": "Connect groups tests", "request": "launch", "mainClass": "connectgroups.ConnectGroupsTest" },
     { "type": "java", "name": "Cloud storage tests", "request": "launch", "mainClass": "cloudstorage.CloudStorageTest" },
     { "type": "java", "name": "Image pipeline tests", "request": "launch", "mainClass": "imagepipeline.ImagePipelineTest" },
     { "type": "java", "name": "Image job service tests", "request": "launch", "mainClass": "imagejobservice.ImageJobServiceSuite" },

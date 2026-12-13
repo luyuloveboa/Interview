@@ -137,6 +137,7 @@ coding-questions/
 │   ├── chatbot/ChatBotTest.java
 │   ├── toylang/ToyLangTest.java
 │   ├── rectcount/RectCountTest.java
+│   ├── connectgroups/ConnectGroupsTest.java
 │   ├── cloudstorage/CloudStorageTest.java
 │   ├── clusteraggregation/ClusterAggregationTest.java
 │   ├── inmemorysql/InMemorySQLTest.java
@@ -196,7 +197,7 @@ coding-questions/
 全部通过时最后一行是：
 
 ```
-ALL PASSED (2474 checks)
+ALL PASSED (2493 checks)
 ```
 
 有失败的话会打印 `FAIL <名字>: got ..., expected ...`，退出码为 1。
