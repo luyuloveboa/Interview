@@ -25,7 +25,11 @@ public class Solution {
         for (int i = 0; i < k; i++) for (int j = 0; j < groups.get(i).size(); j++) owner.add(i);
         int[] code = new int[k - 2], degree = new int[k];
         Arrays.fill(degree, 1);
-        for (int i = 0; i < k - 2; i++) degree[code[i] = owner.get(rnd.nextInt(owner.size()))]++;
+        for (int i = 0; i < k - 2; i++) {
+            int group = owner.get(rnd.nextInt(owner.size()));        // group of a uniformly random node: P = s_i / N
+            code[i] = group;
+            degree[group]++;
+        }
         PriorityQueue<Integer> leaves = new PriorityQueue<>();      // standard Prüfer decoding: smallest leaf first
         for (int i = 0; i < k; i++) if (degree[i] == 1) leaves.add(i);
         for (int c : code) {
