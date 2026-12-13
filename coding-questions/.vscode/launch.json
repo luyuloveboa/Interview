@@ -43,6 +43,7 @@
     { "type": "java", "name": "Resumable iterator tests", "request": "launch", "mainClass": "resumableiterator.ResumableIteratorTest" },
     { "type": "java", "name": "Modal lock tests", "request": "launch", "mainClass": "modallock.ModalLockTest" },
     { "type": "java", "name": "Notification sender tests", "request": "launch", "mainClass": "notificationsender.NotificationSenderSuite" },
-    { "type": "java", "name": "Graph store tests", "request": "launch", "mainClass": "graphstore.GraphStoreSuite" }
+    { "type": "java", "name": "Graph store tests", "request": "launch", "mainClass": "graphstore.GraphStoreSuite" },
+    { "type": "java", "name": "Merge transactions tests", "request": "launch", "mainClass": "mergetransactions.MergeTransactionsSuite" }
   ]
 }

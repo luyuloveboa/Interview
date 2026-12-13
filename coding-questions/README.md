@@ -1,6 +1,6 @@
 # coding-questions
 
-四十四道面试题（大多带 follow-up），Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
+四十五道面试题（大多带 follow-up），Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
 新增 / 改动的代码用注释标出来：`// [FU2 NEW]`、`// [FU2 CHANGED]`。
 对比相邻两个版本，就能看到这一步到底改了什么。
 
@@ -50,6 +50,7 @@
 | Modal Lock（读写模式锁、公平版本，base + FU1）<br>`OpenAI` | `src/modallock/{base,fu1}/ModalLock.java` | [problems/modal-lock.md](problems/modal-lock.md) |
 | Notification Sender（每用户每天总上限和每个推广上限、并发，base + FU1–FU2）<br>`OpenAI` | `src/notificationsender/{base,fu1,fu2}/NotificationSender.java` | [problems/notification-sender.md](problems/notification-sender.md) |
 | Graph Store（带类型和属性的边、自动反向边、入边索引，base + FU1–FU2）<br>`OpenAI` | `src/graphstore/{base,fu1,fu2}/GraphStore.java` | [problems/graph-store.md](problems/graph-store.md) |
+| Merge Duplicate Transactions（60 秒内的重复交易合并：批量、流式、乱序容忍，base + FU1–FU2）<br>`Ramp` | `src/mergetransactions/base/TransactionMerger.java`、`fu1/StreamingMerger.java`、`fu2/LateTolerantMerger.java` | [problems/merge-transactions.md](problems/merge-transactions.md) |
 
 ## Multithreading practice
 
@@ -105,7 +106,8 @@ coding-questions/
 │   ├── resumableiterator/base … fu2/ (+ ResumableIterator.java)
 │   ├── modallock/base, fu1/
 │   ├── notificationsender/base … fu2/
-│   └── graphstore/base … fu2/
+│   ├── graphstore/base … fu2/
+│   └── mergetransactions/base … fu2/
 ├── test/                    # 测试（只依赖 JDK，不需要 JUnit / Maven）
 │   ├── AllTests.java        # 跑全部测试的入口
 │   ├── plantdisease/PlantDiseaseTest.java
@@ -152,6 +154,7 @@ coding-questions/
 │   ├── modallock/ModalLockTest.java
 │   ├── notificationsender/NotificationSenderSuite.java  (+ base/、fu1/、fu2/)
 │   ├── graphstore/GraphStoreSuite.java  (+ base/、fu1/、fu2/)
+│   ├── mergetransactions/MergeTransactionsSuite.java  (+ base/、fu1/、fu2/)
 │   └── testutil/Check.java
 ├── problems/                # 题面、思路、题目里没说清楚的地方
 ├── run-tests.sh             # macOS / Linux
@@ -197,7 +200,7 @@ coding-questions/
 全部通过时最后一行是：
 
 ```
-ALL PASSED (2493 checks)
+ALL PASSED (2521 checks)
 ```
 
 有失败的话会打印 `FAIL <名字>: got ..., expected ...`，退出码为 1。

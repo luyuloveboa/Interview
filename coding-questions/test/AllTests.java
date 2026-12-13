@@ -58,6 +58,7 @@ public class AllTests {
         SUITES.put("Modal lock", modallock.ModalLockTest::run);
         SUITES.put("Notification sender", notificationsender.NotificationSenderSuite::run);
         SUITES.put("Graph store", graphstore.GraphStoreSuite::run);
+        SUITES.put("Merge transactions", mergetransactions.MergeTransactionsSuite::run);
     }
 
     public static void main(String[] args) throws Exception {
