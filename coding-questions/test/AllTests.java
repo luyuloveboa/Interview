@@ -59,6 +59,7 @@ public class AllTests {
         SUITES.put("Notification sender", notificationsender.NotificationSenderSuite::run);
         SUITES.put("Graph store", graphstore.GraphStoreSuite::run);
         SUITES.put("Merge transactions", mergetransactions.MergeTransactionsSuite::run);
+        SUITES.put("Card range", cardrange.CardRangeSuite::run);
     }
 
     public static void main(String[] args) throws Exception {
