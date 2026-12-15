@@ -1,0 +1,13 @@
+flowchart LR
+CL[Puzzle app or user] -- "POST grid + clues" --> API[API servers: solve inside the request]
+API -- "first full fill" --> CL
+API -- "all clues, one batch" --> CAND[Candidate library: ranked answers per slot]
+CAND -- "lookup, fill on miss" --> RC[(Redis: clue candidate cache)]
+CAND -- "exact clue match counts" --> PG[(Postgres: past clues and answers)]
+CAND -- "clue batch on miss" --> GPU[Clue model on GPUs: top 200 per clue]
+WL[(Word list: rebuilt daily with new answers)] -- "built daily" --> IDX[Pattern index: bitset per length, position, letter]
+API -- "pattern queries: AND bitsets" --> IDX
+classDef new stroke:#f60,stroke-width:3px
+class CAND,RC,GPU,WL,IDX new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

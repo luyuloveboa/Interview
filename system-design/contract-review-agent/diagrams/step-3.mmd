@@ -1,0 +1,27 @@
+flowchart LR
+LW[Lawyer UI] -- "upload, start review" --> API[API servers: decisions, overlap lock]
+API --> OS[(Object store: files, prompts, outputs)]
+API --> PAR[Parser: clauses, offsets, flags planted instructions]
+PAR -- "embed each clause once" --> EMB[Embedding model]
+PAR --> DB[(Relational DB: clauses, findings, anchored edits)]
+W[Rule workers: one leased task per rule] -- "lease task" --> DB
+W -- "rule + about 2k clause tokens" --> GW[Model gateway: per-firm token quota]
+GW -- "large model; small for missing check" --> LLM[Large model]
+W -- "JSON: verdict, quotes, edits" --> VAL[Validator: schema, exact quotes, re-check]
+VAL -- "invalid: retry once with error" --> W
+VAL -- "re-check rule, edit applied" --> GW
+VAL -- "anchored findings" --> DB
+LW -- "decide each edit, reject reason" --> API
+API --> DB
+API -- "append every step" --> AUD[(Audit log: append-only events)]
+API -- "export" --> EXP[Exporter: accepted edits as tracked changes]
+EXP --> OS
+GOLD[(Golden set: 300 contracts, 15k lawyer labels)] --> RUN[Eval runner: per-stage graders, judge, paired gate]
+RUN -- "pinned pipeline; ship if no regression" --> W
+RUN -- "redline judge calls" --> GW
+DB -- "rejects with reasons" --> FB[Feedback queue: second lawyer confirms]
+FB -- "confirmed misses" --> GOLD
+classDef new stroke:#f60,stroke-width:3px
+class GOLD,RUN,FB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class LW ext

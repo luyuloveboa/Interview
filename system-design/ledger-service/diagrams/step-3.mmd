@@ -1,0 +1,23 @@
+flowchart LR
+C[Callers: outbox, same key, batch posts] -- "POST /transactions, idempotency key" --> API[Ledger API: as-of reads, reversals]
+API -- "owner to shard, cached" --> DIR[(Directory: merchant to shard)]
+API -- "locked check or unrolled append" --> PG[(Postgres x32 shards: insert-only, snapshots, safe_time)]
+PG -- "commit waits for either standby" --> SB[(2 standbys per shard: other zones)]
+PG -- "outbox: pending transfer" --> TW[Transfer worker: cross-shard leg 2]
+TW -- "leg 2, key = txn_id + leg" --> PG
+RO[Roller per shard: every second] -- "delete unrolled, add sums" --> PG
+PG -- "async replication" --> RR[(Read replica per shard: lagging)]
+D[Merchant dashboard] -- "balance, entries" --> API
+API -- "list and history views" --> RR
+RR -- "replayed past safe_time" --> HC[Hour close per shard: checks, digest]
+HC -- "balance snapshots" --> PG
+HC -- "export + chained digest" --> OBJ[(Object store: write-once, 7 years)]
+HC -- "receivable entries as open items" --> RDB[(Recon DB: open items, breaks)]
+PR[Processor files, bank deposits] --> REC[Daily reconciliation: match external_ref]
+REC -- "match, mark breaks" --> RDB
+REC -- "settlement postings, idempotent" --> API
+OPS[Ops tool: breaks, adjustments, second approver] --> API
+classDef new stroke:#f60,stroke-width:3px
+class API,PG,HC,OBJ,RDB,REC,OPS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class PR ext

@@ -1,0 +1,11 @@
+flowchart LR
+U[Users: define and schedule] -- "workflows, schedules" --> API[API servers: cancel, retry, backfill]
+API -- "retry, backfill under the workflow lock; cancel under the run lock" --> DB[(Postgres: counters per task and run)]
+DB -- "quorum commit" --> SB[(2 sync standbys: failover in 30-60 s)]
+S[Scheduler x3: trigger, reaper, sweeper] -- "runs; leases; stuck runs" --> DB
+W[Worker pools: by task type] -- "result + counters, one transaction" --> DB
+W --> EXT[Task code: external systems]
+classDef new stroke:#f60,stroke-width:3px
+class API,DB,S,W new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,EXT ext

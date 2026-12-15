@@ -2,9 +2,11 @@
 
 **Company tags:** `Decagon`
 
+PDF: [support-resolution-agent.pdf](support-resolution-agent.pdf)
+
 > Part 2 · Design: one agent per conversation answers from each tenant's versioned help center (hybrid retrieval, every hit checked against the live version) and from account tools; it only proposes write actions, and code checks identity, tenant policy limits, customer confirmation and idempotency before anything runs; rule-first escalation hands humans a case built from code-filled facts, every change passes per-tenant simulated conversations, and voice streams ASR, a small router, the agent and TTS with prefetch and fillers to answer in \~1 s
 
-Diagrams are Mermaid. Orange = new or changed in that step. Related: [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (event log, fenced leases, idempotent tool calls for general agent runs), [RAG Document QA](../../system-design/rag-document-qa/README.md) (chunking and retrieval in depth), [Trip Booking Agent](../trip-booking-agent/README.md) (agent actions that spend money), [Agent Eval Harness](../agent-eval-harness/README.md) (trajectory evaluation as a shared service) and [Durable Answer Agent](../../system-design/durable-answer-agent/README.md) (crash-safe replay on the SQL DB). This design focuses on what differs: many tenants, each with its own help center, account APIs, money limits and human team; answers that must never quote an outdated policy; limits a pushy customer can't talk past; and voice turns fast enough for a phone call.
+Related: [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (event log, fenced leases, idempotent tool calls for general agent runs), [RAG Document QA](../../system-design/rag-document-qa/README.md) (chunking and retrieval in depth), [Trip Booking Agent](../trip-booking-agent/README.md) (agent actions that spend money), [Agent Eval Harness](../agent-eval-harness/README.md) (trajectory evaluation as a shared service) and [Durable Answer Agent](../../system-design/durable-answer-agent/README.md) (crash-safe replay on the SQL DB). This design focuses on what differs: many tenants, each with its own help center, account APIs, money limits and human team; answers that must never quote an outdated policy; limits a pushy customer can't talk past; and voice turns fast enough for a phone call.
 
 ## Part 1 · Requirements, API and data model
 
@@ -45,18 +47,11 @@ Below the line: the helpdesk UI human agents use, outbound campaigns, languages 
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  CU[Customer: chat, email, phone] --> CG[Channel gateway, ASR and TTS for phone]
-  CG --> AG[Agent workers: one LLM tool loop per turn]
-  AG -- "vector search" --> VI[(Vector index, rebuilt nightly)]
-  AG -- "any API, tenant admin credentials" --> TA[Tenant account APIs]
-  AG -- "conversation" --> DB[(Postgres)]
-  AG -- "model says escalate" --> HD[Tenant helpdesk, human agents]
-  AG -- "LLM calls" --> LLM[LLM provider]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -81,17 +76,7 @@ flowchart LR
 
 ### Step 1 · DD1 Fresh knowledge, account facts from tools
 
-```mermaid
-flowchart LR
-  HC[Tenant help center and policy docs] -- "webhook or 15 min poll" --> DB[(Postgres: doc_version, reindex jobs)]:::new
-  IW[Index workers: chunk, embed]:::new -- "claim jobs with SKIP LOCKED" --> DB
-  IW -- "write version chunks" --> SI[(Search index: BM25 + vectors, per tenant)]:::new
-  AG[Agent workers] -- "hybrid query, tenant filter" --> SI
-  AG -- "rerank, then check hits are live" --> DB
-  AG -- "account questions" --> TA[Tenant account APIs]
-  classDef new stroke:#f60,stroke-width:3px
-  class DB,IW,SI new
-```
+![Step 1 · DD1 Fresh knowledge, account facts from tools](diagrams/step-1.png)
 
 #### DD1 · A changed policy is live in 2 minutes, an old one is never quoted
 
@@ -115,17 +100,7 @@ flowchart LR
 
 ### Step 2 · DD2 Actions: the model proposes, code decides
 
-```mermaid
-flowchart LR
-  AG[Agent workers] -- "propose action" --> AL[Action layer: schema, identity, policy, confirm, idempotency]:::new
-  AL -- "action rows" --> DB[(Postgres: tools, policies, actions)]:::new
-  AL -- "per-tenant scoped credentials" --> SS[Secret store]:::new
-  AL -- "facts for policy, then the write with idempotency key" --> TA[Tenant account APIs]
-  AL -- "confirm exact amount" --> CU[Customer]
-  AL -- "over limit: approval" --> HD[Tenant helpdesk]
-  classDef new stroke:#f60,stroke-width:3px
-  class AL,DB,SS new
-```
+![Step 2 · DD2 Actions: the model proposes, code decides](diagrams/step-2.png)
 
 #### DD2 · The model can be talked into a refund, the code can't
 
@@ -151,18 +126,7 @@ flowchart LR
 
 ### Step 3 · DD3 Know when to hand off, and measure every change
 
-```mermaid
-flowchart LR
-  AG[Agent workers] -- "escalation rules fire" --> HO[Handoff builder: facts from code, summary from LLM]:::new
-  HO -- "ticket with case" --> HD[Tenant helpdesk, human agents]
-  HD -- "resolution webhook: outcome" --> DB[(Postgres: handoffs, labels)]:::new
-  DB -- "hard cases weekly" --> EV[Eval runs: per-tenant sets, simulated customers, mocked tools]:::new
-  CH[Change: prompt, model, tenant config] --> EV
-  EV -- "pass gate" --> AG
-  AG -- "1% sample" --> JD[LLM judge, validated on human labels]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class HO,DB,EV,JD new
-```
+![Step 3 · DD3 Know when to hand off, and measure every change](diagrams/step-3.png)
 
 #### DD3 · Escalate on rules, ship on evidence
 
@@ -187,19 +151,7 @@ flowchart LR
 
 ### Step 4 · DD4 Voice in about a second
 
-```mermaid
-flowchart LR
-  PH[Caller] -- "SIP or WebRTC audio" --> VG[Voice gateway: VAD, barge-in]:::new
-  VG -- "streaming audio" --> ASR[Streaming ASR]:::new
-  ASR -- "partial and final text" --> RT[Small router model: intent, tools, filler]:::new
-  RT --> AG[Agent workers: streamed tokens]
-  RT -- "filler phrase now" --> TTS[Streaming TTS]:::new
-  AG -- "first sentence onward" --> TTS
-  AG -- "prefetch account once verified" --> TA[Tenant account APIs]
-  TTS -- "audio" --> VG
-  classDef new stroke:#f60,stroke-width:3px
-  class VG,ASR,RT,TTS new
-```
+![Step 4 · DD4 Voice in about a second](diagrams/step-4.png)
 
 #### DD4 · Speak within a second, never claim a result early
 

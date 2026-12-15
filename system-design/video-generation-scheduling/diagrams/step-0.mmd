@@ -1,0 +1,9 @@
+flowchart LR
+US[User] --> API[API servers]
+API --> PG[(Jobs DB)]
+API --> Q[(One FIFO queue)]
+Q --> W[GPU workers: 8 GPUs each, run the whole pipeline]
+W --> S3[(Object store: videos)]
+W --> PG
+classDef ext fill:#fff,stroke:#8c8c8c
+class US ext

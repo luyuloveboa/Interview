@@ -1,0 +1,17 @@
+flowchart LR
+CL[Client app: token, chunk staging, swap] -- "POST /orders + idempotency key" --> API[API servers: orders, token, manifest, depot key]
+CL -- "launch token; manifest, depot key" --> API
+API -- "charge, keyed by order_id" --> PSP[Payment provider]
+PSP -- "webhook: paid" --> API
+API -- "paid: fulfil + grant, one txn" --> PG[(Postgres by user shard: orders, entitlements, builds)]
+REC[Reconciler: every minute] -- "orders stuck in created" --> PSP
+REC -- "grant or close" --> PG
+DEV[Developer build upload] --> BLD[Build pipeline: chunk, compress, encrypt]
+BLD -- "new chunks by hash" --> S3[(Object store: encrypted chunks)]
+BLD -- "manifest" --> PG
+CL -- "GET chunk by hash, 8-16 at once" --> CDN[CDNs + ISP caches: origin shield]
+CDN -- "miss: one origin read" --> S3
+classDef new stroke:#f60,stroke-width:3px
+class CL,API,PG,DEV,BLD,S3,CDN new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,PSP,DEV,CDN ext

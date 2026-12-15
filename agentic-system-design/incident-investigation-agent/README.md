@@ -2,9 +2,11 @@
 
 **Company tags:** `Google`
 
+PDF: [incident-investigation-agent.pdf](incident-investigation-agent.pdf)
+
 > Part 2 · Design: each incident gets one investigation, keyed by incident id in a SQL jobs DB; a fixed code first pass checks recent deploys and config changes, error change points, dependency health, similar past incidents and the runbook, and posts cited findings in \~2 min; only sev2+ incidents, or on request, go on to a budgeted agent loop that tests hypotheses with read-only, time-bounded, size-capped tools under the owning team's scopes; memory is an index of closed incidents with human-confirmed root causes; mitigations are proposals that a human approves and the existing deploy tool runs; changes ship only after a replay of past incidents
 
-Diagrams are Mermaid. Orange = new or changed in that step. Related: [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (general agent runs, tool gateway, approvals), [Durable Answer Agent](../../system-design/durable-answer-agent/README.md) (jobs DB as queue and step log, replay after a crash), [Agent Eval Harness](../agent-eval-harness/README.md) (trajectory replay and graders), [Security Triage Agent](../security-triage-agent/README.md) (the same alert-to-investigation shape for security alerts) and [Telemetry Ingestion](../../system-design/telemetry-ingestion/README.md) (where the metrics and logs come from). This design focuses on what differs: deciding how much of the investigation is plain workflow and how much is agent, reading huge observability data safely, learning from past incidents, and never touching prod without a human.
+Related: [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (general agent runs, tool gateway, approvals), [Durable Answer Agent](../../system-design/durable-answer-agent/README.md) (jobs DB as queue and step log, replay after a crash), [Agent Eval Harness](../agent-eval-harness/README.md) (trajectory replay and graders), [Security Triage Agent](../security-triage-agent/README.md) (the same alert-to-investigation shape for security alerts) and [Telemetry Ingestion](../../system-design/telemetry-ingestion/README.md) (where the metrics and logs come from). This design focuses on what differs: deciding how much of the investigation is plain workflow and how much is agent, reading huge observability data safely, learning from past incidents, and never touching prod without a human.
 
 ## Part 1 · Requirements, API and data model
 
@@ -47,15 +49,11 @@ Below the line: alert rules and paging, the observability stores themselves, wri
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  AL[Alerting] -- "webhook per alert" --> AG[Agent service: LLM loop in memory]
-  AG -- "LLM calls" --> LLM[LLM gateway]
-  AG -- "any query, shared admin account" --> OB[Metrics, logs, deploy log]
-  AG -- "post comment" --> TK[Incident ticket and channel]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -80,18 +78,7 @@ flowchart LR
 
 ### Step 1 · DD1 One investigation per incident, workflow first
 
-```mermaid
-flowchart LR
-  AL[Alerting] -- "alerts" --> IS[Incident service: groups alerts]
-  IS -- "incident opened, webhook" --> API[Investigation API: link related incidents]
-  API -- "insert, unique incident_id" --> DB[(Jobs DB: investigations, steps)]
-  W[Workers: fixed first pass, then agent loop] -- "claim with SKIP LOCKED, lease" --> DB
-  W -- "LLM calls" --> LLM[LLM gateway]
-  W -- "queries" --> OB[Metrics, logs, deploy and config log]
-  W -- "create once, then edit one comment" --> TK[Incident ticket and channel]
-  classDef new stroke:#f60,stroke-width:3px
-  class IS,API,DB,W new
-```
+![Step 1 · DD1 One investigation per incident, workflow first](diagrams/step-1.png)
 
 #### DD1 · The obvious checks in 2 minutes, the agent only where judgment pays
 
@@ -117,18 +104,7 @@ flowchart LR
 
 ### Step 2 · DD2 Read-only tools over observability data
 
-```mermaid
-flowchart LR
-  W[Workers: agent loop] --> TL[Tool library: schemas, time bounds, cost caps, summarizers]
-  TL -- "token exchange: team read scopes" --> ID[Identity service]
-  TL -- "bounded queries" --> MT[Metrics store]
-  TL -- "bounded queries" --> LG[Log store]
-  TL -- "deploys, config, dependency graph" --> SC[Deploy log, config log, service catalog]
-  TL -- "full results" --> OS[(Object store: artifacts)]
-  TL -- "summary, deep link" --> DB[(Jobs DB: evidence)]
-  classDef new stroke:#f60,stroke-width:3px
-  class TL,OS,DB new
-```
+![Step 2 · DD2 Read-only tools over observability data](diagrams/step-2.png)
 
 #### DD2 · Small, cited answers from huge data
 
@@ -154,17 +130,7 @@ flowchart LR
 
 ### Step 3 · DD3 Memory of past incidents and responder feedback
 
-```mermaid
-flowchart LR
-  W[Workers] -- "similar incidents: service neighborhood + vector" --> PI[(Jobs DB: past incidents, feedback)]
-  W -- "runbook from alert link, else search" --> RB[Runbook wiki via enterprise search]
-  TK[Incident ticket] -- "right / wrong, helpful" --> API[Investigation API]
-  API --> PI
-  IS[Incident service] -- "closed: root cause, postmortem link" --> IX[Indexer job]
-  IX -- "confirmed root causes only" --> PI
-  classDef new stroke:#f60,stroke-width:3px
-  class PI,API,IX new
-```
+![Step 3 · DD3 Memory of past incidents and responder feedback](diagrams/step-3.png)
 
 #### DD3 · Last month's root cause, today's first hypothesis
 
@@ -188,17 +154,7 @@ flowchart LR
 
 ### Step 4 · DD4 Mitigations, untrusted content and evaluation
 
-```mermaid
-flowchart LR
-  W[Workers: no write credentials] -- "proposal with deploy id from deploy log" --> DB[(Jobs DB: proposals)]
-  DB -- "approve button in ticket" --> TK[Incident ticket]
-  TK -- "on-call clicks approve" --> API[Investigation API: check state and precondition]
-  API -- "rollback as approver, key = proposal_id" --> DT[Existing deploy, config, flag tools]
-  OS[(Object store: recorded tool results)] --> EH[Eval harness: replay past incidents]
-  PI[(Past incidents with confirmed root causes)] --> EH
-  classDef new stroke:#f60,stroke-width:3px
-  class DB,API,EH new
-```
+![Step 4 · DD4 Mitigations, untrusted content and evaluation](diagrams/step-4.png)
 
 #### DD4 · It proposes, a human approves, the deploy tool acts
 

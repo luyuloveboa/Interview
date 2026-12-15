@@ -1,0 +1,8 @@
+flowchart LR
+C[Customer] -- "search, browse, cart, checkout" --> API[API: one service]
+API -- "SQL for pages and search" --> DB[(Postgres: catalog, inventory, carts, orders)]
+API -- "charge the card" --> Pay[Payment provider]
+API -- "publish after commit" --> T[Topic / SNS]
+T --> Q1[Fulfilment queue] --> Ful[Fulfilment]
+classDef ext fill:#fff,stroke:#8c8c8c
+class C,Pay ext

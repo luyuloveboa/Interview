@@ -2,9 +2,11 @@
 
 **Company tags:** `Anthropic` `OpenAI`
 
+PDF: [trip-booking-agent.pdf](trip-booking-agent.pdf)
+
 > Part 2 · Design: a planner LLM with read-only search tools builds quotes whose items and total come from offer data, not model text; only the user's tap on an exact, unexpired quote (or on an opt-in rebook rule) creates a booking; deterministic booking workers run it as a saga in the SQL database we already have, re-price, authorize, hold, book and ticket, then capture, each provider call recorded before and after under an idempotency key derived from booking id and step, so a restart looks the call up by its key and never pays twice; searches are cached for minutes behind handles, and price watches and schedule changes run as scheduled rows that wake the LLM only when something changed
 
-Diagrams are Mermaid. Orange = new or changed in that step. Related: [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (generic event log, tool gateway and approvals for any agent), [Durable Answer Agent](../../system-design/durable-answer-agent/README.md) (the SQL table as queue, fenced leases and replay that this design reuses), [Support Resolution Agent](../support-resolution-agent/README.md) (refunds and account changes as gated writes) and [LLM API Gateway](../../system-design/llm-api-gateway/README.md) (model routing and quotas). This design focuses on what differs: side effects that move money across several outside partners, an approval bound to an exact price that goes stale in minutes, and follow-up work that lasts weeks after the chat ends.
+Related: [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (generic event log, tool gateway and approvals for any agent), [Durable Answer Agent](../../system-design/durable-answer-agent/README.md) (the SQL table as queue, fenced leases and replay that this design reuses), [Support Resolution Agent](../support-resolution-agent/README.md) (refunds and account changes as gated writes) and [LLM API Gateway](../../system-design/llm-api-gateway/README.md) (model routing and quotas). This design focuses on what differs: side effects that move money across several outside partners, an approval bound to an exact price that goes stale in minutes, and follow-up work that lasts weeks after the chat ends.
 
 ## Part 1 · Requirements, API and data model
 
@@ -47,16 +49,11 @@ Below the line: ranking quality, loyalty programs, split payments, visa rules, f
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  U[User] -- "chat" --> CS[Chat server: LLM loop with every tool]
-  CS -- "LLM calls" --> LLM[LLM provider]
-  CS -- "search, book, cancel" --> P[Partner APIs: airlines, hotels]
-  CS -- "charge card" --> PSP[Payment provider]
-  CS -- "save chat" --> DB[(SQL DB)]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -81,19 +78,7 @@ flowchart LR
 
 ### Step 1 · DD1 Plan, then confirm an exact quote
 
-```mermaid
-flowchart LR
-  U[User] -- "chat" --> PL[Planner: LLM loop, read tools only]:::new
-  PL -- "search" --> P[Partner APIs]
-  PL -- "propose_itinerary with offer handles" --> QS[Quote builder: total from offer data, 15 min expiry]:::new
-  QS -- "quote row" --> DB[(SQL DB: chats, quotes, bookings)]
-  U -- "tap Approve: quote_id + hash" --> BA[Booking API: checks quote, creates booking]:::new
-  BA -- "booking row" --> DB
-  BW[Booking workers: only holders of write credentials]:::new -- "book, pay" --> P
-  BW -- "authorize, capture" --> PSP[Payment provider]
-  classDef new stroke:#f60,stroke-width:3px
-  class PL,QS,BA,BW new
-```
+![Step 1 · DD1 Plan, then confirm an exact quote](diagrams/step-1.png)
 
 #### DD1 · The model proposes, only the user's tap on an exact quote books
 
@@ -119,19 +104,7 @@ flowchart LR
 
 ### Step 2 · DD2 Booking as a saga that never charges twice
 
-```mermaid
-flowchart LR
-  BA[Booking API] -- "insert booking: queued" --> DB[(SQL DB: bookings, booking_steps)]:::new
-  BW[Booking workers: lease, replay steps, run next]:::new -- "SKIP LOCKED claim, fenced step writes" --> DB
-  BW -- "authorize, capture, void with key" --> PSP[Payment provider]
-  BW -- "hold, ticket, void with key" --> AIR[Flight partner]
-  BW -- "book, cancel with key" --> HOT[Hotel partner]
-  RC[Reconciler job: hourly and nightly]:::new -- "compare charges and orders to bookings" --> DB
-  RC --> PSP
-  RC --> AIR
-  classDef new stroke:#f60,stroke-width:3px
-  class DB,BW,RC new
-```
+![Step 2 · DD2 Booking as a saga that never charges twice](diagrams/step-2.png)
 
 #### DD2 · Look up by key before you retry
 
@@ -157,17 +130,7 @@ flowchart LR
 
 ### Step 3 · DD3 Flaky partners, stale prices, small contexts
 
-```mermaid
-flowchart LR
-  PL[Planner] -- "search, filter_results by handle" --> SL[Search layer: normalize, single-flight, fan out, 4 s per partner]:::new
-  SL -- "hit or store, 5 to 15 min TTL" --> RD[(Redis cache: results by handle)]:::new
-  SL -- "parallel calls, breaker per partner" --> P[Partner APIs]
-  SL -- "top 10 rows + handle" --> PL
-  BW[Booking workers] -- "reprice before any hold" --> P
-  BW -- "price went up: supersede quote" --> PL
-  classDef new stroke:#f60,stroke-width:3px
-  class SL,RD,BW new
-```
+![Step 3 · DD3 Flaky partners, stale prices, small contexts](diagrams/step-3.png)
 
 #### DD3 · Cache the search, never the price you charge
 
@@ -190,18 +153,7 @@ flowchart LR
 
 ### Step 4 · DD4 Follow-ups as scheduled rows, not a live agent
 
-```mermaid
-flowchart LR
-  BW[Booking workers] -- "on done: insert watches" --> DB[(SQL DB: watches, trip events)]:::new
-  SCH[Watch workers: claim due rows]:::new -- "SKIP LOCKED where next_check_at past" --> DB
-  SCH -- "reprice" --> SL[Search layer + cache]
-  PW[Partner webhooks]:::new -- "insert trip event, dedupe by event id" --> DB
-  SCH -- "worthwhile change: wake a planner turn" --> PL[Planner: change quote]
-  PL -- "notify with Approve card" --> U[User: push or email]
-  U -- "tap Approve via Booking API" --> BW
-  classDef new stroke:#f60,stroke-width:3px
-  class DB,SCH,PW new
-```
+![Step 4 · DD4 Follow-ups as scheduled rows, not a live agent](diagrams/step-4.png)
 
 #### DD4 · Weeks of watching, no LLM until something changes
 

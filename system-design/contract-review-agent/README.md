@@ -2,9 +2,11 @@
 
 **Company tags:** `Harvey`
 
+PDF: [contract-review-agent.pdf](contract-review-agent.pdf)
+
 > Part 2 · Design: the contract is parsed once into numbered clauses with exact offsets; each playbook rule becomes its own small task that sees only the clauses retrieved for it, so 50 rules run in parallel for under \~$1; the model answers in a fixed JSON shape whose quotes must match the contract exactly, every edit is anchored to a checked span and re-checked against its rule, and nothing changes the document until a lawyer accepts it; a lawyer-labelled golden set measures each stage and gates every prompt, model or retrieval change
 
-Diagrams are Mermaid. Orange = new or changed in that step. Related: hybrid retrieval and citation checks as in [RAG Document Q&A](../rag-document-qa/README.md), leased tasks as in [Batch Inference](../ai-batch-inference/README.md), per-tenant token quotas as in [LLM API Gateway](../llm-api-gateway/README.md), and the eval harness as in [Model Evaluation Platform](../ai-model-evaluation/README.md). This design focuses on what differs: many rules over one long document, edits a lawyer can trust, and measuring each step.
+Related: hybrid retrieval and citation checks as in [RAG Document Q&A](../rag-document-qa/README.md), leased tasks as in [Batch Inference](../ai-batch-inference/README.md), per-tenant token quotas as in [LLM API Gateway](../llm-api-gateway/README.md), and the eval harness as in [Model Evaluation Platform](../ai-model-evaluation/README.md). This design focuses on what differs: many rules over one long document, edits a lawyer can trust, and measuring each step.
 
 ## Part 1 · Requirements, API and data model
 
@@ -46,18 +48,11 @@ Below the line: negotiating with the counterparty, drafting contracts from scrat
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  LW[Lawyer UI] -- "upload, start review" --> API[API servers]
-  API --> DB[(Relational DB: contracts, playbooks, reviews)]
-  API --> OS[(Object store: files)]
-  API --> W[Review worker]
-  W -- "whole contract + all 50 rules, one prompt" --> LLM[Large model]
-  W -- "notes + rewritten contract" --> DB
-  LW -- "view diff, accept or reject hunks" --> API
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -81,18 +76,7 @@ flowchart LR
 
 ### Step 1 · DD1 Many rules over a long contract
 
-```mermaid
-flowchart LR
-  API[API servers] --> PAR[Parser: clauses with ids, offsets, headings]:::new
-  PAR -- "embed each clause once" --> EMB[Embedding model]:::new
-  PAR --> DB[(Relational DB: clauses, 50 rule tasks per review, result cache table)]:::new
-  DB --> W[Rule workers: lease a task, pick candidate clauses in memory]:::new
-  W -- "rule + about 2k tokens of clauses" --> GW[Model gateway: per-firm token quota]:::new
-  W -- "only if verdict is missing: whole contract, small model" --> GW
-  W -- "findings" --> DB
-  classDef new stroke:#f60,stroke-width:3px
-  class PAR,EMB,DB,W,GW new
-```
+![Step 1 · DD1 Many rules over a long contract](diagrams/step-1.png)
 
 #### DD1 · One small, focused call per rule, all in parallel
 
@@ -117,20 +101,7 @@ flowchart LR
 
 ### Step 2 · DD2 Safe, traceable redlines
 
-```mermaid
-flowchart LR
-  W[Rule workers] -- "JSON: verdict, quotes, edits" --> VAL[Validator: schema, exact quotes, offsets]:::new
-  VAL -- "invalid: retry once with the error" --> W
-  VAL -- "re-check the rule with the edit applied" --> GW[Model gateway]
-  VAL --> DB[(Relational DB: findings, anchored edits)]:::new
-  LW[Lawyer UI] -- "accept, reject or modify each edit" --> API[API servers]
-  API --> DB
-  API -- "append every step" --> AUD[(Audit log: append-only)]:::new
-  API -- "export" --> EXP[Exporter: accepted edits as tracked changes]:::new
-  EXP --> OS[(Object store: files)]
-  classDef new stroke:#f60,stroke-width:3px
-  class VAL,DB,AUD,EXP new
-```
+![Step 2 · DD2 Safe, traceable redlines](diagrams/step-2.png)
 
 #### DD2 · Every edit points at checked text, and only a lawyer applies it
 
@@ -156,18 +127,7 @@ flowchart LR
 
 ### Step 3 · DD3 Evaluate each component
 
-```mermaid
-flowchart LR
-  CHG[Change: prompt, model, retrieval or rule] --> RUN[Eval runner: same pipeline, pinned versions]:::new
-  GOLD[(Golden set: 300 contracts, 15k lawyer labels)]:::new --> RUN
-  RUN --> GR[Graders: retrieval recall, verdict precision and recall, citations, redline judge]:::new
-  GR --> GATE[Gate: paired compare with production, per rule]:::new
-  GATE -- "pass" --> PROD[Production config]
-  PROD -- "lawyer decisions + reasons" --> FB[Feedback queue: a second lawyer confirms]:::new
-  FB --> GOLD
-  classDef new stroke:#f60,stroke-width:3px
-  class RUN,GOLD,GR,GATE,FB new
-```
+![Step 3 · DD3 Evaluate each component](diagrams/step-3.png)
 
 #### DD3 · Measure each stage on a golden set, and gate every change
 

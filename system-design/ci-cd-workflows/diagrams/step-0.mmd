@@ -1,0 +1,12 @@
+flowchart LR
+CH[Code host: repos, PRs] -- "webhook: push, PR" --> API[API servers: plan run, move DAG]
+API -- "read YAML at sha" --> CH
+API --> PG[(Postgres: runs, jobs, secrets)]
+API -- "ready jobs" --> Q[(One FIFO queue)]
+Q --> RN[Runner machines: containers, long-lived]
+RN -- "logs at end, artifacts" --> OBJ[(Object store)]
+RN -- "job done" --> API
+US[User] -- "runs, logs" --> API
+classDef new stroke:#f60,stroke-width:3px
+classDef ext fill:#fff,stroke:#8c8c8c
+class CH,US ext

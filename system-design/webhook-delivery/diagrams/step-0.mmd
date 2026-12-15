@@ -1,0 +1,9 @@
+flowchart LR
+SVC[Internal services: payments etc] -- "POST /events" --> API[Webhook API]
+API --> PG[(Postgres: endpoints, events, deliveries)]
+DSP[Dispatchers] -- "poll due deliveries" --> PG
+DSP -- "HTTP POST, retry every 5 min" --> EP[Customer endpoints]
+CU[Customer dashboard] -- "endpoints, delivery log, replay" --> API
+classDef new stroke:#f60,stroke-width:3px
+classDef ext fill:#fff,stroke:#8c8c8c
+class EP,CU ext

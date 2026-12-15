@@ -1,0 +1,14 @@
+flowchart LR
+CAR[Car logger: 64 MB chunks, sha256, event markers] -- "swap drive, minutes" --> RACK[Depot upload rack: drives stay docked]
+RACK -- "manifest: which chunks missing?" --> ING[Ingest service: bitmap, events first]
+ING -- "received bitmap per log" --> DB[(Relational DB: logs, received bitmaps)]
+RACK -- "PUT chunk + sha256" --> OS[(Object store: one object per chunk)]
+OS -- "write event: hash matched" --> ING
+ING -- "all bits set: wipe drive" --> RACK
+OS --> GP[Nightly script on GPU boxes: one log at a time]
+GP -- "detections, scenarios" --> DB
+ENG[Engineer] -- "SQL" --> DB
+classDef new stroke:#f60,stroke-width:3px
+class CAR,RACK,ING,DB,OS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class ENG ext

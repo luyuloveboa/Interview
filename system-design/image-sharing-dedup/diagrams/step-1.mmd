@@ -1,0 +1,16 @@
+flowchart LR
+CL[Client app] -- "POST /uploads, complete" --> API[API servers: presign, complete, check by image]
+CL -- "PUT parts, presigned, resumable" --> STG[(Staging bucket: staging/upload_id)]
+API -- "job keyed by upload_id" --> Q[Processing queue]
+Q --> W[Workers: validate, strip metadata, SHA-256]
+W -- "read canonical bytes" --> STG
+W -- "hash to blob, add ref" --> BDB[(Blob DB: by hash, refcount, refs)]
+W -- "new content only" --> OS[(Object store: blobs/blob_id)]
+W -- "image to blob_id, ready" --> DB[(SQL database: images by owner, EXIF)]
+API --> DB
+V[Viewer] -- "GET /images/image_id" --> API
+API -- "resize on every read" --> OS
+classDef new stroke:#f60,stroke-width:3px
+class API,STG,Q,W,BDB,OS,DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,V ext

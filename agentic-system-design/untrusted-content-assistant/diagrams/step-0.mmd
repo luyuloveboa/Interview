@@ -1,0 +1,8 @@
+flowchart LR
+U[User app] -- "chat request" --> AG[Agent: one model, all tools]
+MH[New mail hook] -- "triage each mail" --> AG
+AG -- "LLM calls" --> LLM[LLM]
+AG -- "read and write with the user's OAuth token" --> CN[Mail, calendar, docs APIs]
+AG -- "fetch any URL" --> WEB[Web pages]
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,CN,WEB ext

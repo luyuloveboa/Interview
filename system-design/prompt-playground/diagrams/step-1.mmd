@@ -1,0 +1,11 @@
+flowchart LR
+FE[Browser SPA: editor, IndexedDB draft copy] -- "save draft every 1 s, CAS" --> API[API servers: draft check, commit txn]
+API -- "draft row, versions, blobs" --> PG[(Postgres: drafts, versions, blobs, share links)]
+FE -- "Run or Save: manifest of hashes" --> API
+API -- "stream" --> GW[LLM gateway: org limits, metering]
+GW --> M[Model APIs]
+V[Viewer with share token] -- "read-only, fork" --> API
+classDef new stroke:#f60,stroke-width:3px
+class FE,API,PG new
+classDef ext fill:#fff,stroke:#8c8c8c
+class FE,M,V ext

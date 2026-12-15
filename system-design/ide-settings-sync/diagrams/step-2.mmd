@@ -1,0 +1,10 @@
+flowchart LR
+ED[Editors: per-key edits in disk outbox, hlc] -- "POST /sync batch, pull after vector" --> API[Settings API: higher hlc per key, schema renames]
+AD[Team admin console: online only] -- "publish with base_seq per key" --> API
+API -- "lock user row, compare hlc, seq + 1" --> PG[(Postgres: + hlc per key, tombstones 90 days)]
+DIR[Org directory: SSO provisioning] -- "join, leave, role events" --> API
+MIG[Backfill job: old key names] -- "same write path" --> API
+classDef new stroke:#f60,stroke-width:3px
+class ED,API,AD,PG,MIG new
+classDef ext fill:#fff,stroke:#8c8c8c
+class ED,DIR ext

@@ -2,9 +2,11 @@
 
 **Company tags:** `Anduril`
 
+PDF: [orbit-catalog.pdf](orbit-catalog.pdf)
+
 > Part 2 · Design: each site gateway groups measurements into tracklets with a GPS time tag and an id fixed at the site, journals them for 14 days and uploads them in batches, newest first, to an ingest API that inserts if absent and then acks, so a flaky link only delays data; association workers propagate the whole catalog once per observed minute, gate the few nearby candidates with their covariance, and leave ambiguous or unmatched tracklets to a single linker that forms new objects; a match marks its object dirty, and a fitter re-fits the object from every tracklet in its window under a version check, so late and duplicate tracklets are harmless; every orbit commit gets a gap-free catalog sequence that feeds a change feed and 10-minute immutable snapshots, and a tasker re-plans 6 hours of sensor time every 15 minutes from the latest snapshot, highest uncertainty first
 
-Diagrams are Mermaid. Orange = new or changed in that step. Low-frequency question: reported once (Jan 2026, senior ground software role at a defense technology company); keep orbit physics as library calls and spend the time on the distributed system. Uploading only what the center is missing works as in [Sensor Data Pipeline](../sensor-data-pipeline/README.md); recomputing from the stored set so duplicates and late inputs are harmless as in [Courier Pay](../courier-payouts/README.md); leased work rows claimed with SKIP LOCKED as in [Webhook Delivery](../webhook-delivery/README.md); a desired plan version per device and the version it reported as in [Smart Grid Device Control](../smart-grid/README.md). This design focuses on what differs: sites that vanish for days, time tags that the physics trusts blindly, and one object's orbit built from observations that arrive in any order.
+Low-frequency question: reported once (Jan 2026, senior ground software role at a defense technology company); keep orbit physics as library calls and spend the time on the distributed system. Uploading only what the center is missing works as in [Sensor Data Pipeline](../sensor-data-pipeline/README.md); recomputing from the stored set so duplicates and late inputs are harmless as in [Courier Pay](../courier-payouts/README.md); leased work rows claimed with SKIP LOCKED as in [Webhook Delivery](../webhook-delivery/README.md); a desired plan version per device and the version it reported as in [Smart Grid Device Control](../smart-grid/README.md). This design focuses on what differs: sites that vanish for days, time tags that the physics trusts blindly, and one object's orbit built from observations that arrive in any order.
 
 ## Part 1 · Requirements, API and data model
 
@@ -48,17 +50,11 @@ Below the line: signal processing at the sensor (raw data stays at the site), th
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  SEN[Sensors at sites] -- "observations, live" --> ING[Ingest API]
-  ING --> PG[(Postgres: observations, catalog)]
-  PROC[Processor: nearest predicted object, update orbit] --> PG
-  TSK[Tasker: daily plan] -- "plans" --> SEN
-  USR[Operators, screening] -- "GET objects" --> API[Catalog API]
-  API --> PG
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -82,16 +78,7 @@ flowchart LR
 
 ### Step 1 · DD1 Ingest from intermittently connected sites
 
-```mermaid
-flowchart LR
-  SEN[Sensors] -- "measurements, GPS time" --> GW[Site gateway: tracklets, journal 14 days]:::new
-  GW -- "batches over mTLS, newest lane first" --> ING[Ingest API: insert if absent, then ack]:::new
-  ING -- "acked ids" --> GW
-  ING --> PG[(Postgres: tracklets, sensors)]
-  CAL[Calibration job: bias from reference satellites]:::new --> PG
-  classDef new stroke:#f60,stroke-width:3px
-  class GW,ING,CAL new
-```
+![Step 1 · DD1 Ingest from intermittently connected sites](diagrams/step-1.png)
 
 #### DD1 · A flaky link only delays data, and a bad clock is caught
 
@@ -116,16 +103,7 @@ flowchart LR
 
 ### Step 2 · DD2 Association and orbit updates keyed by object
 
-```mermaid
-flowchart LR
-  ING[Ingest API] -- "state new" --> PG[(Postgres: tracklets, objects, fit queue, orbit history)]:::new
-  AW[Association workers: catalog in memory, sieve, gate]:::new -- "claim new, commit match + dirty row" --> PG
-  PG -- "change feed by catalog_seq" --> AW
-  FW[Orbit fitters: claim dirty object, re-fit window]:::new -- "orbit with version check" --> PG
-  LK[UCT linker, single: new objects, maneuvers]:::new -- "uct to associated" --> PG
-  classDef new stroke:#f60,stroke-width:3px
-  class PG,AW,FW,LK new
-```
+![Step 2 · DD2 Association and orbit updates keyed by object](diagrams/step-2.png)
 
 #### DD2 · Arrival order, duplicates and lateness don't change an orbit
 
@@ -152,20 +130,7 @@ flowchart LR
 
 ### Step 3 · DD3 Sensor tasking loop and versioned catalog reads
 
-```mermaid
-flowchart LR
-  PG[(Postgres: objects, orbit history, tasks)] --> SB[Snapshot builder, every 10 min]:::new
-  SB --> OS[(Object store: snapshots + deltas)]:::new
-  OS --> TSK[Tasker, every 15 min: uncertainty, greedy plan]:::new
-  TSK -- "plan per sensor, plan_version" --> PG
-  GW[Site gateways] -- "fetch plan, ack version, task results" --> ING[Ingest API]
-  ING --> PG
-  USR[Screening, operators] -- "pin snapshot" --> OS
-  USR -- "objects, as_of, ephemeris, changes" --> API[Catalog API, stateless]:::new
-  API -- "read replica" --> PG
-  classDef new stroke:#f60,stroke-width:3px
-  class SB,OS,TSK,API new
-```
+![Step 3 · DD3 Sensor tasking loop and versioned catalog reads](diagrams/step-3.png)
 
 #### DD3 · Uncertainty drives tasking, and every reader sees one catalog version
 

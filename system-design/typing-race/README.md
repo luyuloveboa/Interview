@@ -2,9 +2,11 @@
 
 **Company tags:** `OpenAI`
 
+PDF: [typing-race.pdf](typing-race.pdf)
+
 > Part 2 · Design: one game server owns each race; clients send keystroke batches, the server checks them and broadcasts positions; finish order comes from checked client timestamps; after a crash the race is rebuilt from the clients' own keystroke logs
 
-Diagrams are Mermaid (GitHub renders them). Orange = new or changed in that step. Matchmaking queues, picking one server per game and leaderboards work the same way as in [Online Chess](../online-chess/README.md) (DD1, DD2, DD5); this design focuses on what differs: many small updates per second, fair timing, and recovering a race that can't pause.
+Matchmaking queues, picking one server per game and leaderboards work the same way as in [Online Chess](../online-chess/README.md) (DD1, DD2, DD5); this design focuses on what differs: many small updates per second, fair timing, and recovering a race that can't pause.
 
 ## Part 1 · Requirements, API and data model
 
@@ -42,14 +44,11 @@ Below the line: chat, ratings, spectators, detailed anti-bot systems
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  CL[Clients] -- "POST progress every 1 s" --> API[API servers]
-  CL -- "GET race state every 1 s" --> API
-  API --> PG[(Postgres: races, progress, results)]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -73,16 +72,7 @@ flowchart LR
 
 ### Step 1 · DD1 Live progress: one game server per race
 
-```mermaid
-flowchart LR
-  CL[Clients] -- "join" --> MM[Matchmaker]:::new
-  MM -- "race_id → server" --> RD[(Redis: race metadata, room registry)]:::new
-  CL -- "WebSocket: keystroke batches" --> GS[Game server owns the race]:::new
-  GS -- "positions, 10 / s" --> CL
-  GS -- "results, once" --> PG[(Postgres: results)]
-  classDef new stroke:#f60,stroke-width:3px
-  class MM,RD,GS new
-```
+![Step 1 · DD1 Live progress: one game server per race](diagrams/step-1.png)
 
 #### DD1 · Show every racer's position within 200 ms
 
@@ -105,14 +95,7 @@ flowchart LR
 
 ### Step 2 · DD2 Fair timing and cheating
 
-```mermaid
-flowchart LR
-  CL[Clients: clock sync, stamp keys with ms since start]:::new -- "WebSocket" --> GS[Game server: check text, timing, speed]:::new
-  GS -- "start_at in server time" --> CL
-  GS --> PG[(Postgres: results, flagged)]
-  classDef new stroke:#f60,stroke-width:3px
-  class CL,GS new
-```
+![Step 2 · DD2 Fair timing and cheating](diagrams/step-2.png)
 
 #### DD2 · Rank by when you typed, not when your packets arrived
 
@@ -138,17 +121,7 @@ flowchart LR
 
 ### Step 3 · DD3 Fault tolerance: reconnects and server crashes
 
-```mermaid
-flowchart LR
-  CL[Clients: keep full keystroke log, keep typing offline]:::new -- "WebSocket" --> GS[Game server]
-  GS -. heartbeat .-> MM[Matchmaker: reassign races, epoch + 1]:::new
-  MM --> RD[(Redis: race metadata, server, epoch)]
-  CL -- "reconnect: resume with full log" --> GS2[Another game server]:::new
-  GS2 -- "load metadata" --> RD
-  GS2 --> PG[(Postgres: results, idempotent)]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class CL,MM,GS2,PG new
-```
+![Step 3 · DD3 Fault tolerance: reconnects and server crashes](diagrams/step-3.png)
 
 #### DD3 · A race can't pause, so rebuild it from the clients
 

@@ -1,0 +1,28 @@
+flowchart LR
+CAR[Car logger: 64 MB chunks, sha256, event markers] -- "swap drive, minutes" --> RACK[Depot upload rack: drives stay docked]
+RACK -- "manifest: which chunks missing?" --> ING[Ingest service: bitmap, events first]
+ING -- "bitmaps; segment tasks, events flagged" --> DB[(Relational DB: tasks, dataset versions, pins)]
+RACK -- "PUT chunk + sha256" --> OS[(Object store: raw hot or cold, labels, manifests)]
+OS -- "write event: hash matched" --> ING
+ING -- "all bits set: wipe drive" --> RACK
+DB -- "lease, flagged first" --> GPU[GPU workers: decode + perception, 1,000 GPUs]
+DB -- "lease" --> CPU[CPU workers: index, mine, publish, sweeper]
+OS -- "segment byte range" --> GPU
+GPU -- "labels at version + attempt key" --> OS
+CPU -- "read labels, write outputs" --> OS
+CPU -- "commit rows every few minutes" --> TBL[(Columnar tables: segments, scenarios, by day + geo cell)]
+ENG[Engineer] -- "POST /reprocess" --> BF[Reprocess API: scoped backfill, promote on eval]
+BF -- "tasks at new version, low priority" --> DB
+ENG -- "time, polygon, tags, similar" --> QE[SQL query engine: newest promoted labels]
+QE --> TBL
+ENG -- "review clips, save dataset" --> DSS[Dataset service: viewer, pin, manifest + hash]
+DSS -- "segment list" --> QE
+DSS -- "version row, missing-label tasks" --> DB
+DSS -- "frozen manifest + hash" --> OS
+TR[Training job: pins name and version] -- "read manifest, check hash" --> OS
+LC[Nightly lifecycle job: unpinned raw over 90 days] -- "read pins" --> DB
+LC -- "move to cold" --> OS
+classDef new stroke:#f60,stroke-width:3px
+class DB,OS,TBL,QE,DSS,TR,LC new
+classDef ext fill:#fff,stroke:#8c8c8c
+class ENG ext

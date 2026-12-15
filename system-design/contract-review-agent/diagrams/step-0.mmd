@@ -1,0 +1,10 @@
+flowchart LR
+LW[Lawyer UI] -- "upload, start review" --> API[API servers]
+API --> DB[(Relational DB: contracts, playbooks, reviews)]
+API --> OS[(Object store: files)]
+API --> W[Review worker]
+W -- "whole contract + all 50 rules, one prompt" --> LLM[Large model]
+W -- "notes + rewritten contract" --> DB
+LW -- "view diff, accept or reject hunks" --> API
+classDef ext fill:#fff,stroke:#8c8c8c
+class LW ext

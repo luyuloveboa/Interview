@@ -1,0 +1,15 @@
+flowchart LR
+CU[Customer: chat, email, phone] --> CG[Channel gateway, ASR and TTS for phone]
+CG --> AG[Agent workers: hybrid retrieval, live check, account via tools]
+HC[Tenant help center: policy docs] -- "webhook or 15 min poll" --> DB[(Postgres: conversations, doc_version, reindex jobs)]
+IW[Index workers: chunk, embed, set live] -- "claim jobs, SKIP LOCKED" --> DB
+IW -- "write version chunks" --> SI[(Search index: BM25 + vectors, tenant filter)]
+AG -- "hybrid query, rerank" --> SI
+AG -- "check hits are live" --> DB
+AG -- "account reads, tenant admin credentials" --> TA[Tenant account APIs]
+AG -- "model says escalate" --> HD[Tenant helpdesk, human agents]
+AG -- "LLM calls" --> LLM[LLM provider]
+classDef new stroke:#f60,stroke-width:3px
+class AG,DB,IW,SI new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CU,HC,TA,HD,LLM ext

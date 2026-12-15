@@ -1,0 +1,7 @@
+flowchart LR
+C[Callers: payments, refunds, payouts] -- "POST /transactions" --> API[Ledger API]
+API -- "insert entries, update balance columns" --> PG[(Postgres: accounts, balances, entries)]
+D[Merchant dashboard] -- "balance, entries" --> API
+FIN[Finance: compare totals with processor report] --> PG
+classDef ext fill:#fff,stroke:#8c8c8c
+class FIN ext

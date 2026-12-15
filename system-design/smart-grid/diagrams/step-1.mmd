@@ -1,0 +1,19 @@
+flowchart LR
+DV[Devices] -- "MQTT telemetry, own cert" --> BR[MQTT brokers: about 100 x 100k conns]
+DV -- "GET /commands every 60 s" --> API[API servers]
+BR -- "by device_id" --> KF[(Kafka: raw telemetry)]
+KF --> SP[Stream processor: 10 s rollups, 2 s watermark]
+SP -- "latest values, rollups" --> RD[(Redis: latest value per device, rollups)]
+SP -- "history" --> TS[(Time-series DB: rollups)]
+KF -- "raw Parquet, 30 days" --> OB[(Object store: raw Parquet)]
+BJ[Hourly batch job: recompute late data] -- "read raw" --> OB
+BJ -- "fixed rollups" --> TS
+US[Homeowner / operator] --> API
+API -- "live view" --> RD
+API -- "history" --> TS
+API -- "WebSocket live usage" --> US
+API --> PG[(Postgres: devices, commands)]
+classDef new stroke:#f60,stroke-width:3px
+class BR,KF,SP,RD,TS,OB,BJ,PG new
+classDef ext fill:#fff,stroke:#8c8c8c
+class DV,US ext

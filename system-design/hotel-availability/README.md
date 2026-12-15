@@ -2,9 +2,11 @@
 
 **Company tags:** `Ramp`
 
+PDF: [hotel-availability.pdf](hotel-availability.pdf)
+
 > Part 2 · Design: inventory is one row per (hotel, room type, night), sharded by hotel, so a stay of any length is a single-shard transaction that locks its nights in order and moves rooms into a 10-minute hold; search and hotel pages read an in-memory availability index that every search node holds whole, fed by change data capture a second or two behind; holds and confirms always re-check the database, so a stale index can show a room that is gone but can never sell it; partners push absolute room counts, and we subtract our own sales until the partner's count shows them, so a stale push can't undo a sale; a weekly resync and a daily reservation check catch drift
 
-Diagrams are Mermaid. Orange = new or changed in that step. Hold, then confirm, with a conditional update and an expiry works as in [Ticketmaster](../ticketmaster/README.md); authorize, capture and void with idempotency keys as in [Payment](../payment/README.md); retries for partners that only take bookings by message as in [Webhook Delivery](../webhook-delivery/README.md). This design focuses on what differs: a hotel sells counts of identical rooms per room type, not numbered seats; a booking spans several nights that must all succeed together; and the same rooms are sold on other channels, so our count is never the whole truth.
+Hold, then confirm, with a conditional update and an expiry works as in [Ticketmaster](../ticketmaster/README.md); authorize, capture and void with idempotency keys as in [Payment](../payment/README.md); retries for partners that only take bookings by message as in [Webhook Delivery](../webhook-delivery/README.md). This design focuses on what differs: a hotel sells counts of identical rooms per room type, not numbered seats; a booking spans several nights that must all succeed together; and the same rooms are sold on other channels, so our count is never the whole truth.
 
 ## Part 1 · Requirements, API and data model
 
@@ -46,15 +48,11 @@ Below the line: free-text and map search, ranking and personalization, rate plan
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  U[Users] -- "search, hotel page, book" --> API[Hotel API]
-  API -- "SQL: hotels in city JOIN nights" --> DB[(Postgres: hotels, inventory, bookings)]
-  API -- "charge card" --> PAY[Payment service]
-  CM[Partner channel managers] -- "push counts and rates" --> API
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -78,16 +76,7 @@ flowchart LR
 
 ### Step 1 · DD1 Inventory per night, atomic multi-night holds
 
-```mermaid
-flowchart LR
-  U[Users] -- "hold + Idempotency-Key, confirm" --> BK[Booking service]:::new
-  BK -- "one transaction: lock nights in order, held += rooms" --> DB[(Postgres, sharded by hotel_id: inventory, bookings)]:::new
-  BK -- "authorize, capture, void" --> PAY[Payment service]
-  SW[Hold sweeper, per shard]:::new -- "held past expires_at: expire, held -= rooms" --> DB
-  RC[Reconciler]:::new -- "paying over 15 min: fail, void, release; confirmed not captured: capture" --> DB
-  classDef new stroke:#f60,stroke-width:3px
-  class BK,DB,SW,RC new
-```
+![Step 1 · DD1 Inventory per night, atomic multi-night holds](diagrams/step-1.png)
 
 #### DD1 · No room is sold twice, and an abandoned checkout frees its rooms
 
@@ -113,17 +102,7 @@ flowchart LR
 
 ### Step 2 · DD2 Search at 10k/s: in-memory availability index
 
-```mermaid
-flowchart LR
-  U[Users] -- "search, hotel page" --> SN[Search nodes: whole index in memory]:::new
-  U -- "hold, confirm" --> BK[Booking service]
-  BK --> DB[(Postgres shards: inventory, bookings)]
-  DB -- "change data capture" --> K[Kafka: inventory changes, key = hotel_id]:::new
-  K -- "every node reads all partitions" --> SN
-  SN -- "snapshot + offsets every 15 min" --> OBJ[(Object store)]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class SN,K,OBJ new
-```
+![Step 2 · DD2 Search at 10k/s: in-memory availability index](diagrams/step-2.png)
 
 #### DD2 · Search reads a derived index; booking re-checks the database
 
@@ -148,17 +127,7 @@ flowchart LR
 
 ### Step 3 · DD3 Syncing with partners and reconciliation
 
-```mermaid
-flowchart LR
-  CM[Partner channel managers] -- "push counts, rates, as_of" --> ING[Partner ingest]:::new
-  ING -- "one transaction per push: newer as_of only, mark our sales reflected" --> DB[(Postgres shards: inventory, bookings)]
-  BK[Booking service] -- "reserve or cancel, key = booking_id" --> CM
-  RS[Resync and reservation check]:::new -- "full counts weekly, reservations daily" --> CM
-  RS --> ING
-  DB -- "change data capture" --> SN[Search nodes]
-  classDef new stroke:#f60,stroke-width:3px
-  class ING,RS,BK new
-```
+![Step 3 · DD3 Syncing with partners and reconciliation](diagrams/step-3.png)
 
 #### DD3 · Our counts follow the hotel's, and a stale push can't undo our sale
 

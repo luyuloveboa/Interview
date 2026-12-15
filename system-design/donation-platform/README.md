@@ -2,9 +2,11 @@
 
 **Company tags:** `DoorDash`
 
+PDF: [donation-platform.pdf](donation-platform.pdf)
+
 > Part 2 · Design: each donation is a row keyed by the donor's idempotency key, written before any charge, and that key is also the processor's idempotency key, so no retry can charge twice; the API accepts a donation in milliseconds and a queue feeds charge workers at the processor's rate, with jittered backoff and a circuit breaker; donations still unresolved after 12 tries are marked unknown and resolved by looking the charge up, never by charging blindly; an append-only ledger is reconciled daily against the processor's settlement report, and charities are paid from that ledger with idempotent transfers and a small reserve for chargebacks
 
-Diagrams are Mermaid. Orange = new or changed in that step. The charge state machine and processor recovery work as in [Payment](../payment/README.md), absorbing a spike as in [Flash Sale](../flash-sale/README.md), and retries with backoff as in [Webhook Delivery](../webhook-delivery/README.md); this design focuses on what differs: a three-day campaign whose peak is 5× the processor's limit, and paying out the money correctly at the end.
+The charge state machine and processor recovery work as in [Payment](../payment/README.md), absorbing a spike as in [Flash Sale](../flash-sale/README.md), and retries with backoff as in [Webhook Delivery](../webhook-delivery/README.md); this design focuses on what differs: a three-day campaign whose peak is 5× the processor's limit, and paying out the money correctly at the end.
 
 ## Part 1 · Requirements, API and data model
 
@@ -43,16 +45,11 @@ Below the line: recurring donations, tax receipts beyond the email, fraud scorin
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  D[Donor page] -- "POST /donations" --> API[API servers]
-  API -- "charge, wait for the answer" --> PSP[Payment processor]
-  API --> DB[(SQL DB: donations)]
-  TV[Site and TV total] -- "sum donations" --> API
-  SCR[Payout script] -- "sum per charity, bank transfer" --> PSP
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -76,18 +73,7 @@ flowchart LR
 
 ### Step 1 · DD1 Idempotency keys: no donor is charged twice
 
-```mermaid
-flowchart LR
-  D[Donor page] -- "POST + idempotency key" --> API[API servers]
-  API -- "1. insert row, state received" --> DB[(SQL DB: donations, PK = key)]:::new
-  API -- "2. charge, idempotency key = donation_id" --> PSP[Payment processor]
-  PSP -- "signed webhook" --> WH[Webhook handler]:::new
-  WH --> DB
-  SW[Status sweeper]:::new -- "received > 2 min: look up by reference" --> PSP
-  SW --> DB
-  classDef new stroke:#f60,stroke-width:3px
-  class DB,WH,SW new
-```
+![Step 1 · DD1 Idempotency keys: no donor is charged twice](diagrams/step-1.png)
 
 #### DD1 · One key from the donor's click to the processor's charge
 
@@ -113,22 +99,7 @@ flowchart LR
 
 ### Step 2 · DD2 Smooth the spike with a queue, retries and a resolver
 
-```mermaid
-flowchart LR
-  D[Donor page] -- "POST, 202 in ms" --> API[API servers]
-  API -- "insert received" --> DB[(SQL DB: 4 shards)]:::new
-  API -- "donation_id" --> Q[(Donation queue)]:::new
-  Q --> W[Charge workers: 2k/s cap, breaker]:::new
-  W -- "charge, key = donation_id" --> PSP[Payment processor]
-  W -- "retryable: back with delay" --> Q
-  W -- "after 12 tries: state unknown" --> DB
-  SW[Resolver: scan unknown, look up, then replay or close]:::new -- "rows in unknown" --> DB
-  SW -- "look up by reference" --> PSP
-  SW -- "replay, same key" --> Q
-  CDN[CDN: page and total, 2 s TTL]:::new --> TV[Site and TV total]
-  classDef new stroke:#f60,stroke-width:3px
-  class DB,Q,W,SW,CDN new
-```
+![Step 2 · DD2 Smooth the spike with a queue, retries and a resolver](diagrams/step-2.png)
 
 #### DD2 · Accept every donation now, charge at the rate the processor can take
 
@@ -153,17 +124,7 @@ flowchart LR
 
 ### Step 3 · DD3 Reconcile with the processor and pay charities correctly
 
-```mermaid
-flowchart LR
-  PSP[Payment processor] -- "daily settlement report" --> REC[Reconciler]:::new
-  REC -- "join by donation_id per shard" --> DB[(SQL DB: donations + ledger)]:::new
-  REC -- "mismatches" --> FIN[Finance review: exceptions]:::new
-  PAY[Payout service]:::new -- "balance per charity" --> DB
-  FIN -- "approve batch" --> PAY
-  PAY -- "bank transfer, key = payout_id" --> PSP
-  classDef new stroke:#f60,stroke-width:3px
-  class REC,DB,FIN,PAY new
-```
+![Step 3 · DD3 Reconcile with the processor and pay charities correctly](diagrams/step-3.png)
 
 #### DD3 · Every cent paid out is matched to the processor first
 

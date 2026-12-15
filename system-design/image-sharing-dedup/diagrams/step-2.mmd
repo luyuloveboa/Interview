@@ -1,0 +1,19 @@
+flowchart LR
+CL[Client app] -- "POST /uploads, complete" --> API[API servers: feed collapses near-dups]
+CL -- "PUT parts, presigned, resumable" --> STG[(Staging bucket: staging/upload_id)]
+API -- "job keyed by upload_id" --> Q[Processing queue]
+Q --> W[Workers: validate, strip, SHA-256 + phash]
+W -- "read canonical bytes" --> STG
+W -- "hash to blob, add ref" --> BDB[(Blob DB: by hash, refs, phash)]
+W -- "new content only" --> OS[(Object store: blobs/blob_id)]
+W -- "own library by band keys" --> DB[(SQL database: images + phash band indexes)]
+W -- "public images, 66 keys" --> NDX[(Public near-dup index: 2 x 32-bit bands)]
+W -- "match known-bad" --> MOD[(Known-bad list: moderation)]
+API --> DB
+API -- "made public or private" --> NDX
+V[Viewer] -- "GET /images/image_id" --> API
+API -- "resize on every read" --> OS
+classDef new stroke:#f60,stroke-width:3px
+class API,W,BDB,DB,NDX,MOD new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,V ext

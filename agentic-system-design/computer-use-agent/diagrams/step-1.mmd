@@ -1,0 +1,14 @@
+flowchart LR
+U[User app: task, live progress] -- "POST /sessions" --> API[API servers: create session, stream events]
+API -- "insert session: queued" --> DB[(Sessions DB: sessions, step log)]
+W[Agent workers: lease session, run loop] -- "SKIP LOCKED claim, append steps" --> DB
+W -- "lease VM in about 300 ms" --> SB[Code sandbox: warm VM pool + code tool]
+SB -- "restore from snapshot" --> VM[Session VM: browser + action daemon]
+W -- "observe, click, type with lease_epoch" --> VM
+W -- "screenshots, trees, files" --> OS[(Object store: blobs, 30-day retention)]
+W -- "screenshot + task" --> LLM[Vision LLM: via LLM gateway]
+VM -- "web traffic" --> WEB[Websites]
+classDef new stroke:#f60,stroke-width:3px
+class API,DB,W,SB,VM,OS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,WEB ext

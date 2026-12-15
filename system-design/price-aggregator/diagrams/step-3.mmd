@@ -1,0 +1,14 @@
+flowchart LR
+US[User] -- "search + checkout live price" --> SS[Search servers: refresh lock, rate limit per seller]
+SS -- "1 read all offers, 3 write answers" --> PC[(Price cache: ISBN to offers by seller)]
+SS -- "seller list, cached 1 min" --> DB[(SQL DB: sellers, orders with state + lease)]
+SS -- "2 only stale or missing sellers" --> SEL[Seller APIs]
+US -- "POST /orders + idempotency key" --> API[API servers: insert order, pending]
+API -- "insert, unique user + key" --> DB
+W[Order workers: claim with lease, look up on retry] -- "SKIP LOCKED claim every 100 ms" --> DB
+W -- "place, key = order_id" --> SEL
+W -- "authorize, capture, void" --> PSP[Payment provider]
+classDef new stroke:#f60,stroke-width:3px
+class DB,API,W,PSP new
+classDef ext fill:#fff,stroke:#8c8c8c
+class US,SEL,PSP ext

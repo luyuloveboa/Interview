@@ -1,0 +1,17 @@
+flowchart LR
+OP[Operator] --> CO[Coordinator]
+CO --> PG[(Distribution DB)]
+CO -- "budgets per link + priority" --> TR[Tracker per DC]
+S3[(Object store, DC 1)] -- "≤ 40 GB/s" --> DS1[DC seeds, DC 1]
+DS1 -- "≤ 20 GB/s per DC link" --> DS2[DC seeds, DC 2..4]
+DS1 --> RS[Rack seeds]
+DS2 --> RS
+RS --> LF[Leaves]
+TR -. "rate caps in announce reply" .-> AG[Agent rate limiter: token buckets, weighted per distribution, low-priority traffic class]:::new
+AG --- DS1
+AG --- RS
+AG --- LF
+classDef new stroke:#f60,stroke-width:3px
+class CO,TR,AG new
+classDef ext fill:#fff,stroke:#8c8c8c
+class OP ext

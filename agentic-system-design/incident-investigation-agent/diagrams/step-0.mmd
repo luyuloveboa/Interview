@@ -1,0 +1,9 @@
+flowchart LR
+AL[Alerting: fires alert webhooks] -- "webhook per alert" --> AG[Agent service: LLM loop in memory]
+AG -- "LLM calls" --> LLM[LLM gateway]
+AG -- "any query, shared admin" --> OB[Observability stores: metrics, logs, deploys, catalog]
+AG -- "rollback, on its own" --> DT[Deploy tool: rollback API]
+AG -- "post comment" --> TK[Incident ticket and channel: responders]
+classDef new stroke:#f60,stroke-width:3px
+classDef ext fill:#fff,stroke:#8c8c8c
+class TK ext

@@ -1,0 +1,19 @@
+flowchart LR
+SVC[Internal services: outbox + relay] -- "event_id, acks=all" --> EK[Kafka events topic: by account]
+EK --> FO[Fan-out: cached subscriptions]
+FO -- "registry change stream" --> PG[(Postgres registry: endpoints, subscriptions)]
+FO -- "event + delivery rows" --> LOG[(Cassandra: events, deliveries)]
+FO -- "one per endpoint" --> DK[Kafka deliveries topic: by endpoint]
+DK --> W[Delivery workers]
+W -- "POST, webhook-id = event_id" --> EP[Customer endpoints]
+W -- "result" --> LOG
+W -- "failed: jittered backoff" --> RS[(Retry store: Postgres, pending rows)]
+POL[Retry poller: per shard, every 1 s] -- "due rows, lease" --> RS
+POL -- "re-produce" --> DK
+CU[Customer dashboard] -- "endpoints, delivery log, replay" --> API[Webhook API]
+API --> PG
+API --> LOG
+classDef new stroke:#f60,stroke-width:3px
+class SVC,EK,FO,PG,LOG,DK,W,RS,POL,API new
+classDef ext fill:#fff,stroke:#8c8c8c
+class EP,CU ext

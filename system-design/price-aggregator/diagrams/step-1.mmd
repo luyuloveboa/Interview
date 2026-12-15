@@ -1,0 +1,13 @@
+flowchart LR
+US[User] -- "GET /search, SSE stream" --> SS[Search servers: async fan-out, seller adapters]
+SS -- "seller list, cached 1 min" --> DB[(SQL DB: sellers, orders)]
+SS -- "per-seller timeout, breaker, cap" --> SEL[Seller APIs]
+US -- "place order" --> API[API servers: orders]
+API -- "1 insert order, 2 publish" --> Q[Message queue]
+API --> DB
+Q --> W[Order workers]
+W -- "place order" --> SEL
+classDef new stroke:#f60,stroke-width:3px
+class SS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class US,SEL ext

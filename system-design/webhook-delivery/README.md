@@ -2,9 +2,11 @@
 
 **Company tags:** `OpenAI`
 
+PDF: [webhook-delivery.pdf](webhook-delivery.pdf)
+
 > Part 2 · Design: services publish events through an outbox into a log; fan-out writes one delivery per subscribed endpoint, keyed by endpoint so one worker owns each endpoint; failures wait in a small retry store with jittered exponential backoff up to 24 h; each endpoint gets its own in-flight window and circuit breaker, so a dead endpoint costs one probe, not thousands of timeouts; every attempt is signed with a timestamped HMAC and logged for 30 days so customers can inspect and replay
 
-Diagrams are Mermaid. Orange = new or changed in that step. The log, partitions keyed for order and consumer groups that commit offsets work as in [Distributed Message Queue](../distributed-message-queue/README.md); idempotency keys, error classes and per-provider circuit breakers come from [Notification System](../notification-system/README.md), where the "provider" was a handful of vendors. This design focuses on what differs: 2M endpoints we don't control, each of which can be slow or dead for a day.
+The log, partitions keyed for order and consumer groups that commit offsets work as in [Distributed Message Queue](../distributed-message-queue/README.md); idempotency keys, error classes and per-provider circuit breakers come from [Notification System](../notification-system/README.md), where the "provider" was a handful of vendors. This design focuses on what differs: 2M endpoints we don't control, each of which can be slow or dead for a day.
 
 ## Part 1 · Requirements, API and data model
 
@@ -44,16 +46,11 @@ Below the line: event schema versioning, filters beyond event type, payload tran
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  SVC[Internal services] -- "POST /events" --> API[Webhook API]
-  API --> PG[(Postgres: endpoints, events, deliveries)]
-  DSP[Dispatchers] -- "poll due deliveries" --> PG
-  DSP -- "HTTP POST, retry every 5 min" --> EP[Customer endpoints]
-  CU[Customer dashboard] -- "endpoints, delivery log, replay" --> API
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -77,21 +74,7 @@ flowchart LR
 
 ### Step 1 · DD1 At-least-once fan-out and 24 h retries
 
-```mermaid
-flowchart LR
-  SVC[Internal services + outbox]:::new -- "relay, event_id" --> EK[Kafka: events]:::new
-  EK --> FO[Fan-out]:::new
-  FO -- "subscriptions, cached" --> REG[(Postgres: endpoints)]
-  FO -- "event + delivery rows" --> LOG[(Cassandra: events, deliveries)]:::new
-  FO -- "key = endpoint_id" --> DK[Kafka: deliveries]:::new
-  DK --> W[Delivery workers]:::new
-  W -- "POST, webhook-id = event_id" --> EP[Customer endpoints]
-  W -- "failed: due_at = backoff" --> RS[(Postgres: retry store)]:::new
-  POL[Retry poller]:::new -- "due rows" --> RS
-  POL --> DK
-  classDef new stroke:#f60,stroke-width:3px
-  class SVC,EK,FO,LOG,DK,W,RS,POL new
-```
+![Step 1 · DD1 At-least-once fan-out and 24 h retries](diagrams/step-1.png)
 
 #### DD1 · Every event reaches every endpoint at least once, retried for 24 h
 
@@ -116,18 +99,7 @@ flowchart LR
 
 ### Step 2 · DD2 Per-endpoint isolation
 
-```mermaid
-flowchart LR
-  DK[Kafka: deliveries, key = endpoint_id] --> W[Delivery worker: queue, in-flight limit, breaker per endpoint]:::new
-  W -- "async HTTP, 2 s connect, 10 s response timeout" --> EP[Customer endpoints]
-  W -- "overflow or breaker open: park" --> RS[(Postgres: retry store + endpoint health)]:::new
-  POL[Retry poller: closed endpoints, one probe for open ones]:::new --> RS
-  POL --> DK
-  HM[Health monitor]:::new -- "failing 3 days: disable" --> REG[(Postgres: endpoints)]
-  HM -- "email the customer" --> NS[Notification system]
-  classDef new stroke:#f60,stroke-width:3px
-  class W,RS,POL,HM new
-```
+![Step 2 · DD2 Per-endpoint isolation](diagrams/step-2.png)
 
 #### DD2 · One slow or dead endpoint delays only itself
 
@@ -152,18 +124,7 @@ flowchart LR
 
 ### Step 3 · DD3 Signed requests, delivery log and replay
 
-```mermaid
-flowchart LR
-  W[Delivery workers: sign each attempt]:::new -- "id, timestamp, signature" --> EG[Egress proxies: fixed IPs, no private ranges]:::new
-  EG --> EP[Customer endpoints]
-  W -- "secret, cached, dropped on rotate" --> SEC[(Postgres: endpoint secrets, KMS-encrypted)]:::new
-  W -- "attempt: code, latency, response" --> LOG[(Cassandra: events, deliveries)]
-  CU[Customer dashboard + API] --> API[Webhook API: log, replay, rotate]:::new
-  API --> LOG
-  API -- "replay: pending rows, rate-capped" --> RS[(Postgres: retry store)]
-  classDef new stroke:#f60,stroke-width:3px
-  class W,EG,SEC,API new
-```
+![Step 3 · DD3 Signed requests, delivery log and replay](diagrams/step-3.png)
 
 #### DD3 · Receivers can trust each request, and customers can see and redo every delivery
 

@@ -1,0 +1,8 @@
+flowchart LR
+CL[Client] -- "classify rows, upload CSV" --> API[API servers]
+API -- "one row per call" --> EMB[Embedding model server: GPU]
+API -- "low confidence: free-text prompt" --> LLM[LLM provider]
+API -- "loop over the CSV in-process" --> DB[(SQL DB: projects, jobs, results)]
+CL -- "download results" --> API
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,LLM ext

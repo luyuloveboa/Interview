@@ -1,0 +1,8 @@
+flowchart LR
+COL[Tenant collectors] -- "POST /ingest" --> ING[Ingest API]
+ING -- "append" --> LS[(Log store: columnar, 30 days)]
+SCH[Scheduler: SQL rules every 15 min] -- "query" --> LS
+SCH -- "each alert + matching raw logs" --> LLM[LLM: summarize, set severity]
+LLM -- "alert" --> AQ[Analyst queue]
+classDef ext fill:#fff,stroke:#8c8c8c
+class COL ext

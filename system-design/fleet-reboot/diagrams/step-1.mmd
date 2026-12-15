@@ -1,0 +1,13 @@
+flowchart LR
+OP[Operator] -- "POST /rollouts: waves, limits" --> CTL[Rollout controller: waves, drain]
+CTL -- "task rows" --> DB[(SQL DB: rollouts, machine tasks)]
+PL[Planner: sliding window per cluster] -- "recount, admit under budgets" --> DB
+PL -- "in repair, reservations" --> INV[(Inventory: repair status, reservations)]
+GATE[Wave gate: over 3% failed pauses] -- "pause or next wave" --> PL
+CTL -- "cordon, drain with grace" --> SCH[Job scheduler]
+SCH -- "checkpoint, requeue" --> M[GPU machines]
+CTL -- "ssh install, reboot, ping" --> M
+classDef new stroke:#f60,stroke-width:3px
+class CTL,DB,PL,INV,GATE,SCH new
+classDef ext fill:#fff,stroke:#8c8c8c
+class OP ext

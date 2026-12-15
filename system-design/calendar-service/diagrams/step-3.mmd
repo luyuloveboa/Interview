@@ -1,0 +1,15 @@
+flowchart LR
+APP[Web and mobile apps] -- "views, edits, RSVP, free/busy" --> API[Calendar API: version checks on edit + RSVP]
+API -- "org to shard, cached" --> DIR[(Shard directory: org to shard)]
+API -- "one txn: event, attendees, outbox" --> PG[(Postgres shards x16: + time_version, outbox)]
+MAT[Materializer per shard: extend to 13 months] -- "series under 11 months" --> PG
+NOT[Notifier: 60 s quiet, pages of 1k] -- "read outbox, attendees" --> PG
+NOT -- "key = event, version, email" --> PUSH[Notification system: push, email, drops repeats]
+NOT -- "versioned update, at once" --> MIR[Mirror importer: newer origin_version only]
+MIR -- "mirror on other orgs' shards" --> PG
+CRON[Reminder cron, every minute] -- "scan upcoming events" --> PG
+CRON --> PUSH
+classDef new stroke:#f60,stroke-width:3px
+class API,PG,NOT,PUSH,MIR new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP ext

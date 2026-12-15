@@ -1,0 +1,14 @@
+flowchart LR
+CL[Client app] -- "write review, vote, list with cursor" --> API[API servers: + 1 s cache of first pages]
+API -- "vote row + delta, my votes" --> VS[(Postgres vote shards: by voter user_id)]
+API -- "write review, rebuild top 1,000" --> PG[(Postgres review shards: by restaurant, applied_seq)]
+AGG[Count aggregator: per vote shard, 1 s batches] -- "sum deltas into batch_seq" --> VS
+AGG -- "batch per review shard, skip if applied" --> PG
+AGG -- "new counts, set-if-newer" --> RC[(Redis: review rows + ranked snapshots, 5 min)]
+API -- "local miss, one rebuild lock per key" --> RC
+RWD[Monthly reward job: on vote shard replicas] -- "16 partial sums per author" --> VS
+RWD -- "payout, key author + month" --> PAY[Payment service]
+classDef new stroke:#f60,stroke-width:3px
+class API,VS,PG,AGG,RC,RWD new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,PAY ext

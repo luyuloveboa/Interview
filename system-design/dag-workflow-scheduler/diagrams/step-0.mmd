@@ -1,0 +1,8 @@
+flowchart LR
+U[Users: define and schedule] -- "workflows, schedules" --> API[API servers]
+API --> DB[(Postgres: workflows, schedules, runs, task_runs)]
+S[Scheduler: one instance, timer loop] -- "create runs, rescan DAG" --> DB
+W[Worker pools: poll for ready tasks] -- "claim / complete" --> DB
+W --> EXT[Task code: external systems]
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,EXT ext

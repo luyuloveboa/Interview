@@ -2,9 +2,11 @@
 
 **Company tags:** `OpenAI`
 
+PDF: [game-store-platform.pdf](game-store-platform.pdf)
+
 > Part 2 · Design: purchases write an entitlement once, behind an idempotent order; the client launches with a signed, short-lived entitlement token so play works offline; games ship as encrypted, content-addressed chunks that any CDN cache can serve to everyone, and only owners get the key; updates move only the changed chunks, and big releases are preloaded days early so release day is a key download
 
-Diagrams are Mermaid (GitHub renders them). Orange = new or changed in that step. Card payments work as in [Payment](../payment/README.md) and content-defined chunking as in [Dropbox](../dropbox/README.md) (DD4); this design focuses on what differs: who owns what, launching offline, and shipping 100 GB games to millions of people at once.
+Card payments work as in [Payment](../payment/README.md) and content-defined chunking as in [Dropbox](../dropbox/README.md) (DD4); this design focuses on what differs: who owns what, launching offline, and shipping 100 GB games to millions of people at once.
 
 ## Part 1 · Requirements, API and data model
 
@@ -47,16 +49,11 @@ Below the line: reviews, friends and chat, multiplayer servers, the developer up
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  CL[Client app] -- "browse, buy, library" --> API[API servers]
-  API --> PG[(Postgres: apps, orders, library)]
-  API -- "charge card" --> PSP[Payment provider]
-  CL -- "download game zip" --> FS[File servers]
-  CL -- "launch: do I own it?" --> API
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -80,18 +77,7 @@ flowchart LR
 
 ### Step 1 · DD1 Buy once, own everywhere, launch offline
 
-```mermaid
-flowchart LR
-  CL[Client app] -- "POST /orders + idempotency key" --> ORD[API servers: POST /orders]:::new
-  ORD -- "charge, keyed by order_id" --> PSP[Payment provider]
-  PSP -- "webhook: paid" --> ORD
-  ORD -- "confirmed → grant once" --> ENT[(Postgres: orders, entitlements)]:::new
-  REC[Reconciler]:::new -- "orders stuck in created" --> PSP
-  CL -- "launch token, cached on device" --> TOK[API servers: sign launch token]:::new
-  TOK --> ENT
-  classDef new stroke:#f60,stroke-width:3px
-  class ORD,ENT,REC,TOK new
-```
+![Step 1 · DD1 Buy once, own everywhere, launch offline](diagrams/step-1.png)
 
 #### DD1 · Every paid order grants the game once, and launch works offline
 
@@ -116,17 +102,7 @@ flowchart LR
 
 ### Step 2 · DD2 Ship 40 GB games and small updates through a CDN
 
-```mermaid
-flowchart LR
-  DEV[Developer build upload] --> BLD[Build pipeline: chunk, compress, encrypt]:::new
-  BLD -- "chunks by hash" --> S3[(Object store: chunks)]:::new
-  BLD -- "manifest" --> PG[(Postgres: apps, builds)]
-  S3 --> CDN[CDN caches + origin shield]:::new
-  CL[Client app] -- "manifest + depot key (owners)" --> API[API servers]
-  CL -- "GET /chunks/hash, many in parallel" --> CDN
-  classDef new stroke:#f60,stroke-width:3px
-  class BLD,S3,CDN new
-```
+![Step 2 · DD2 Ship 40 GB games and small updates through a CDN](diagrams/step-2.png)
 
 #### DD2 · Downloads as fast as the user's connection, updates only what changed
 
@@ -150,15 +126,7 @@ flowchart LR
 
 ### Step 3 · DD3 Release day and big patches
 
-```mermaid
-flowchart LR
-  API[API servers: manifest visibility per branch, preload_at, switch_at, rollout %]:::new -- "preload, patch prefetch, staged rollout" --> CL[Client app]
-  CL -- "preload encrypted chunks" --> CDN[CDN caches + origin shield]
-  CRON[Cron job]:::new -- "warm popular chunks" --> CDN
-  CL -- "at unlock time: depot key, cached in memory" --> API
-  classDef new stroke:#f60,stroke-width:3px
-  class API,CRON new
-```
+![Step 3 · DD3 Release day and big patches](diagrams/step-3.png)
 
 #### DD3 · Release day is a key download, not 200 PB
 

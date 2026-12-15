@@ -1,0 +1,7 @@
+flowchart LR
+DEV[Developer] -- "POST task: issue + repo" --> AS[Agent service: loop in memory]
+AS -- "model calls" --> GW[LLM gateway]
+AS -- "git clone, shell commands" --> CT[Shared container with network and GitHub token]
+AS -- "push, create PR with a personal token" --> GH[GitHub]
+classDef ext fill:#fff,stroke:#8c8c8c
+class DEV,GH ext

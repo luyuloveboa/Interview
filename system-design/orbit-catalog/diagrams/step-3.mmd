@@ -1,0 +1,22 @@
+flowchart LR
+SEN[Sensors at sites: GPS-disciplined clocks] -- "measurements, time quality" --> GW[Site gateway: journal, cached plan, local survey]
+GW -- "batches; fetch plan, ack version" --> ING[Ingest API: insert if absent, plan fetch]
+ING -- "acked ids; plan if changed" --> GW
+GW -- "tasks: object orbits" --> SEN
+ING -- "state new; task results" --> PG[(Postgres + replicas: tracklets, objects, plans, history)]
+CAL[Calibration job: daily bias from reference sats] -- "degraded sensors, dirty objects" --> PG
+PG -- "change feed by catalog_seq" --> AW[Association workers: catalog in memory, sieve, gate]
+AW -- "claim new; match + dirty row" --> PG
+FW[Orbit fitters: re-fit window from stored set] -- "claim dirty; orbit, version check" --> PG
+LK[UCT linker, single: new objects, maneuvers] -- "uct to associated" --> PG
+PG -- "repeatable read, every 10 min" --> SB[Snapshot builder: catalog-seq + delta]
+SB --> OS[(Object store: snapshots + deltas)]
+OS -- "latest snapshot" --> TSK[Tasker every 15 min: uncertainty, greedy plan]
+TSK -- "plan per sensor, plan_version" --> PG
+USR[Operators, screening] -- "pin snapshot + changes" --> OS
+USR -- "objects, as_of, ephemeris, changes" --> API[Catalog API, stateless: ephemeris cache]
+API -- "read replica" --> PG
+classDef new stroke:#f60,stroke-width:3px
+class GW,ING,PG,SB,OS,TSK,API new
+classDef ext fill:#fff,stroke:#8c8c8c
+class SEN,USR ext

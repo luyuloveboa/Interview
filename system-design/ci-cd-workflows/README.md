@@ -2,9 +2,11 @@
 
 **Company tags:** `OpenAI`
 
+PDF: [ci-cd-workflows.pdf](ci-cd-workflows.pdf)
+
 > Part 2 · Design: the code host's events land in a durable log; a trigger service records each event once and, in one transaction, writes the run and its whole job DAG under a unique key, so redelivery never starts a second run; a dispatcher per runner pool hands queued jobs to hosts by weighted fair share within each tenant's concurrency quota, and an autoscaler grows the fleet only for runnable work; every job runs in its own throwaway microVM, and everything that crosses the VM wall (secrets in, logs, artifacts and caches out) goes through the host agent or a short-lived job token
 
-Diagrams are Mermaid. Orange = new or changed in that step. Leases and the sweeper work as in [Job Scheduler](../job-scheduler/README.md) (DD3), microVMs started from snapshots as in [Code Execution Sandbox](../code-execution-sandbox/README.md) (DD1, DD2), and fleet metrics and alerts (queue wait, host health) as in [Metrics Monitoring](../metrics-monitoring/README.md); this design focuses on what differs: turning an event into a DAG exactly once, sharing one fleet fairly between a million tenants, and running hostile code next to secrets.
+Leases and the sweeper work as in [Job Scheduler](../job-scheduler/README.md) (DD3), microVMs started from snapshots as in [Code Execution Sandbox](../code-execution-sandbox/README.md) (DD1, DD2), and fleet metrics and alerts (queue wait, host health) as in [Metrics Monitoring](../metrics-monitoring/README.md); this design focuses on what differs: turning an event into a DAG exactly once, sharing one fleet fairly between a million tenants, and running hostile code next to secrets.
 
 ## Part 1 · Requirements, API and data model
 
@@ -48,19 +50,11 @@ Below the line: self-hosted runners, the YAML language itself (expressions, reus
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  CH[Code host] -- "webhook: push, PR" --> API[API servers]
-  API -- "read YAML at sha" --> CH
-  API --> PG[(Postgres: runs, jobs, secrets)]
-  API -- "ready jobs" --> Q[(One FIFO queue)]
-  Q --> RN[Runner machines: containers, long-lived]
-  RN -- "logs at end, artifacts" --> OBJ[(Object store)]
-  RN -- "job done" --> API
-  US[User] -- "runs, logs" --> API
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -84,19 +78,7 @@ flowchart LR
 
 ### Step 1 · DD1 From event to job DAG, exactly once
 
-```mermaid
-flowchart LR
-  CH[Code host] -- "ref updates, PR events" --> EL[(Event log, by repo)]:::new
-  EL --> TR[Trigger service: record event, then plan]:::new
-  TR -- "read YAML at sha" --> CH
-  TR -- "one txn: run + all jobs" --> PG[(Postgres: events, runs, jobs)]:::new
-  HA[Runner hosts] -- "job done, attempt n" --> DAG[DAG updater]:::new
-  DAG -- "one txn: unblock dependents" --> PG
-  PG -- "outbox" --> ST[Status publisher]:::new
-  ST -- "commit status" --> CH
-  classDef new stroke:#f60,stroke-width:3px
-  class EL,TR,PG,DAG,ST new
-```
+![Step 1 · DD1 From event to job DAG, exactly once](diagrams/step-1.png)
 
 #### DD1 · One run per matching event, and a DAG that moves forward once
 
@@ -120,19 +102,7 @@ flowchart LR
 
 ### Step 2 · DD2 Fair scheduling and autoscaling
 
-```mermaid
-flowchart LR
-  PG[(Postgres: jobs, tenants, hosts)] -- "queued jobs, moves out of assigned or running (by updated_at, last 30 s re-read each poll)" --> DSP[Dispatcher per pool: per-tenant queues, quota, weighted fair share]:::new
-  HA[Host agents: 40 VM slots per host in the 2-vCPU pool, host identity only] -- "long poll: free slots" --> DSP
-  DSP -- "assign job, attempt n" --> HA
-  HA -- "heartbeat every 10 s: held job ids, first step started; reply lists cancelled jobs and unstarted jobs it lacks" --> DSP
-  DSP -- "lease, assignments, first_step_started" --> PG
-  SW[Lease sweeper]:::new -- "hosts past lease" --> PG
-  AS[Autoscaler]:::new -- "runnable queued + running" --> PG
-  AS -- "add or drain hosts" --> FL[Host fleet: 1,000 to 3,500 bare-metal hosts]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class DSP,HA,SW,AS,FL new
-```
+![Step 2 · DD2 Fair scheduling and autoscaling](diagrams/step-2.png)
 
 #### DD2 · No tenant waits behind another tenant's burst, and the fleet follows demand
 
@@ -158,22 +128,7 @@ flowchart LR
 
 ### Step 3 · DD3 Hostile code, secrets, logs and files
 
-```mermaid
-flowchart LR
-  HA[Host agent, outside the VM] -- "start from snapshot, vsock" --> VM[MicroVM per job, destroyed after]:::new
-  HA -- "job token" --> SEC[Secret service: policy, decrypt]:::new
-  SEC --> KEYS[(Key service: master keys)]:::new
-  VM -- "stdout over vsock" --> HA
-  HA -- "masked lines, seq" --> LOG[Log service: owner per job]:::new
-  LOG -- "blocks every 30 s or 1 MB" --> OBJ[(Object store: logs, artifacts, caches)]
-  US[Viewer] -- "follow logs" --> LOG
-  VM -- "all network traffic" --> EG[Egress gateway: allowlist, other internal ranges blocked]:::new
-  EG -- "job token, get signed URLs" --> ART[Artifact and cache service]:::new
-  EG -- "upload, download" --> OBJ
-  EG -- "everything else" --> NET[Internet]
-  classDef new stroke:#f60,stroke-width:3px
-  class VM,SEC,KEYS,LOG,ART,EG new
-```
+![Step 3 · DD3 Hostile code, secrets, logs and files](diagrams/step-3.png)
 
 #### DD3 · A fresh VM per job, and a guarded wall around it
 

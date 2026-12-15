@@ -1,0 +1,8 @@
+flowchart LR
+CAR[Test car: one big log file per day] -- "copy at depot" --> DS[Depot server]
+DS -- "upload whole file" --> OS[(Object store: raw logs)]
+OS --> GP[Nightly script on GPU boxes: one log at a time]
+GP -- "detections, scenarios" --> DB[(Relational DB)]
+ENG[Engineer] -- "SQL" --> DB
+classDef ext fill:#fff,stroke:#8c8c8c
+class ENG ext

@@ -2,9 +2,11 @@
 
 **Company tags:** `Glean`
 
+PDF: [enterprise-search.pdf](enterprise-search.pdf)
+
 > Part 2 · Design: every indexed chunk carries the principals allowed to read it, the query filters on the user's principals inside the index, and a final check against our item store drops anything revoked since; connectors treat webhooks as hints that trigger a cursor-based delta pull, under one token bucket per tenant and app with three priority lanes so permission changes and deletes go first and backfill gets only the leftovers; index writers build segments from a log off the serving path, tenants are routed to their own shards (small ones packed, large ones split), and each query fuses BM25 and vector results before a light feature ranker
 
-Diagrams are Mermaid. Orange = new or changed in that step. Chunking, embedding and the "filter in the index, then check again" idea come from [RAG Document Q&A](../rag-document-qa/README.md); filtered vector search and segments from [Vector Database](../ai-vector-database/README.md); token buckets from [Rate Limiter](../rate-limiter/README.md). This design focuses on what differs: many source apps with different permission models, APIs we don't control that limit how fast we may read, and thousands of tenants in one index.
+Chunking, embedding and the "filter in the index, then check again" idea come from [RAG Document Q&A](../rag-document-qa/README.md); filtered vector search and segments from [Vector Database](../ai-vector-database/README.md); token buckets from [Rate Limiter](../rate-limiter/README.md). This design focuses on what differs: many source apps with different permission models, APIs we don't control that limit how fast we may read, and thousands of tenants in one index.
 
 ## Part 1 · Requirements, API and data model
 
@@ -46,17 +48,11 @@ Auth: SSO → (tenant_id, user_id); the tenant comes from the token, never from 
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  ADM[Tenant admin] -- "connect app" --> API[API servers]
-  CR[Crawler: nightly full crawl] -- "list + fetch every item" --> APPS[Source apps]
-  CR -- "text + tenant_id" --> IDX[(Search index: BM25)]
-  U[Employee] -- "search" --> API
-  API -- "tenant_id filter" --> IDX
-  API -- "can this user read it? per result" --> APPS
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -80,19 +76,7 @@ flowchart LR
 
 ### Step 1 · DD1 Permission-aware retrieval
 
-```mermaid
-flowchart LR
-  CON[Connectors] -- "items + source ACLs" --> NORM[ACL normalizer: app ids to employee ids]:::new
-  DIR[Directory + app group sync]:::new --> PRIN[(Principal store)]:::new
-  NORM --> ITEM[(Item store: items, containers, ACLs)]:::new
-  NORM -- "chunks + allow principals" --> IDX[(Search index)]
-  U[Employee] -- "search" --> Q[Query service]:::new
-  Q -- "user to principals, cached 1 min" --> PRIN
-  Q -- "tenant + allow filter inside the search" --> IDX
-  Q -- "final check on top 50" --> ITEM
-  classDef new stroke:#f60,stroke-width:3px
-  class NORM,DIR,PRIN,ITEM,Q new
-```
+![Step 1 · DD1 Permission-aware retrieval](diagrams/step-1.png)
 
 #### DD1 · A user only sees what the source would show them
 
@@ -117,20 +101,7 @@ flowchart LR
 
 ### Step 2 · DD2 Connectors: freshness under rate limits
 
-```mermaid
-flowchart LR
-  APPS[Source apps] -- "webhook: container changed" --> WH[Webhook receiver]:::new
-  SCH[Sync scheduler: polls every 2 min, daily reconcile]:::new --> SQ[(Sync queue: 3 lanes, one pending pull per tenant + app)]:::new
-  WH --> SQ
-  SQ --> F[Fetch workers]:::new
-  F -- "take tokens per tenant + app" --> RB[(KV store: rate budgets)]:::new
-  F -- "delta since cursor" --> APPS
-  F --> ITEM[(Item store)]
-  F -- "changed content only" --> EMB[Chunk + embed]:::new
-  EMB --> IDX[(Search index)]
-  classDef new stroke:#f60,stroke-width:3px
-  class WH,SCH,SQ,F,RB,EMB new
-```
+![Step 2 · DD2 Connectors: freshness under rate limits](diagrams/step-2.png)
 
 #### DD2 · Edits searchable in minutes without blowing the source's limits
 
@@ -155,18 +126,7 @@ flowchart LR
 
 ### Step 3 · DD3 Index: separate indexing and serving, tenant shards, hybrid ranking
 
-```mermaid
-flowchart LR
-  EMB[Chunk + embed] --> LOG[(Write log, partitioned by shard)]:::new
-  LOG --> W[Index writers: build and merge segments]:::new
-  W -- "new segment every 15 s" --> OBJ[(Object store: segments)]:::new
-  OBJ --> S[Serving replicas, 2 per shard]:::new
-  Q["Query service: fuse + ranker in-process"]:::new -- "tenant to shards" --> MAP[(Tenant shard map)]:::new
-  Q -- "BM25 + vector, filtered" --> S
-  Q -- "final check" --> ITEM[(Item store)]
-  classDef new stroke:#f60,stroke-width:3px
-  class LOG,W,OBJ,S,MAP,Q new
-```
+![Step 3 · DD3 Index: separate indexing and serving, tenant shards, hybrid ranking](diagrams/step-3.png)
 
 #### DD3 · Fast, relevant search with indexing off the serving path
 

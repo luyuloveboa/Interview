@@ -1,0 +1,23 @@
+flowchart LR
+CU[Customer: chat, email, phone] --> CG[Channel gateway, ASR and TTS for phone]
+CG --> AG[Agent workers: hybrid retrieval, escalation rules]
+HC[Tenant help center: policy docs] -- "webhook or 15 min poll" --> DB[(Postgres: docs, actions, handoffs, labels)]
+IW[Index workers: chunk, embed, set live] -- "claim jobs, SKIP LOCKED" --> DB
+IW -- "write version chunks" --> SI[(Search index: BM25 + vectors, tenant filter)]
+AG -- "hybrid query, rerank" --> SI
+AG -- "check hits are live" --> DB
+AG -- "propose tool call" --> AL[Action layer: identity, policy caps, confirm, idem key]
+AL -- "action rows, advisory lock" --> DB
+AL -- "reads, write once with key" --> TA[Tenant account APIs]
+AL -- "over limit: approval" --> HD[Tenant helpdesk, human agents]
+AG -- "rule fires" --> HO[Handoff builder: code facts + LLM summary]
+HO -- "facts from event log" --> DB
+HO -- "ticket with case" --> HD
+HD -- "resolved webhook: outcome" --> DB
+DB -- "hard cases weekly" --> EV[Eval gate + LLM judge: per-tenant sets, 1% sample]
+EV -- "ship only if passing" --> AG
+AG -- "LLM calls" --> LLM[LLM provider]
+classDef new stroke:#f60,stroke-width:3px
+class AG,DB,HO,EV new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CU,HC,TA,HD,LLM ext

@@ -1,0 +1,13 @@
+flowchart LR
+CL[Client app: caches library, launch token] -- "POST /orders + idempotency key" --> API[API servers: order state machine, sign token]
+CL -- "launch token per device, 14 days" --> API
+API -- "charge, keyed by order_id" --> PSP[Payment provider]
+PSP -- "webhook: paid" --> API
+API -- "paid: fulfil + grant, one txn" --> PG[(Postgres by user shard: orders, entitlements)]
+REC[Reconciler: every minute] -- "orders stuck in created" --> PSP
+REC -- "grant or close" --> PG
+CL -- "download game zip" --> FS[File servers]
+classDef new stroke:#f60,stroke-width:3px
+class CL,API,PG,REC new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,PSP ext

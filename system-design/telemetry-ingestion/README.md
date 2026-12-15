@@ -2,9 +2,11 @@
 
 **Company tags:** `Anthropic`
 
+PDF: [telemetry-ingestion.pdf](telemetry-ingestion.pdf)
+
 > Part 2 · Design: stateless receivers only authenticate, rate-limit per source and append raw batches to a replicated log, so a burst or a slow backend becomes a 429 or log lag, never a silent drop; normalizers apply a versioned, declarative mapping per source type (rename, unit scale, label rename and drop) compiled into an in-memory table, send unknown metrics to a capped quarantine namespace, and enforce label allowlists so cardinality stays bounded; dashboards only see canonical names, a mapping change is a new version that is canaried and can be rolled back, and a fix reaches the past by replaying the raw archive and swapping the affected range in one manifest commit
 
-Diagrams are Mermaid. Orange = new or changed in that step. The canonical store (sharded TSDB, blocks in an object store, rollups, late data, alerting) works as in [Metrics Monitoring](../metrics-monitoring/README.md), the log as in [Distributed Message Queue](../distributed-message-queue/README.md) and per-source quotas as in [Rate Limiter](../rate-limiter/README.md); this design focuses on what differs: many sources with their own names, units and labels, and turning them into one schema that can change safely.
+The canonical store (sharded TSDB, blocks in an object store, rollups, late data, alerting) works as in [Metrics Monitoring](../metrics-monitoring/README.md), the log as in [Distributed Message Queue](../distributed-message-queue/README.md) and per-source quotas as in [Rate Limiter](../rate-limiter/README.md); this design focuses on what differs: many sources with their own names, units and labels, and turning them into one schema that can change safely.
 
 ## Part 1 · Requirements, API and data model
 
@@ -46,15 +48,11 @@ Below the line: log and event storage and search (they share the receivers, the 
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  SRC[Sources: services, GPU hosts, third-party agents] -- "push, own format" --> ING[Ingest API: per-source parse + convert code]
-  ING -- "canonical points" --> TSDB[(TSDB, as in Metrics Monitoring)]
-  UI[Dashboards + alert rules] --> Q[Querier]
-  Q --> TSDB
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -78,19 +76,7 @@ flowchart LR
 
 ### Step 1 · DD1 High-volume ingest with backpressure
 
-```mermaid
-flowchart LR
-  SRC[Agents: batch, disk buffer, backoff]:::new -- "push" --> RCV[Receivers: auth, quota, append raw]:::new
-  SCR[Scraper pool for pull-only sources]:::new --> RCV
-  RCV -- "raw batch, by source + host" --> LOG[(Replicated log: raw, 24 h)]:::new
-  LOG --> NRM[Normalizers]:::new
-  LOG --> ARC[(Object store: raw archive, 30 days)]:::new
-  NRM -- "canonical points" --> TSDB[(TSDB)]
-  UI[Dashboards + alert rules] --> Q[Querier]
-  Q --> TSDB
-  classDef new stroke:#f60,stroke-width:3px
-  class SRC,RCV,SCR,LOG,NRM,ARC new
-```
+![Step 1 · DD1 High-volume ingest with backpressure](diagrams/step-1.png)
 
 #### DD1 · Accept 20M points/s at peak, push back instead of dropping
 
@@ -114,18 +100,7 @@ flowchart LR
 
 ### Step 2 · DD2 Versioned mapping registry, units and cardinality
 
-```mermaid
-flowchart LR
-  OWN[Source owners] -- "draft mapping" --> REG[Mapping registry: SQL DB + validator]:::new
-  REG -- "compiled bundle per version" --> NRM[Normalizers: lookup, convert, rename, allowlist]:::new
-  LOG[(Replicated log: raw)] --> NRM
-  NRM -- "mapped" --> TSDB[(TSDB: canonical series, per-tenant series limit)]:::new
-  NRM -- "unmapped, capped" --> QZ[(Quarantine namespace, 7 days)]:::new
-  NRM -- "unmapped report" --> REG
-  Q[Querier] --> TSDB
-  classDef new stroke:#f60,stroke-width:3px
-  class REG,NRM,TSDB,QZ new
-```
+![Step 2 · DD2 Versioned mapping registry, units and cardinality](diagrams/step-2.png)
 
 #### DD2 · One canonical schema from 500 source types
 
@@ -150,18 +125,7 @@ flowchart LR
 
 ### Step 3 · DD3 Change a mapping without breaking dashboards, and backfill
 
-```mermaid
-flowchart LR
-  REG[Mapping registry] -- "v3 canary 5%, then active" --> NRM[Normalizers]:::new
-  NRM -- "canary output" --> SH[(Shadow namespace + diff report)]:::new
-  NRM --> TSDB[(TSDB blocks + manifest)]
-  BF[Backfill workers]:::new -- "read raw for the family" --> ARC[(Object store: raw archive)]
-  BF -- "new blocks + tombstone, one manifest commit" --> TSDB
-  UI[Dashboards + alert rules] --> Q[Querier: aliases, applies tombstones]:::new
-  Q --> TSDB
-  classDef new stroke:#f60,stroke-width:3px
-  class NRM,SH,BF,Q new
-```
+![Step 3 · DD3 Change a mapping without breaking dashboards, and backfill](diagrams/step-3.png)
 
 #### DD3 · Mappings change safely, and fixes reach the past
 

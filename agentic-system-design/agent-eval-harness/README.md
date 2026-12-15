@@ -2,9 +2,11 @@
 
 **Company tags:** `OpenAI`
 
+PDF: [agent-eval-harness.pdf](agent-eval-harness.pdf)
+
 > Part 2 · Design: each attempt restores a task's environment snapshot into a fresh microVM whose only way out is a harness proxy that records the trajectory, replays outside tools and enforces budgets; runs expand into task × attempt rows in Postgres that workers claim like a queue, reusing unchanged attempts from cache under a cost cap; grading checks the final state first, makes forbidden actions hard fails and uses calibrated judges for process; versions are compared paired on the same tasks, gated in CI, with flaky tasks quarantined and scrubbed production failures added as tasks
 
-Diagrams are Mermaid. Orange = new or changed in that step. Related: [Model Evaluation Platform](../../system-design/ai-model-evaluation/README.md) (single-turn samples, versioned manifests, judge pool, paired statistics and release gates, all reused here), [Code Execution Sandbox](../../system-design/code-execution-sandbox/README.md) (the microVMs and snapshots), [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (running agents in production) and the agents this harness tests: [Coding Agent](../coding-agent/README.md), [Support Resolution Agent](../support-resolution-agent/README.md), [Computer Use Agent](../computer-use-agent/README.md). This design focuses on what differs for agents: a task is a stateful environment, not a prompt; an attempt is a \~40-step trajectory, graded on the end state and the path; and the same agent may pass a task 3 times in 5, so variance is the main enemy.
+Related: [Model Evaluation Platform](../../system-design/ai-model-evaluation/README.md) (single-turn samples, versioned manifests, judge pool, paired statistics and release gates, all reused here), [Code Execution Sandbox](../../system-design/code-execution-sandbox/README.md) (the microVMs and snapshots), [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (running agents in production) and the agents this harness tests: [Coding Agent](../coding-agent/README.md), [Support Resolution Agent](../support-resolution-agent/README.md), [Computer Use Agent](../computer-use-agent/README.md). This design focuses on what differs for agents: a task is a stateful environment, not a prompt; an attempt is a \~40-step trajectory, graded on the end state and the path; and the same agent may pass a task 3 times in 5, so variance is the main enemy.
 
 ## Part 1 · Requirements, API and data model
 
@@ -46,16 +48,11 @@ Below the line: building the agents, online A/B tests with users, the human-rati
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  DEV[Team engineer] -- "run script" --> SCR[Eval script on a shared dev VM]
-  SCR -- "one attempt per task, in order" --> AG[Agent under test]
-  AG -- "LLM calls" --> GW[LLM gateway]
-  AG -- "real APIs, live web, shared test DB" --> LT[Live tools]
-  SCR -- "final answer to an LLM judge" --> RES[(Results sheet: one success rate)]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -80,17 +77,7 @@ flowchart LR
 
 ### Step 1 · DD1 Reproducible environments
 
-```mermaid
-flowchart LR
-  API[Harness API] -- "task env spec" --> SB[Snapshot builder]:::new
-  SB -- "content-addressed snapshot" --> OS[(Object store: snapshots, recordings)]:::new
-  HW[Harness worker: LLM and tool proxy]:::new -- "restore a fresh microVM per attempt" --> VM["Attempt sandbox: agent, repo, seeded DB, fake mail, mock APIs"]:::new
-  VM -- "only egress: LLM and tool calls" --> HW
-  HW -- "replay outside tools" --> OS
-  HW -- "LLM calls" --> GW[LLM gateway]
-  classDef new stroke:#f60,stroke-width:3px
-  class SB,OS,HW,VM new
-```
+![Step 1 · DD1 Reproducible environments](diagrams/step-1.png)
 
 #### DD1 · Every attempt starts from the same bytes, with no way out
 
@@ -117,18 +104,7 @@ flowchart LR
 
 ### Step 2 · DD2 Running at scale with budgets and caps
 
-```mermaid
-flowchart LR
-  DEV[CI or engineer] -- "POST /runs" --> API[Harness API: expand, cache lookup, cost estimate]:::new
-  API -- "attempt rows" --> DB[(Postgres: tasks, runs, attempts = the queue)]:::new
-  HW[Harness workers: claim, budgets, proxy]:::new -- "claim with SKIP LOCKED, heartbeat, result" --> DB
-  HW -- "restore a fresh VM, about 300 ms" --> VM[Attempt sandbox]
-  VM -- "LLM and tool calls" --> HW
-  HW -- "LLM calls tagged with run" --> GW[LLM gateway: per-run rate limit]
-  HW -- "trajectory, final state" --> OS[(Object store)]
-  classDef new stroke:#f60,stroke-width:3px
-  class API,DB,HW new
-```
+![Step 2 · DD2 Running at scale with budgets and caps](diagrams/step-2.png)
 
 #### DD2 · 10k attempts in under an hour, and the baseline is never paid for twice
 
@@ -152,17 +128,7 @@ flowchart LR
 
 ### Step 3 · DD3 Grading whole trajectories
 
-```mermaid
-flowchart LR
-  HW[Harness workers] -- "agent stopped: copy in hidden tests, run checker" --> VM[Attempt sandbox]
-  HW -- "trajectory events" --> SR[Safety rules on the trajectory]:::new
-  HW -- "outcome, safety verdict, judge items" --> DB[(Postgres: attempts)]
-  DB -- "judge items" --> EP[Eval platform: judge pool, rubrics]:::new
-  HL[Human labels per rubric] -- "calibration set" --> EP
-  EP -- "judge scores" --> DB
-  classDef new stroke:#f60,stroke-width:3px
-  class SR,EP new
-```
+![Step 3 · DD3 Grading whole trajectories](diagrams/step-3.png)
 
 #### DD3 · Did it work, did it do anything forbidden, then how well
 
@@ -186,18 +152,7 @@ flowchart LR
 
 ### Step 4 · DD4 Comparing versions and closing the loop
 
-```mermaid
-flowchart LR
-  CI[CI on a PR or nightly] -- "smoke or full run" --> API[Harness API]
-  API --> DB[(Postgres: tasks, runs, attempts)]
-  DB -- "per-task results, both versions" --> GATE[Gate: paired CI, safety, quarantine list]:::new
-  GATE -- "pass or block with reasons" --> CI
-  ORC[Nightly oracle reruns]:::new -- "quarantine broken tasks" --> DB
-  PROD[Production traces: thumbs-down, escalations] -- "triage" --> TB[Task builder: scrub PII, recordings from trace, human review]:::new
-  TB -- "new task version, held-out split" --> DB
-  classDef new stroke:#f60,stroke-width:3px
-  class GATE,ORC,TB new
-```
+![Step 4 · DD4 Comparing versions and closing the loop](diagrams/step-4.png)
 
 #### DD4 · Same tasks, paired, with error bars, and the suite keeps learning
 

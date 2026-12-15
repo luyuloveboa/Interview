@@ -1,0 +1,14 @@
+flowchart LR
+ED[Editors: one sync loop, apply in seq order] -- "gap or big change: pull after v" --> API[Settings API: publish notice after commit]
+AD[Team admin console: preview, rollback] -- "publish with base_seq per key" --> API
+API -- "lock user row, compare hlc, seq + 1" --> PG[(Postgres: + hlc per key, tombstones 90 days)]
+DIR[Org directory: SSO provisioning] -- "join, leave, role events" --> API
+MIG[Backfill job: old key names] -- "same write path" --> API
+API -- "scope, from_seq, to_seq, small changes" --> PS[Redis sharded pub/sub: one channel per scope]
+PS --> GW[WebSocket gateways x80: 50k connections each]
+GW -- "notice" --> ED
+GW -- "seqs: on hello, every 10 min" --> PG
+classDef new stroke:#f60,stroke-width:3px
+class ED,API,AD,PS,GW new
+classDef ext fill:#fff,stroke:#8c8c8c
+class ED,DIR ext

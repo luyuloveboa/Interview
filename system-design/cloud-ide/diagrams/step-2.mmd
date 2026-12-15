@@ -1,0 +1,15 @@
+flowchart LR
+BR[Browser] -- "WebSocket" --> HO[Host]
+BR --> CP[Control plane]
+CP --> PG[(Workspace DB: current manifest + epoch)]
+HO --- VM[microVM]
+VM --> LD[Lazy loader: tracks dirty chunks]:::new
+LD -- "every 10 s: upload new chunks by hash" --> S3[(Chunk store, content-addressed)]:::new
+LD -- "manifest object, then commit if epoch matches" --> CP
+GC[GC: mark chunks of kept snapshots, sweep the rest]:::new
+GC --> S3
+GC --> PG
+classDef new stroke:#f60,stroke-width:3px
+class LD,S3,GC new
+classDef ext fill:#fff,stroke:#8c8c8c
+class BR ext

@@ -1,0 +1,23 @@
+flowchart LR
+D[Donor page: key per form load] -- "static page" --> CDN[CDN: page and total, 2 s TTL]
+D -- "POST, 202 at once" --> API[API servers: insert row + enqueue]
+API -- "insert, state received" --> DB[(SQL DB x4 shards: + counter rows)]
+API -- "donation_id" --> Q[(Donation queue: delayed retries)]
+Q --> W[Charge workers x50: 2k/s cap, breaker]
+W -- "charge, key = donation_id" --> PSP[Payment processor]
+W -- "retryable: backoff + jitter" --> Q
+W -- "result, or unknown after 12 tries" --> DB
+PSP -- "signed webhook" --> WH[Webhook handler: conditional update]
+WH --> DB
+SW[Resolver: look up unknown, then replay or close] -- "look up by reference" --> PSP
+SW -- "rows in unknown" --> DB
+SW -- "replay, same key" --> Q
+DB -- "outbox row" --> MAIL[Receipt mailer]
+TV[Site and TV total] -- "poll every 5 s" --> CDN
+CDN -- "origin read" --> TJ[Total job: sums counters every 2 s]
+TJ --> DB
+SCR[Payout script] -- "sum per charity, bank transfer" --> PSP
+classDef new stroke:#f60,stroke-width:3px
+class API,DB,Q,W,SW,CDN,TJ new
+classDef ext fill:#fff,stroke:#8c8c8c
+class D,PSP,TV,CDN ext

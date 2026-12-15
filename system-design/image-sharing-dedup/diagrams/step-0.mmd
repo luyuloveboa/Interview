@@ -1,0 +1,8 @@
+flowchart LR
+CL[Client app] -- "upload bytes" --> API[API servers]
+API -- "SHA-256: new? store it" --> OS[(Object store: images/sha256)]
+API --> DB[(SQL database: images, follows)]
+V[Viewer] -- "GET /images/sha256" --> API
+API -- "resize on every read" --> OS
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,V ext

@@ -1,0 +1,8 @@
+flowchart LR
+ADV[Advertiser UI] -- "orders and caps" --> DB[(SQL DB: orders, caps, impressions)]
+PL[Player] -- "ad break: which ads?" --> AS[Ad server]
+AS -- "per candidate: join caps, count impressions in window" --> DB
+PL -- "impression beacon" --> BA[Beacon API]
+BA -- "insert impression row" --> DB
+classDef ext fill:#fff,stroke:#8c8c8c
+class ADV,PL ext

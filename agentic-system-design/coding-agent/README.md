@@ -2,9 +2,11 @@
 
 **Company tags:** `Anthropic` `OpenAI`
 
+PDF: [coding-agent.pdf](coding-agent.pdf)
+
 > Part 2 · Design: a task is a row plus an event log in the jobs DB; stateless workers run one agent loop per task under step, token, time and cost budgets, stop early on repeated calls or no progress, and hand back a summary when stuck; the model works through small tools (tree, ripgrep, symbols, ranged reads, exact edits) and sees big outputs only as parsed summaries with handles; code runs in one microVM per task from the existing sandbox, restored from a per-repo dependency snapshot, with no network and no secrets; the only external write is a PR made by a separate PR service with a 1 h single-repo token, found-or-created by branch name, and merged only by a human
 
-Diagrams are Mermaid. Orange = new or changed in that step. Related: [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (general event log, tool gateway, approvals), [Code Execution Sandbox](../../system-design/code-execution-sandbox/README.md) (the microVM fleet reused here), [Durable Answer Agent](../../system-design/durable-answer-agent/README.md) (the jobs-DB lease and replay pattern reused here), [Agent Eval Harness](../agent-eval-harness/README.md) and [AI Model Evaluation](../../system-design/ai-model-evaluation/README.md) (how suites are run and graded), [Untrusted Content Assistant](../untrusted-content-assistant/README.md) (prompt injection in depth). This design focuses on what differs: the agent's workspace is a whole repository, success is checkable by running tests, and the one side effect is a pull request.
+Related: [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (general event log, tool gateway, approvals), [Code Execution Sandbox](../../system-design/code-execution-sandbox/README.md) (the microVM fleet reused here), [Durable Answer Agent](../../system-design/durable-answer-agent/README.md) (the jobs-DB lease and replay pattern reused here), [Agent Eval Harness](../agent-eval-harness/README.md) and [AI Model Evaluation](../../system-design/ai-model-evaluation/README.md) (how suites are run and graded), [Untrusted Content Assistant](../untrusted-content-assistant/README.md) (prompt injection in depth). This design focuses on what differs: the agent's workspace is a whole repository, success is checkable by running tests, and the one side effect is a pull request.
 
 ## Part 1 · Requirements, API and data model
 
@@ -43,15 +45,11 @@ Below the line: answering PR review comments (a new task on the PR branch), inte
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  DEV[Developer] -- "POST task: issue + repo" --> AS[Agent service: loop in memory]
-  AS -- "model calls" --> GW[LLM gateway]
-  AS -- "git clone, shell commands" --> CT[Shared container with network and GitHub token]
-  AS -- "push, create PR with a personal token" --> GH[GitHub]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -76,17 +74,7 @@ flowchart LR
 
 ### Step 1 · DD1 The loop: durable state, budgets and stopping
 
-```mermaid
-flowchart LR
-  DEV[Developer] -- "POST /tasks" --> API[API servers]
-  API -- "insert task: queued" --> DB[(Jobs DB: tasks, event log)]:::new
-  W[Agent workers: lease, replay, loop with budgets and progress checks]:::new -- "claim with SKIP LOCKED, fenced appends" --> DB
-  W -- "model calls" --> GW[LLM gateway]
-  W -- "validated tool calls" --> CT[Container]
-  W -- "finish verified, or hand back summary" --> DB
-  classDef new stroke:#f60,stroke-width:3px
-  class DB,W new
-```
+![Step 1 · DD1 The loop: durable state, budgets and stopping](diagrams/step-1.png)
 
 #### DD1 · Stop when it is done, stuck or out of budget, not when it says so
 
@@ -112,16 +100,7 @@ flowchart LR
 
 ### Step 2 · DD2 Repo context: small tools, short prompts
 
-```mermaid
-flowchart LR
-  W[Agent workers: prompt = prefix + summary + recent steps]:::new -- "model calls, cached prefix" --> GW[LLM gateway]
-  W -- "tree, rg, symbols, read range, edit" --> CT[Container: checkout + symbol index]:::new
-  W -- "outputs over 8k tokens" --> OS[(Object store: logs, big outputs)]:::new
-  W -- "read_output handle, range or pattern" --> OS
-  W -- "events, summaries" --> DB[(Jobs DB)]
-  classDef new stroke:#f60,stroke-width:3px
-  class W,CT,OS new
-```
+![Step 2 · DD2 Repo context: small tools, short prompts](diagrams/step-2.png)
 
 #### DD2 · The model looks things up instead of reading the repo
 
@@ -145,16 +124,7 @@ flowchart LR
 
 ### Step 3 · DD3 Execution: reuse the sandbox, parse the tests
 
-```mermaid
-flowchart LR
-  W[Agent workers] -- "exec, edit, run tests" --> SB[Code execution sandbox: one microVM per task, no network]:::new
-  SS[(Dependency snapshots: repo + lockfile hash)]:::new -- "restore in about 2 s" --> SB
-  GM[Git mirror: read token stays outside the VM]:::new -- "base commit, copy-on-write" --> SB
-  SB -- "setup and installs only" --> PM[Package mirror allowlist]:::new
-  W -- "parsed results, baseline" --> DB[(Jobs DB)]
-  classDef new stroke:#f60,stroke-width:3px
-  class SB,SS,GM,PM new
-```
+![Step 3 · DD3 Execution: reuse the sandbox, parse the tests](diagrams/step-3.png)
 
 #### DD3 · Hostile code, fast start, tests the worker can read
 
@@ -179,17 +149,7 @@ flowchart LR
 
 ### Step 4 · DD4 The one write: the PR, permissions and evaluation
 
-```mermaid
-flowchart LR
-  W[Agent workers] -- "open PR: task_id, diff, summary" --> PS[PR service: diff checks, find or create]:::new
-  PS -- "mint token: one repo, 1 h" --> GA[GitHub App]:::new
-  PS -- "push agent/task-id, create or update PR" --> GH[GitHub: branch rules, CI, required review]:::new
-  REV[Human reviewer] -- "review, merge or close" --> GH
-  GH -- "merged, closed, reverted" --> EP[Eval platform: offline suite + production signals]:::new
-  EP -- "nightly: 500 past issues, hidden tests" --> API[API servers]
-  classDef new stroke:#f60,stroke-width:3px
-  class PS,GA,GH,EP new
-```
+![Step 4 · DD4 The one write: the PR, permissions and evaluation](diagrams/step-4.png)
 
 #### DD4 · One external write, made once, judged by a human
 

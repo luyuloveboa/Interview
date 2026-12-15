@@ -1,0 +1,7 @@
+flowchart LR
+CL[Puzzle app or user] -- "POST grid + clues" --> API[API servers: solve inside the request]
+API -- "exact clue match" --> PG[(Postgres: past clues and answers)]
+API -- "scan for words matching the letters" --> WL[Word list file]
+API -- "first full fill" --> CL
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

@@ -1,0 +1,7 @@
+flowchart LR
+SRC[Sources: services, GPU hosts, third-party agents] -- "push, own format" --> ING[Ingest API: per-source parse + convert code]
+ING -- "canonical points" --> TSDB[(TSDB, as in Metrics Monitoring)]
+UI[Dashboards + alert rules] --> Q[Querier]
+Q --> TSDB
+classDef ext fill:#fff,stroke:#8c8c8c
+class SRC ext

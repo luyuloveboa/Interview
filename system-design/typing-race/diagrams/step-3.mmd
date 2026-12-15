@@ -1,0 +1,12 @@
+flowchart LR
+CL[Clients: keep full key log, type offline] -- "join, reconnect: race_id to server" --> MM[Matchmaker x3: heartbeats, reassign races]
+MM -- "race metadata, epoch CAS" --> RD[(Redis: race metadata, epoch, leaderboard)]
+CL -- "WebSocket: keys, resume with full log" --> GS[Game server: signed acks, rebuild from logs]
+GS -- "positions + signed ack per tick" --> CL
+GS -.-> MM
+GS -- "upsert if epoch not older, load finished" --> PG[(Postgres: results, epoch-guarded upsert)]
+GS -- "load metadata, unflagged scores" --> RD
+classDef new stroke:#f60,stroke-width:3px
+class CL,MM,RD,GS,PG new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

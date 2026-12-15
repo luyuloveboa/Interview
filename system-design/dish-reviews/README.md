@@ -2,9 +2,11 @@
 
 **Company tags:** `DoorDash`
 
+PDF: [dish-reviews.pdf](dish-reviews.pdf)
+
 > Part 2 · Design: each vote is a row in Postgres, unique per user and review, written with a small delta row in the same transaction; an aggregator folds the deltas into the review's counts once a second, so counts are exact, a hot review's row is written once a second per vote shard (at most 16/s), and Redis is only a cache that can be lost; "top" lists are served from a ranked snapshot so pages don't repeat or skip while scores move; votes are sharded by voter and first pages are cached in memory for a second, so a viral restaurant spreads over every shard; month-end rewards are counted from the vote rows
 
-Diagrams are Mermaid. Orange = new or changed in that step. Payouts go through the flow in [Payment](../payment/README.md) and the hot-key ideas come from [Distributed Cache](../distributed-cache/README.md); writing a review is a plain insert, so this design focuses on what differs: votes that change, counts you can trust, and sorting by a score that keeps moving.
+Payouts go through the flow in [Payment](../payment/README.md) and the hot-key ideas come from [Distributed Cache](../distributed-cache/README.md); writing a review is a plain insert, so this design focuses on what differs: votes that change, counts you can trust, and sorting by a score that keeps moving.
 
 ## Part 1 · Requirements, API and data model
 
@@ -43,15 +45,11 @@ Below the line: photos, moderation and spam beyond vote filtering, search, editi
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  CL[Client app] -- "write review, vote, list" --> API[API servers]
-  API -- "vote: upsert vote row, update review counts" --> PG[(Postgres: reviews with counts, votes)]
-  API -- "ORDER BY score or created_at, OFFSET" --> PG
-  JOB[Month-end SQL] --> PG
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -75,18 +73,7 @@ flowchart LR
 
 ### Step 1 · DD1 Count votes in the database, cache them in Redis
 
-```mermaid
-flowchart LR
-  CL[Client app] -- "PUT or DELETE vote" --> API[API servers]
-  API -- "one txn: vote row + delta row" --> PG[(Postgres shards by restaurant: reviews, votes, vote_delta)]:::new
-  AGG[Count aggregator per shard, every 1 s]:::new -- "sum deltas, update counts, delete deltas" --> PG
-  AGG -- "write new counts" --> RC[(Redis: review cache)]:::new
-  API -- "reviews with counts" --> RC
-  RWD[Month-end reward job]:::new -- "count upvotes on replicas" --> PG
-  RWD -- "payout, key author + month" --> PAY[Payment service]
-  classDef new stroke:#f60,stroke-width:3px
-  class PG,AGG,RC,RWD new
-```
+![Step 1 · DD1 Count votes in the database, cache them in Redis](diagrams/step-1.png)
 
 #### DD1 · Exact counts, one row write per second for a hot review, Redis can be lost
 
@@ -111,16 +98,7 @@ flowchart LR
 
 ### Step 2 · DD2 Sort by top or newest while scores move
 
-```mermaid
-flowchart LR
-  CL[Client app] -- "GET reviews?sort=top&cursor" --> API[API servers]
-  API -- "slice of ranked ids by snapshot and position" --> RK[(Redis: ranked snapshots per dish and restaurant)]:::new
-  API -- "miss or older than 5 min: top 1,000 by score" --> REP[(Postgres replicas: indexes on score and created_at)]:::new
-  API -- "sort=new: keyset on created_at" --> REP
-  API -- "review rows with live counts" --> RC[(Redis: review cache)]
-  classDef new stroke:#f60,stroke-width:3px
-  class RK,REP new
-```
+![Step 2 · DD2 Sort by top or newest while scores move](diagrams/step-2.png)
 
 #### DD2 · Stable pages for "top", cheap pages for "newest"
 
@@ -145,16 +123,7 @@ flowchart LR
 
 ### Step 3 · DD3 Hot restaurants and hot reviews
 
-```mermaid
-flowchart LR
-  CL[Client app] --> API[API servers with 1 s in-memory cache]:::new
-  API -- "vote row + delta" --> VS[(Postgres vote shards by voter user_id)]:::new
-  AGG[Count aggregator per vote shard]:::new -- "one batch per review shard per second, batch id" --> RS[(Postgres review shards by restaurant)]
-  API -- "my votes on this page" --> VS
-  API -- "first pages on local miss, one rebuild lock per key" --> RK[(Redis: snapshots and review cache)]
-  classDef new stroke:#f60,stroke-width:3px
-  class API,VS,AGG new
-```
+![Step 3 · DD3 Hot restaurants and hot reviews](diagrams/step-3.png)
 
 #### DD3 · A viral restaurant spreads over every shard and server
 

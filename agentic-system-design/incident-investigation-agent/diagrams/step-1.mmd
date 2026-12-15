@@ -1,0 +1,14 @@
+flowchart LR
+AL[Alerting: fires alert webhooks] -- "alerts" --> IS[Incident service: groups alerts into incidents]
+IS -- "incident opened" --> API[Investigation API: one per incident, links storms]
+API -- "insert, unique incident_id" --> DB[(Jobs DB: investigations, step log)]
+API -- "dependency graph" --> OB[Observability stores: metrics, logs, deploys, catalog]
+W[Workers x3: code first pass, budgeted agent loop] -- "claim sev2+ first, lease" --> DB
+W -- "LLM calls" --> LLM[LLM gateway]
+W -- "8 checks in parallel" --> OB
+W -- "rollback, on its own" --> DT[Deploy tool: rollback API]
+W -- "one comment, edited in place" --> TK[Incident ticket and channel: responders]
+classDef new stroke:#f60,stroke-width:3px
+class IS,API,DB,W new
+classDef ext fill:#fff,stroke:#8c8c8c
+class TK ext

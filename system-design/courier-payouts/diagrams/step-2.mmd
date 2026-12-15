@@ -1,0 +1,23 @@
+flowchart LR
+ORD[Order service] -- "events, at least once" --> LOG[(Event log: keyed by courier)]
+LOG --> EARN[Earnings service: dedup, recompute day, diff]
+RULES[(Pay rules: versioned by day)] --> EARN
+EARN -- "event, day, delta: one txn" --> DB[(Ledger DB: double-entry ledger, payouts)]
+EARN -- "missing order after 30 min" --> ORD
+EARN -- "push day total" --> APP[Courier app]
+APP -- "earnings, POST cashouts" --> API[API servers: payout row + hold, one txn]
+API --> DB
+LOG -- "archive" --> OBJ[(Object store: raw events)]
+CHK[Nightly recompute: last 7 days] -- "compare archive" --> OBJ
+CHK -- "compare stored events" --> DB
+CHK -- "re-publish missing" --> LOG
+WK[Weekly job: payout_id = courier + week] -- "payout + hold" --> DB
+PW[Payout workers: send by id, sweeper] -- "take requested payouts" --> DB
+PW -- "idempotency key = payout_id" --> PS[External payment service]
+PS -- "webhook: paid, failed, returned" --> PW
+REC[Daily reconciliation: three-way] -- "settlement file" --> PS
+REC -- "payouts, ledger" --> DB
+classDef new stroke:#f60,stroke-width:3px
+class DB,API,WK,PW,REC new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,PS ext

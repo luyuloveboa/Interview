@@ -1,0 +1,21 @@
+flowchart LR
+COL[Tenant collectors] -- "POST /ingest" --> ING[Ingest API: per-tenant quota, normalize]
+ING -- "key = tenant + entity" --> LOG[(Log: partitioned, 3 days)]
+LOG --> SP[Stream processor x8: rules, detectors, RocksDB]
+SP -- "checkpoint every 60 s" --> OS[(Object store)]
+LOG -- "loader" --> LS[(Log store: row policy per tenant role)]
+SP -- "signals, idempotent upsert" --> DB[(Cases DB: cases = triage queue, agent steps)]
+SCH[Batch jobs: hourly late rules, nightly profiles] -- "query, write tables" --> LS
+SCH -- "signals" --> DB
+W[Triage workers: severity floor, auto-close limits] -- "claim SKIP LOCKED, fenced writes" --> DB
+W -- "small model, big on escalation" --> LLM[LLM gateway: small and big models]
+W -- "tool + args, no tenant id" --> TS[Tool server: tenant from case row, injection scan]
+TS -- "query as tenant role" --> LS
+TS -- "related signals" --> DB
+DB -- "verdicts, untriaged overflow" --> AQ[Analyst console: plain text, approves actions]
+AQ -- "approved action" --> RS[Response service: reversible, idempotency key]
+RS -- "tenant connector" --> TC[Tenant cloud: revoke session, isolate host]
+classDef new stroke:#f60,stroke-width:3px
+class LS,W,TS,AQ,RS,TC new
+classDef ext fill:#fff,stroke:#8c8c8c
+class COL,TC ext

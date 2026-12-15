@@ -1,0 +1,12 @@
+flowchart LR
+DEV[Developer] -- "POST /tasks, watch, cancel" --> API[API servers: tasks, events SSE]
+API -- "insert task: queued" --> DB[(Jobs DB: tasks, event log)]
+W[Agent workers: short prompt, compaction] -- "claim, append events, summaries" --> DB
+W -- "model calls, cached prefix" --> GW[LLM gateway]
+W -- "tree, rg, symbols, read range, edit" --> CT[Shared container: checkout + symbol index]
+W -- "outputs over 8k tokens, read_output" --> OS[(Object store: logs, big outputs)]
+W -- "push, create PR with a personal token" --> GH[GitHub]
+classDef new stroke:#f60,stroke-width:3px
+class W,CT,OS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class DEV,GH ext

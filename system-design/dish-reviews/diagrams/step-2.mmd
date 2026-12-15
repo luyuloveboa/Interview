@@ -1,0 +1,13 @@
+flowchart LR
+CL[Client app] -- "write review, vote, list with cursor" --> API[API servers: newest keyset, top by snapshot]
+API -- "one txn: vote row + delta row" --> PG[(Postgres shards by restaurant: + score and created_at indexes)]
+API -- "rebuild top 1,000, newest keyset" --> PG
+AGG[Count aggregator: per shard, every 1 s] -- "sum deltas, update counts, delete" --> PG
+AGG -- "new counts, set-if-newer" --> RC[(Redis: review rows + ranked snapshots, 5 min)]
+API -- "LRANGE slice + MGET 20 rows" --> RC
+RWD[Monthly reward job: on shard replicas] -- "count eligible upvotes" --> PG
+RWD -- "payout, key author + month" --> PAY[Payment service]
+classDef new stroke:#f60,stroke-width:3px
+class API,PG,RC new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,PAY ext

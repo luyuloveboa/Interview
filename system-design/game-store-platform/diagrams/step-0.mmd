@@ -1,0 +1,8 @@
+flowchart LR
+CL[Client app] -- "browse, buy, library" --> API[API servers]
+API --> PG[(Postgres: apps, orders, library)]
+API -- "charge card" --> PSP[Payment provider]
+CL -- "download game zip" --> FS[File servers]
+CL -- "launch: do I own it?" --> API
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,PSP ext

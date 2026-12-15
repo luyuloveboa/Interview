@@ -1,0 +1,13 @@
+flowchart LR
+U[User app: chat] -- "chat request" --> OR[Orchestrator: runs plan, handles, taint labels]
+MH[New mail hook] -- "triage: reader only" --> OR
+OR -- "user text, typed fields, handles" --> PL[Planner LLM: tools, no untrusted text]
+OR -- "one untrusted item + schema" --> RD[Reader LLM: no tools, typed output]
+OR -- "tool calls, labeled args" --> CN[Mail, calendar, docs APIs]
+OR -- "fetch" --> WEB[Web pages]
+OR -- "requests, values, labels" --> DB[(SQL DB: requests, value table)]
+OR -- "big text values" --> OBJ[(Object store: large handles)]
+classDef new stroke:#f60,stroke-width:3px
+class OR,PL,RD,DB,OBJ new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,CN,WEB ext

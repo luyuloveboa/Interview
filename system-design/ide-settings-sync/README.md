@@ -2,9 +2,11 @@
 
 **Company tags:** `Cursor`
 
+PDF: [ide-settings-sync.pdf](ide-settings-sync.pdf)
+
 > Part 2 · Design: settings are stored as raw layers (team-enforced, user, team default, built-in), each scope with its own gap-free sequence number, and every editor resolves them locally from a cached copy, so it works offline; user edits are per-key and win by a hybrid logical clock, which makes a resent push a no-op; team edits are online, compare-and-set and one atomic publish; a small change notice goes to every open editor over WebSocket gateways, and the per-scope cursor fixes lost, late or duplicate notices; a bad team push is undone by a forward rollback publish
 
-Diagrams are Mermaid. Orange = new or changed in that step. A change log per scope read by cursor, with push notices as hints, works as in [File sync](../dropbox/README.md); WebSocket gateways that route through Redis and catch up by sequence number as in [Chat / Instant Messaging](../chat-messaging/README.md). This design focuses on what differs: the value an editor uses comes from four layers owned by different people, users edit offline on several machines, and one team push reaches tens of thousands of running editors.
+A change log per scope read by cursor, with push notices as hints, works as in [File sync](../dropbox/README.md); WebSocket gateways that route through Redis and catch up by sequence number as in [Chat / Instant Messaging](../chat-messaging/README.md). This design focuses on what differs: the value an editor uses comes from four layers owned by different people, users edit offline on several machines, and one team push reaches tens of thousands of running editors.
 
 ## Part 1 · Requirements, API and data model
 
@@ -47,15 +49,11 @@ Below the line: per-workspace settings checked into a repo, machine-only setting
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  ED[Editors] -- "startup + poll every 5 min: effective settings" --> API[Settings API]
-  ED -- "PUT whole user JSON" --> API
-  AD[Team admin console] -- "PUT whole team JSON" --> API
-  API -- "merge layers on read" --> PG[(Postgres: one JSON per user and team)]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -79,16 +77,7 @@ flowchart LR
 
 ### Step 1 · DD1 Layers, local resolution and version vectors
 
-```mermaid
-flowchart LR
-  ED[Editor: cached layers + resolver]:::new -- "pull changes after vector" --> API[Settings API: role and membership checks]:::new
-  AD[Team admin console] --> API
-  API -- "one transaction per scope: rows, seq, change log" --> PG[(Postgres: scope, setting, change_log, team_role)]:::new
-  DIR[Org directory] -- "membership and role events" --> API
-  API -- "explain + preview, same resolver" --> RES[Resolver library]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class ED,API,PG,RES new
-```
+![Step 1 · DD1 Layers, local resolution and version vectors](diagrams/step-1.png)
 
 #### DD1 · The editor resolves raw layers, and a vector of per-scope versions says exactly what it used
 
@@ -113,16 +102,7 @@ flowchart LR
 
 ### Step 2 · DD2 Offline edits and the sync protocol
 
-```mermaid
-flowchart LR
-  ED[Editor: per-key edits in a disk outbox, hybrid clock]:::new -- "POST /sync batch" --> API[Settings API: normalize keys, last writer per key]:::new
-  API -- "lock user row, compare hlc, seq + 1 once" --> PG[(Postgres: setting, change_log)]
-  SCH[Schema: renames and conversions]:::new --> API
-  AD[Team admin console: online only] -- "PATCH with base_seq per key" --> API
-  MIG[Backfill job: old key names]:::new --> API
-  classDef new stroke:#f60,stroke-width:3px
-  class ED,API,SCH,MIG new
-```
+![Step 2 · DD2 Offline edits and the sync protocol](diagrams/step-2.png)
 
 #### DD2 · Offline edits merge per key, a resent push changes nothing, and old editors keep working
 
@@ -148,17 +128,7 @@ flowchart LR
 
 ### Step 3 · DD3 Change fan-out to open editors, and safe team pushes
 
-```mermaid
-flowchart LR
-  API[Settings API] -- "after commit: scope, from_seq, to_seq, small changes" --> PS[Redis sharded pub/sub]:::new
-  PS --> GW[WebSocket gateways, long-poll fallback]:::new
-  GW -- "notice" --> ED[Editors: one sync loop, apply in seq order]:::new
-  GW -- "seqs: hello from primary, every 10 min from replicas, batched" --> PGR[(Postgres)]
-  ED -- "gap or big change: pull after jitter" --> API
-  AD[Team admin console: preview, rollback]:::new --> API
-  classDef new stroke:#f60,stroke-width:3px
-  class PS,GW,ED,AD new
-```
+![Step 3 · DD3 Change fan-out to open editors, and safe team pushes](diagrams/step-3.png)
 
 #### DD3 · Every open editor hears about a change in seconds, and a bad team push is undone the same way
 

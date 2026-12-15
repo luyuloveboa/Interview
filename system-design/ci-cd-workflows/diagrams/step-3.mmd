@@ -1,0 +1,28 @@
+flowchart LR
+CH[Code host: repos, PRs] -- "ref updates, PR events" --> EL[(Event log: kept 7 days)]
+EL --> TR[Trigger service: record event, then plan]
+TR -- "read YAML at sha" --> CH
+TR -- "one txn: run + all jobs" --> PG[(Postgres: runs, jobs, host leases)]
+US[User] -- "runs, cancel" --> API[API servers: runs, cancel]
+API --> PG
+PG -- "poll changes by updated_at" --> DSP[Dispatcher per pool: tenant queues, fair share]
+DSP -- "assign, lease, sweep" --> PG
+RN[Hosts: agent + throwaway microVM per job] -- "heartbeat, free slots" --> DSP
+DSP -- "job, attempt n; cancels" --> RN
+RN -- "job token" --> SEC[Secret service: policy, key-service decrypt]
+RN -- "masked lines, seq" --> LOG[Log service: owner node per job]
+US -- "follow logs, SSE" --> LOG
+LOG -- "blocks every 30 s" --> OBJ[(Object store: logs, artifacts, caches)]
+RN -- "all VM traffic" --> EG[Egress gateway: internet ok, internal blocked]
+EG -- "job token: signed URLs" --> ART[Artifact and cache service: ref scopes]
+EG -- "upload, download" --> OBJ
+RN -- "job done, attempt n" --> DAG[DAG updater: run lock, conditional update]
+DAG -- "unblock dependents" --> PG
+PG -- "outbox" --> ST[Status publisher: in order per run]
+ST -- "commit status" --> CH
+AS[Autoscaler: runnable jobs + 10% headroom] -- "running + allowed queued" --> PG
+AS -- "add or drain hosts" --> RN
+classDef new stroke:#f60,stroke-width:3px
+class PG,RN,SEC,LOG,OBJ,EG,ART new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CH,US ext

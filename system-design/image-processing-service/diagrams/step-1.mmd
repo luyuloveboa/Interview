@@ -1,0 +1,12 @@
+flowchart LR
+CL[Client] -- "submit, poll progress" --> API[API servers: validate pipelines]
+API -- "batch row, split into tasks" --> PG[(Postgres x4 shards: batches, tasks, progress)]
+W[Workers: lease up to 8 tasks, 60 s leases] -- "lease, finish if attempt matches" --> PG
+W -- "read input, HEAD or PUT by hash" --> OBJ[(Object store: content-addressed outputs)]
+SW[Sweeper: every 5 s] -- "requeue expired, finalize batches" --> PG
+SW -- "results file" --> OBJ
+SW -- "webhook, at least once" --> CL
+classDef new stroke:#f60,stroke-width:3px
+class API,PG,W,OBJ,SW new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

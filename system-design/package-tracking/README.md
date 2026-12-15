@@ -2,9 +2,11 @@
 
 **Company tags:** `Rippling`
 
+PDF: [package-tracking.pdf](package-tracking.pdf)
+
 > Part 2 · Design: tracking numbers are extracted off the ingest path by a new consumer of the mailbox change feed, with per-carrier formats, check digits and nearby context, and a carrier lookup confirms anything uncertain; each (carrier, number) is one row in a small tracking DB that every mailbox mentioning it watches, refreshed by carrier webhooks where offered and otherwise polled at an interval set by its stage, under a token bucket per carrier; each mailbox keeps its own copy of the status next to its messages, so the widget is one small query on the shard the inbox already reads, and deleting the last email that mentions a shipment removes it at once
 
-Diagrams are Mermaid. Orange = new or changed in that step. Due rows claimed with FOR UPDATE SKIP LOCKED and a lease work as in [Job Scheduler](../job-scheduler/README.md); token buckets as in [Rate Limiter](../rate-limiter/README.md); backoff and a circuit breaker toward a dependency we don't control as in [Webhook Delivery](../webhook-delivery/README.md). This design focuses on what differs: finding tracking numbers in mail with high precision, and keeping 50M shipments fresh within the carriers' rate limits.
+Due rows claimed with FOR UPDATE SKIP LOCKED and a lease work as in [Job Scheduler](../job-scheduler/README.md); token buckets as in [Rate Limiter](../rate-limiter/README.md); backoff and a circuit breaker toward a dependency we don't control as in [Webhook Delivery](../webhook-delivery/README.md). This design focuses on what differs: finding tracking numbers in mail with high precision, and keeping 50M shipments fresh within the carriers' rate limits.
 
 **About the question:** low-frequency: reported once (Aug 2026) with few details, so the statement here is reconstructed. Assumptions: the mail system already has a metadata DB sharded by mailbox and a per-mailbox change feed (used today by sync and search); we have API contracts with the \~20 carriers that cover most volume; the widget is part of the mail product, so it may add a table to the mailbox DB.
 
@@ -46,16 +48,11 @@ Below the line: order details (items, prices), push notifications ("out for deli
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  MAIL[Mail ingest: parse, regex for tracking numbers] -- "message + shipments" --> DB[(SQL DB: messages, shipments)]
-  CRON[Cron: every 15 min, each shipment] -- "lookup" --> CAR[Carrier APIs]
-  CRON -- "status" --> DB
-  C[Inbox client] -- "inbox + shipments" --> API[Mail API]
-  API --> DB
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -79,19 +76,7 @@ flowchart LR
 
 ### Step 1 · DD1 Precise extraction off the ingest path
 
-```mermaid
-flowchart LR
-  ING[Mail ingest] -- "commit message" --> MDB[(Mailbox metadata DB: messages, user_shipment)]:::new
-  ING --> EV[Kafka: mailbox changes, key = mailbox]
-  EV --> EX[Extractor: prefilter, formats, check digits, context]:::new
-  EX -- "body, prefiltered mail only" --> BLOB[(Mail blob store)]
-  EX -- "1: tracking row per candidate + watch" --> TDB[(Tracking DB: tracking, watch)]:::new
-  EX -- "2: user_shipment, pending" --> MDB
-  POL[Pollers: first lookup, top priority]:::new --> TDB
-  POL -- "found or not found" --> CAR[Carrier APIs]
-  classDef new stroke:#f60,stroke-width:3px
-  class MDB,EX,TDB,POL new
-```
+![Step 1 · DD1 Precise extraction off the ingest path](diagrams/step-1.png)
 
 #### DD1 · Find tracking numbers with high precision, at no cost to mail delivery
 
@@ -118,19 +103,7 @@ flowchart LR
 
 ### Step 2 · DD2 Fresh status within carrier rate limits
 
-```mermaid
-flowchart LR
-  POL[Pollers: one per carrier and shard, token bucket, batches]:::new -- "claim due rows, 10 min lease" --> TDB[(Tracking DB: one row per number, due index, watches)]:::new
-  POL -- "lookup" --> CAR[Carrier APIs]
-  POL -- "subscribe once per number" --> CAR
-  CAR -- "webhooks" --> WH[Webhook receiver: verify, merge]:::new
-  WH -- "merge events, CAS on version" --> TDB
-  POL -- "changed: copy to each watcher, if newer" --> MDB[(Mailbox metadata DB: user_shipment)]
-  WH -- "changed: copy to each watcher" --> MDB
-  MDB -- "shipments changed" --> SYNC[Existing sync push to open clients]
-  classDef new stroke:#f60,stroke-width:3px
-  class POL,TDB,WH new
-```
+![Step 2 · DD2 Fresh status within carrier rate limits](diagrams/step-2.png)
 
 #### DD2 · Keep 50M shipments fresh without exceeding any carrier's quota
 
@@ -156,18 +129,7 @@ flowchart LR
 
 ### Step 3 · DD3 A cheap read path, deletion and privacy
 
-```mermaid
-flowchart LR
-  C[Inbox client] -- "GET shipments, since_version" --> API[Mail API: shipments, 200 ms budget]:::new
-  API -- "one query on the mailbox's shard" --> MDB[(Mailbox metadata DB: messages, user_shipment)]:::new
-  SYNC[Existing sync push] -- "shipments changed" --> C
-  EV[Kafka: mailbox changes: trash, spam, delete, mailbox deleted] --> EX[Extractor: drop message from its shipment]:::new
-  EX -- "last message gone: 1, delete watch" --> TDB[(Tracking DB)]:::new
-  EX -- "2, delete row" --> MDB
-  POL[Pollers: no watch left: delete row, unsubscribe] --> TDB
-  classDef new stroke:#f60,stroke-width:3px
-  class API,MDB,EX,TDB new
-```
+![Step 3 · DD3 A cheap read path, deletion and privacy](diagrams/step-3.png)
 
 #### DD3 · The widget costs one small query, and a deleted email takes its shipment with it
 

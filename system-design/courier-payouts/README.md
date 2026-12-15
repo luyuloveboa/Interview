@@ -2,9 +2,11 @@
 
 **Company tags:** `DoorDash`
 
+PDF: [courier-payouts.pdf](courier-payouts.pdf)
+
 > Part 2 · Design: order events are partitioned by courier and deduplicated; each change recomputes the courier's whole day from its stored events and writes only the difference to a double-entry ledger, so duplicates do nothing and late events become adjustments; every payout is a row with its own id and a ledger hold, sent to the external payment service with that id as the idempotency key and reconciled daily against its settlement file; payout requests are accepted whatever the service's state, instant cash-outs go first, and the weekly batch starts with a \~33 h buffer, so a day-long outage still pays by Wednesday
 
-Diagrams are Mermaid. Orange = new or changed in that step. Idempotency keys against an external payment service, timeouts with an unknown outcome and three-way reconciliation work as in [Payment](../payment/README.md); dedup of an at-least-once event stream as in [Ad Click Aggregator](../ad-click-aggregator/README.md); retries with backoff and a circuit breaker as in [Webhook Delivery](../webhook-delivery/README.md). This design focuses on what differs: pay is a function of a courier's whole day, not of one event, and money goes out to people, not in.
+Idempotency keys against an external payment service, timeouts with an unknown outcome and three-way reconciliation work as in [Payment](../payment/README.md); dedup of an at-least-once event stream as in [Ad Click Aggregator](../ad-click-aggregator/README.md); retries with backoff and a circuit breaker as in [Webhook Delivery](../webhook-delivery/README.md). This design focuses on what differs: pay is a function of a courier's whole day, not of one event, and money goes out to people, not in.
 
 ## Part 1 · Requirements, API and data model
 
@@ -47,18 +49,11 @@ Below the line: dispatch, tips and customer charges, taxes and year-end forms, b
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  ORD[Order service] -- "order events" --> LOG[(Event log)]
-  LOG --> PAY[Pay service: add pay per event]
-  PAY --> DB[(SQL DB: courier balance)]
-  APP[Courier app] -- "earnings, cash out" --> API[API servers]
-  API --> DB
-  API -- "send money" --> PS[External payment service]
-  CRON[Monday cron: pay every balance] --> PS
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -82,20 +77,7 @@ flowchart LR
 
 ### Step 1 · DD1 Correct earnings from duplicate, late and out-of-order events
 
-```mermaid
-flowchart LR
-  ORD[Order service] -- "events, at least once" --> LOG[(Event log, keyed by courier)]:::new
-  LOG --> EARN[Earnings service: dedup, recompute the day, write the difference]:::new
-  RULES[Pay rules, versioned]:::new --> EARN
-  EARN -- "one transaction: event, day, ledger delta" --> LDB[(Ledger DB, sharded by courier)]:::new
-  EARN -- "push new total" --> APP[Courier app]
-  LOG -- "archive" --> OBJ[(Object store: raw events)]:::new
-  CHK[Nightly recompute]:::new --> OBJ
-  CHK -- "compare with stored events" --> LDB
-  CHK -- "re-publish missing events" --> LOG
-  classDef new stroke:#f60,stroke-width:3px
-  class LOG,EARN,RULES,LDB,OBJ,CHK new
-```
+![Step 1 · DD1 Correct earnings from duplicate, late and out-of-order events](diagrams/step-1.png)
 
 #### DD1 · Duplicates do nothing and late events become adjustments
 
@@ -122,19 +104,7 @@ flowchart LR
 
 ### Step 2 · DD2 Exactly-once payouts: ledger and reconciliation
 
-```mermaid
-flowchart LR
-  APP[Courier app] -- "POST cashouts + idempotency key" --> API[API servers]
-  API -- "payout row + ledger hold, one transaction" --> LDB[(Ledger DB: payouts, double-entry ledger)]:::new
-  WK[Weekly job: payout_id = courier + week]:::new --> LDB
-  PW[Payout workers]:::new -- "take requested payouts" --> LDB
-  PW -- "send, idempotency key = payout_id" --> PS[External payment service]
-  PS -- "webhook: paid, failed, returned" --> PW
-  REC[Daily reconciliation]:::new -- "settlement file" --> PS
-  REC -- "payouts, ledger" --> LDB
-  classDef new stroke:#f60,stroke-width:3px
-  class LDB,WK,PW,REC new
-```
+![Step 2 · DD2 Exactly-once payouts: ledger and reconciliation](diagrams/step-2.png)
 
 #### DD2 · Every payout is paid once, and our books match the payment service
 
@@ -160,17 +130,7 @@ flowchart LR
 
 ### Step 3 · DD3 Keep the pay SLA when the payment service is down
 
-```mermaid
-flowchart LR
-  APP[Courier app] -- "cash out, payout state" --> API[API servers]
-  API --> LDB[(Ledger DB: payouts)]
-  WK[Weekly job: Monday 00:00, done by 03:00]:::new --> LDB
-  LDB --> PW[Payout workers: instant first, then weekly]:::new
-  PW --> CB[Circuit breaker, retries with the same payout_id]:::new
-  CB --> PS[External payment service]
-  classDef new stroke:#f60,stroke-width:3px
-  class WK,PW,CB new
-```
+![Step 3 · DD3 Keep the pay SLA when the payment service is down](diagrams/step-3.png)
 
 #### DD3 · Couriers get paid on time through a day-long outage
 

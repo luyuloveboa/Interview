@@ -2,9 +2,11 @@
 
 **Company tags:** `OpenAI`
 
+PDF: [image-sharing-dedup.pdf](image-sharing-dedup.pdf)
+
 > Part 2 · Design: phones upload in resumable parts straight to a staging bucket; a worker strips metadata, hashes the bytes on the server and links the image to one stored blob per distinct content, so a user can never learn whether an image already exists; a 64-bit perceptual hash finds resized or recompressed copies, only among the uploader's own images and public ones, and never merges bytes; access, URLs and CDN entries go by image, never by content, and blobs are freed by reference rows and a delayed sweeper
 
-Diagrams are Mermaid (most Markdown viewers render them). Orange = new or changed in that step. Follower feeds work as in [News Feed](../news-feed/README.md) and matching against a list of known-bad images as in [Content Moderation](../ai-content-moderation/README.md); a learned-embedding index for edited copies would be the one in [Vector Database](../ai-vector-database/README.md). This design focuses on what differs: storing each image once without leaking anything through dedup, finding near-duplicates, and deleting blobs that many users share.
+Follower feeds work as in [News Feed](../news-feed/README.md) and matching against a list of known-bad images as in [Content Moderation](../ai-content-moderation/README.md); a learned-embedding index for edited copies would be the one in [Vector Database](../ai-vector-database/README.md). This design focuses on what differs: storing each image once without leaking anything through dedup, finding near-duplicates, and deleting blobs that many users share.
 
 ## Part 1 · Requirements, API and data model
 
@@ -44,16 +46,11 @@ Below the line: editing and filters, albums, comments and likes, video, search, 
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  CL[Client app] -- "upload bytes" --> API[API servers]
-  API -- "SHA-256: new? store it" --> OS[(Object store: images/sha256)]
-  API --> DB[(SQL database: images, follows)]
-  V[Viewer] -- "GET /images/sha256" --> API
-  API -- "resize on every read" --> OS
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -77,18 +74,7 @@ flowchart LR
 
 ### Step 1 · DD1 Upload once, store once, leak nothing
 
-```mermaid
-flowchart LR
-  CL[Client app] -- "POST /uploads, complete" --> API[API servers]
-  CL -- "PUT parts, presigned, resumable" --> STG[(Staging bucket)]:::new
-  API --> Q[Processing queue]:::new
-  Q --> W[Workers: validate, strip metadata, SHA-256]:::new
-  W -- "hash → blob, add ref" --> BDB[(Blob DB: by hash)]:::new
-  W -- "new content only" --> OS[(Object store: blobs/blob_id)]:::new
-  W -- "image → blob_id" --> DB[(SQL database: images by owner)]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class STG,Q,W,BDB,OS,DB new
-```
+![Step 1 · DD1 Upload once, store once, leak nothing](diagrams/step-1.png)
 
 #### DD1 · Every upload goes all the way, and dedup happens where no one can see it
 
@@ -113,16 +99,7 @@ flowchart LR
 
 ### Step 2 · DD2 Near-duplicates: same photo, resized or recompressed
 
-```mermaid
-flowchart LR
-  W[Workers] -- "new blob: 64-bit perceptual hash" --> BDB[(Blob DB: phash)]:::new
-  W -- "owner's images by band keys" --> DB[(SQL database: images by owner)]
-  W -- "public images only" --> NDX[(Public near-dup index: 2 bands × 32 bits)]:::new
-  NDX -- "≤ 3 bits apart" --> R[Repost links, feed collapse]:::new
-  W -- "match known-bad list" --> MOD[Moderation]
-  classDef new stroke:#f60,stroke-width:3px
-  class BDB,NDX,R new
-```
+![Step 2 · DD2 Near-duplicates: same photo, resized or recompressed](diagrams/step-2.png)
 
 #### DD2 · Find resized copies without letting one user's private photo affect another
 
@@ -147,19 +124,7 @@ flowchart LR
 
 ### Step 3 · DD3 Serve fast, delete safely when many share one blob
 
-```mermaid
-flowchart LR
-  W[Workers] -- "new blob: 256 px + 1080 px" --> REN[(Renditions by blob_id)]:::new
-  V[Viewer] -- "/i/ public, /p/ signed" --> CDN[CDN: edge requires signature on /p/]:::new
-  CDN -- "miss" --> IMG[Image service: check image, map to blob, resize on demand]:::new
-  IMG --> REN
-  DB[(SQL database: images + outbox)]:::new -- "unref(blob, image)" --> BDB[(Blob DB: refs)]
-  GC[Sweeper: zero refs for 35 days and an audit since]:::new --> BDB
-  GC -- "delete bytes" --> REN
-  API[API servers] -- "purge on delete or made private" --> CDN
-  classDef new stroke:#f60,stroke-width:3px
-  class REN,CDN,IMG,DB,GC new
-```
+![Step 3 · DD3 Serve fast, delete safely when many share one blob](diagrams/step-3.png)
 
 #### DD3 · URLs and cache entries per image; bytes freed only when the last reference is gone
 

@@ -1,0 +1,18 @@
+flowchart LR
+FE[Browser SPA: one SSE stream per compare group] -- "save, POST /run-groups, cancel" --> API[API servers: limits, SSE resume]
+FE -- "presigned PUT, missing parts only" --> OBJ[(Object store: parts and outputs over 16 KB)]
+API -- "draft, version, run rows" --> PG[(Postgres: drafts, versions, blobs, runs)]
+API -- "limits, cancel flags, read stream" --> R[(Redis: limits, cancel flags, streams)]
+API -- "hand run to worker" --> RS[Run workers: own run, 30 s lease]
+RS -- "chunks every 50 ms, poll cancel" --> R
+RS -- "run, gateway stops on abort" --> GW[LLM gateway: org limits, metering]
+GW --> M[Model APIs]
+RS -- "parts by hash, long outputs" --> OBJ
+RS -- "final run row if lease owner" --> PG
+V[Viewer with share token] -- "read-only, fork" --> API
+GC[Blob GC: weekly mark and sweep] --> PG
+GC --> OBJ
+classDef new stroke:#f60,stroke-width:3px
+class FE,API,R,RS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class FE,M,V ext

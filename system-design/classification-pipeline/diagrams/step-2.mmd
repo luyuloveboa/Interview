@@ -1,0 +1,18 @@
+flowchart LR
+CL[Client] -- "POST /v1/classify" --> API[API servers]
+CL -- "upload CSV, POST /v1/jobs" --> API
+API -- "rows, wait at most 5 ms" --> EMB[Real-time embedding pool: fixed, 6 GPUs]
+API -- "jobs" --> DB[(SQL DB: projects, jobs, chunks, results)]
+W[Batch workers: fair share by customer] -- "claim chunk, write results" --> DB
+W -- "full batches of 256, length-sorted" --> BP[Batch embedding pool: autoscaled 2-20 GPUs]
+API -- "embeddings" --> HEAD[Classifier head: per project, on CPU]
+W -- "embeddings" --> HEAD
+API -- "unsure rows, 2.5 s cap" --> R[LLM router: schema check, breakers, quota]
+W -- "unsure rows" --> R
+R -- "cache first, spend +=" --> C[(Key-value store: result cache, spend counters)]
+R -- "JSON enum of categories" --> LLM[LLM provider A]
+R -- "breaker open or invalid" --> PB[LLM provider B]
+classDef new stroke:#f60,stroke-width:3px
+class R,C,PB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,LLM,PB ext

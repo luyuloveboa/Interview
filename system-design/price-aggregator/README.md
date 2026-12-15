@@ -2,9 +2,11 @@
 
 **Company tags:** `Databricks`
 
+PDF: [price-aggregator.pdf](price-aggregator.pdf)
+
 > Part 2 · Design: a search server fans out to every seller that carries the ISBN with async I/O, gives each seller its own timeout, circuit breaker and concurrency cap, and streams the lowest prices to the user as they arrive, closing at a 3 s deadline; a shared price cache with a short TTL and a "doesn't carry it" entry cuts seller calls by \~10×, and the price is checked live at checkout; the order row is the work item: workers poll for due orders, claim one with a lease and call the seller with the order id as the idempotency key, asking the seller first on any retry, so a crash, a duplicate or a timeout never loses or doubles an order
 
-Diagrams are Mermaid. Orange = new or changed in that step. Card authorize and capture with idempotency keys work as in [Payment](../payment/README.md); per-endpoint circuit breakers for third parties we don't control come from [Webhook Delivery](../webhook-delivery/README.md); the sharded in-memory cache works as in [Distributed Cache](../distributed-cache/README.md). This design focuses on what differs: asking 200 slow, flaky sellers at once while a user waits, and placing one order with a seller exactly once.
+Card authorize and capture with idempotency keys work as in [Payment](../payment/README.md); per-endpoint circuit breakers for third parties we don't control come from [Webhook Delivery](../webhook-delivery/README.md); the sharded in-memory cache works as in [Distributed Cache](../distributed-cache/README.md). This design focuses on what differs: asking 200 slow, flaky sellers at once while a user waits, and placing one order with a seller exactly once.
 
 ## Part 1 · Requirements, API and data model
 
@@ -41,18 +43,11 @@ Below the line: title or author search (assume a catalog maps it to an ISBN), se
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  US[User] -- "search ISBN" --> API[API servers]
-  API -- "call all 200 sellers, wait for all" --> SEL[Seller APIs]
-  API --> DB[(SQL DB: sellers, orders)]
-  US -- "place order" --> API
-  API -- "1 insert order, 2 publish" --> Q[Message queue]
-  Q --> W[Order workers]
-  W -- "place order" --> SEL
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -74,16 +69,7 @@ flowchart LR
 
 ### Step 1 · DD1 Async fan-out with deadlines
 
-```mermaid
-flowchart LR
-  US[User] -- "GET /search, SSE stream" --> SS[Search servers: async fan-out]:::new
-  SS -- "seller list, cached in memory" --> DB[(SQL DB: sellers, orders)]
-  SS -- "per-seller timeout, breaker, concurrency cap" --> AD[Seller adapters]:::new
-  AD --> SEL[Seller APIs]
-  SS -- "lowest 10 every 200 ms, then done at 3 s" --> US
-  classDef new stroke:#f60,stroke-width:3px
-  class SS,AD new
-```
+![Step 1 · DD1 Async fan-out with deadlines](diagrams/step-1.png)
 
 #### DD1 · Ask every seller at once, show prices as they arrive, stop at 3 s
 
@@ -108,17 +94,7 @@ flowchart LR
 
 ### Step 2 · DD2 Cache prices without lying to the user
 
-```mermaid
-flowchart LR
-  US[User] -- "GET /search" --> SS[Search servers]
-  SS -- "1 read all offers for the ISBN" --> PC[(Price cache: ISBN to offers by seller)]:::new
-  SS -- "2 call only stale or missing sellers" --> AD[Seller adapters + rate limit per seller]:::new
-  AD --> SEL[Seller APIs]
-  SS -- "3 write back answers, late ones too" --> PC
-  US -- "checkout: live price" --> SS
-  classDef new stroke:#f60,stroke-width:3px
-  class PC,AD new
-```
+![Step 2 · DD2 Cache prices without lying to the user](diagrams/step-2.png)
 
 #### DD2 · Most prices come from the cache, the checkout price is live
 
@@ -143,16 +119,7 @@ flowchart LR
 
 ### Step 3 · DD3 Place each order exactly once
 
-```mermaid
-flowchart LR
-  US[User] -- "POST /orders + idempotency key" --> OS[Order service]:::new
-  OS -- "insert order row, state pending" --> DB[(SQL DB: orders)]:::new
-  W[Order workers: claim, call, record]:::new -- "every 100 ms claim due orders with a lease" --> DB
-  W -- "authorize, capture, void; key = order_id + step" --> PSP[Payment provider]
-  W -- "place order, key = order_id" --> SEL[Seller APIs]
-  classDef new stroke:#f60,stroke-width:3px
-  class OS,DB,W new
-```
+![Step 3 · DD3 Place each order exactly once](diagrams/step-3.png)
 
 #### DD3 · The order row is the work item, the order id is the seller's idempotency key
 

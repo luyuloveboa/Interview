@@ -1,0 +1,15 @@
+flowchart LR
+CL[Client] -- "POST /queries + idempotency key" --> API[API servers x6: SSE, seq:offset resume]
+CL -- "SSE + last event id, any server" --> API
+API -- "insert, backfill after seq" --> DB[(Jobs DB: queries, event log)]
+API -- "tail live entries" --> SC[(Stream cache: per-query log, 3 shards)]
+W[Agent workers x40: lease, replay, checkpoint] -- "claim SKIP LOCKED, fenced appends" --> DB
+W -- "then event or answer chunk" --> SC
+W -- "outputs over 8 KB" --> OS[(Object store: big outputs, answers)]
+API -- "final answer" --> OS
+W -- "search" --> SP[Search provider]
+W -- "LLM calls" --> LP[LLM provider]
+classDef new stroke:#f60,stroke-width:3px
+class API,SC new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,SP,LP ext

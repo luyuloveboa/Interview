@@ -2,9 +2,11 @@
 
 **Company tags:** `Notion`
 
+PDF: [calendar-service.pdf](calendar-service.pdf)
+
 > Part 2 · Design: Postgres sharded by organization, so every query is a local join; times are ranges with GiST indexes, and the organizer is an attendee too, so "everything I see this week" is one indexed lookup on my attendee rows, edge overlaps included and no duplicates, and free/busy is the same join merged with range_agg; a recurring event keeps its RRULE as the truth and materializes one row per instance (per event, not per attendee) 12 months ahead, exceptions being marked instance rows; an edit is one event row plus, only for a time change, one UPDATE over its attendees, with version checks against lost updates and an outbox that fans out notices; reminders are a per-shard scan of instances by start time, so no reminder rows need keeping in sync
 
-Diagrams are Mermaid. Orange = new or changed in that step. The transactional outbox works as in [Webhook Delivery](../webhook-delivery/README.md); push and email with idempotency keys go through [Notification System](../notification-system/README.md); per-item delayed jobs, the alternative for reminders, are in [Job Scheduler](../job-scheduler/README.md). This design focuses on what differs: time-range queries in SQL, recurring rules, and one change that reaches thousands of people.
+The transactional outbox works as in [Webhook Delivery](../webhook-delivery/README.md); push and email with idempotency keys go through [Notification System](../notification-system/README.md); per-item delayed jobs, the alternative for reminders, are in [Job Scheduler](../job-scheduler/README.md). This design focuses on what differs: time-range queries in SQL, recurring rules, and one change that reaches thousands of people.
 
 ## Part 1 · Requirements, API and data model
 
@@ -50,16 +52,11 @@ All on Postgres; the core DDL is in DD1.
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  APP[Web and mobile apps] -- "views, edits, RSVP, free/busy" --> API[Calendar API]
-  API --> PG[(Postgres: users, calendars, events, attendees)]
-  API -- "invite and update emails, inside the request" --> MAIL[Email sender]
-  CRON[Reminder cron, every minute] -- "scan upcoming events" --> PG
-  CRON --> PUSH[Push and email]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -83,16 +80,7 @@ flowchart LR
 
 ### Step 1 · DD1 Schema, window query and free/busy
 
-```mermaid
-flowchart LR
-  APP[Web and mobile apps] --> API[Calendar API: routes by organization]:::new
-  API -- "org to shard, cached" --> DIR[(Shard directory)]:::new
-  API -- "window and free/busy SQL" --> S1[(Postgres shard: ranges + GiST indexes)]:::new
-  API -- "users in other orgs, in parallel" --> S2[(Postgres shard N)]:::new
-  S1 --> R1[(2 replicas, commit waits for either)]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class API,DIR,S1,S2,R1 new
-```
+![Step 1 · DD1 Schema, window query and free/busy](diagrams/step-1.png)
 
 #### DD1 · Every event in a window exactly once, and free/busy for a group, from indexes
 
@@ -211,14 +199,7 @@ GROUP BY u.user_id;
 
 ### Step 2 · DD2 Recurring events with exceptions
 
-```mermaid
-flowchart LR
-  API[Calendar API] -- "rule edit: upsert instances, one transaction" --> PG[(Postgres: events.rrule + occurrences)]:::new
-  MAT[Materializer, per shard, daily]:::new -- "series with under 11 months materialized" --> PG
-  API -- "beyond the horizon: expand rule in memory" --> LIB[RRULE expander, in the API]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class PG,MAT,LIB new
-```
+![Step 2 · DD2 Recurring events with exceptions](diagrams/step-2.png)
 
 #### DD2 · RRULE as the truth, instances materialized per event
 
@@ -243,16 +224,7 @@ flowchart LR
 
 ### Step 3 · DD3 Editing an event with thousands of attendees
 
-```mermaid
-flowchart LR
-  API[Calendar API] -- "one transaction: event, instances, attendees, outbox row" --> PG[(Postgres shard)]:::new
-  NOT[Notifier]:::new -- "outbox, 60 s quiet, pages of 1k attendees" --> PG
-  NOT -- "key = event, version, email" --> NS[Notification system: push, email]
-  NOT -- "versioned update" --> MIR[Mirror importer on other orgs' shards]:::new
-  MIR --> PG2[(Postgres shard N)]
-  classDef new stroke:#f60,stroke-width:3px
-  class PG,NOT,MIR new
-```
+![Step 3 · DD3 Editing an event with thousands of attendees](diagrams/step-3.png)
 
 #### DD3 · Big edits commit fast, RSVPs never answer the wrong time, notices go out once
 
@@ -276,14 +248,7 @@ flowchart LR
 
 ### Step 4 · DD4 Reminders at scale
 
-```mermaid
-flowchart LR
-  SC[Reminder scanner, one per shard, advisory lock]:::new -- "instances starting at minute + offset" --> PG[(Postgres shard: occurrences_start index, cursor)]:::new
-  SC -- "key = event, instance, start, user, offset" --> NS[Notification system: push, email]
-  API[Calendar API] -- "change with a reminder due within 30 s: send now" --> NS
-  classDef new stroke:#f60,stroke-width:3px
-  class SC,PG new
-```
+![Step 4 · DD4 Reminders at scale](diagrams/step-4.png)
 
 #### DD4 · Every reminder at its minute, with no reminder rows to keep in sync
 

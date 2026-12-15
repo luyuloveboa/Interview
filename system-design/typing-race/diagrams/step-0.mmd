@@ -1,0 +1,6 @@
+flowchart LR
+CL[Clients] -- "POST progress every 1 s" --> API[API servers]
+CL -- "GET race state every 1 s" --> API
+API --> PG[(Postgres: races, progress, results)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

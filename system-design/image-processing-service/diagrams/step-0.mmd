@@ -1,0 +1,10 @@
+flowchart LR
+CL[Client] -- "submit batch" --> API[API servers]
+API --> PG[(Postgres: batches)]
+API -- "one message per batch" --> Q[(Queue)]
+Q --> W[Worker: whole batch in a 16-thread pool]
+W -- "read inputs, write outputs" --> OBJ[(Object store)]
+W -- "batch done" --> PG
+classDef new stroke:#f60,stroke-width:3px
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

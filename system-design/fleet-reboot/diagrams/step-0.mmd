@@ -1,0 +1,7 @@
+flowchart LR
+OP[Operator] -- "start rollout" --> CTL[Controller script, state in memory]
+CTL -- "next 100 machines in list order" --> INV[(Machine inventory)]
+CTL -- "ssh: install + reboot" --> M[GPU machines]
+CTL -- "ping until it answers" --> M
+classDef ext fill:#fff,stroke:#8c8c8c
+class OP ext

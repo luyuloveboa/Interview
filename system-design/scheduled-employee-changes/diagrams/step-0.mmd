@@ -1,0 +1,10 @@
+flowchart LR
+UI[Admin UI: Edit tab, History tab] -- "schedule, edit, cancel, view history" --> API[Employee API: reads the employees row]
+API --> DB[(Employee DB: employees + employee_history)]
+READ[Internal readers: org chart, search, exports] -- "SQL on employees" --> DB
+CRON[Existing job runner: daily at midnight UTC] --> APP[Applier job: copies due rows into employees]
+APP --> DB
+APP -- "publish after commit" --> BUS[Existing event bus]
+BUS --> PAY[Payroll]
+classDef ext fill:#fff,stroke:#8c8c8c
+class UI,PAY ext

@@ -1,0 +1,15 @@
+flowchart LR
+LW[Lawyer UI] -- "upload, start review" --> API[API servers]
+API --> OS[(Object store: files)]
+API --> PAR[Parser: clauses with ids, offsets, headings]
+PAR -- "embed each clause once" --> EMB[Embedding model]
+PAR --> DB[(Relational DB: clauses, rule tasks, result cache)]
+W[Rule workers: one leased task per rule] -- "lease task, write finding" --> DB
+W -- "rule + about 2k clause tokens" --> GW[Model gateway: per-firm token quota]
+GW -- "large model; small for missing check" --> LLM[Large model]
+LW -- "view findings as they stream" --> API
+API --> DB
+classDef new stroke:#f60,stroke-width:3px
+class PAR,EMB,DB,W,GW new
+classDef ext fill:#fff,stroke:#8c8c8c
+class LW ext

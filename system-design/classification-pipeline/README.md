@@ -2,9 +2,11 @@
 
 **Company tags:** `Scale AI`
 
+PDF: [classification-pipeline.pdf](classification-pipeline.pdf)
+
 > Part 2 · Design: real-time calls and batch jobs run on separate GPU pools of the same embedding model, each batched its own way (a few ms of waiting for real-time, full length-sorted batches for jobs); a per-project classifier head labels every row and only rows it isn't sure about go to an LLM, whose answer must pass a schema check, with two providers behind circuit breakers, a result cache and a per-project budget; a job is split into 1,000-row chunks that workers lease, each committed once as its own result file, so a crash redoes one chunk and never re-pays the LLM for an answered row
 
-Diagrams are Mermaid. Orange = new or changed in that step. Leasing shards from a database works as in [Batch Inference](../ai-batch-inference/README.md) (DD3), and provider failover with circuit breakers as in [LLM API Gateway](../llm-api-gateway/README.md) (DD2); this design focuses on what differs: two traffic shapes on one embedding model, an LLM only for hard rows, and results that are exactly one per input row.
+Leasing shards from a database works as in [Batch Inference](../ai-batch-inference/README.md) (DD3), and provider failover with circuit breakers as in [LLM API Gateway](../llm-api-gateway/README.md) (DD2); this design focuses on what differs: two traffic shapes on one embedding model, an LLM only for hard rows, and results that are exactly one per input row.
 
 ## Part 1 · Requirements, API and data model
 
@@ -47,16 +49,11 @@ Below the line: human review of flagged rows, fine-tuning the embedding model pe
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  CL[Client] -- "classify rows, upload CSV" --> API[API servers]
-  API -- "one row per call" --> EMB[Embedding model server: GPU]
-  API -- "low confidence: free-text prompt" --> LLM[LLM provider]
-  API -- "loop over the CSV in-process" --> DB[(SQL DB: projects, jobs, results)]
-  CL -- "download results" --> API
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -80,19 +77,7 @@ flowchart LR
 
 ### Step 1 · DD1 Separate real-time from batch, and batch the GPU
 
-```mermaid
-flowchart LR
-  CL[Client] -- "POST /v1/classify" --> API[API servers]
-  API -- "rows, max wait 5 ms" --> RTP[Real-time embedding pool: fixed size]:::new
-  CL -- "POST /v1/jobs" --> API
-  API --> DB[(SQL DB: projects, jobs, chunks)]
-  W[Batch workers]:::new -- "claim work" --> DB
-  W -- "full batches of 256, sorted by length" --> BP[Batch embedding pool: autoscaled]:::new
-  API -- "classifier head per project, in memory" --> HEAD[Classify on CPU]:::new
-  W --> HEAD
-  classDef new stroke:#f60,stroke-width:3px
-  class RTP,W,BP,HEAD new
-```
+![Step 1 · DD1 Separate real-time from batch, and batch the GPU](diagrams/step-1.png)
 
 #### DD1 · Real-time never waits behind a job, and every GPU call is a full batch
 
@@ -117,18 +102,7 @@ flowchart LR
 
 ### Step 2 · DD2 LLM for hard rows: validated, failover, bounded cost
 
-```mermaid
-flowchart LR
-  API[API servers] -- "low-confidence rows" --> R[LLM router: budget, circuit breakers]:::new
-  W[Batch workers] -- "low-confidence rows" --> R
-  R -- "cache first" --> C[(LLM result cache)]:::new
-  R --> PA[LLM provider A]
-  R -- "on breaker open or bad output" --> PB[LLM provider B]:::new
-  R --> V[Schema check: JSON, category in project set]:::new
-  V -- "still invalid after B: classifier answer, needs_review" --> R
-  classDef new stroke:#f60,stroke-width:3px
-  class R,C,PB,V new
-```
+![Step 2 · DD2 LLM for hard rows: validated, failover, bounded cost](diagrams/step-2.png)
 
 #### DD2 · Every LLM answer is a valid category, outages degrade, spend is capped
 
@@ -153,19 +127,7 @@ flowchart LR
 
 ### Step 3 · DD3 Resumable jobs, exactly one result per row
 
-```mermaid
-flowchart LR
-  CL[Client] -- "upload by signed URL" --> OS[(Object store: input, chunk files, output)]:::new
-  CL -- "POST /v1/jobs + idempotency key" --> API[API servers]
-  API -- "create job once" --> DB[(SQL DB: jobs, chunks with epoch and lease)]:::new
-  W[Batch workers] -- "first task: validate, cut chunks" --> DB
-  W -- "lease chunk, commit if epoch matches" --> DB
-  W -- "read byte range, write chunk file per epoch" --> OS
-  W -- "LLM answers" --> C[(LLM result cache)]
-  ASM[Assembler: chunk files in order]:::new --> OS
-  classDef new stroke:#f60,stroke-width:3px
-  class OS,DB,ASM new
-```
+![Step 3 · DD3 Resumable jobs, exactly one result per row](diagrams/step-3.png)
 
 #### DD3 · A crash redoes one chunk, never a whole job, and never re-pays an answered row
 

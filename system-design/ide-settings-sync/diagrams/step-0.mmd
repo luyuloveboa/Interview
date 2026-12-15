@@ -1,0 +1,7 @@
+flowchart LR
+ED[Editors] -- "startup + poll every 5 min: effective settings" --> API[Settings API]
+ED -- "PUT whole user JSON" --> API
+AD[Team admin console] -- "PUT whole team JSON" --> API
+API -- "merge layers on read" --> PG[(Postgres: one JSON per user and team)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class ED ext

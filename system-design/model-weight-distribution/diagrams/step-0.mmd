@@ -1,0 +1,8 @@
+flowchart LR
+OP[Operator] --> CO[Coordinator]
+CO --> PG[(Distribution DB)]
+CO -- "start: artifact, targets" --> AG[Agent on each of 10,000 machines]
+AG -- "GET whole checkpoint" --> S3[(Object store, DC 1)]
+AG -- "progress" --> CO
+classDef ext fill:#fff,stroke:#8c8c8c
+class OP ext

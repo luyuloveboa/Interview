@@ -1,0 +1,27 @@
+flowchart LR
+U[User: chat, tap Approve] -- "chat" --> CS[Planner: LLM loop, read tools only]
+CS -- "LLM calls" --> LLM[LLM provider]
+CS -- "search, filter by handle" --> SL[Search layer: normalize, fan out, 4 s]
+SL -- "5 to 15 min TTL" --> RD[(Redis cache: results by handle)]
+SL -- "parallel, breaker per partner" --> P[Partner APIs: airlines, hotels]
+CS -- "propose_itinerary handles" --> QS[Quote builder: total in code, 15 min expiry]
+QS -- "quote and change quote rows" --> DB[(SQL DB: bookings, steps, watches, events)]
+CS -- "save chat" --> DB
+CS -- "change quote card via push" --> U
+U -- "Approve: quote_id + hash" --> BA[Booking API: approvals, partner webhooks]
+P -- "signed schedule-change webhooks" --> BA
+BA -- "booking row, trip event" --> DB
+BW[Booking workers: live reprice, then saga] -- "claim, steps, insert watches" --> DB
+BW -- "traveler ids" --> V[(Traveler vault: passport details)]
+BW -- "reprice, hold, book, ticket" --> P
+BW -- "authorize, capture with key" --> PSP[Payment provider]
+RC[Reconciler: hourly, voids and refunds] -- "compare to bookings" --> DB
+RC --> PSP
+RC -- "release stale holds" --> P
+WW[Watch workers: due rows, rule in code] -- "claim due rows, rule bookings" --> DB
+WW -- "reprice every 6 h" --> SL
+WW -- "worthwhile change: wake turn" --> CS
+classDef new stroke:#f60,stroke-width:3px
+class DB,BA,WW new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,LLM,P,PSP ext

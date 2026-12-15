@@ -1,0 +1,25 @@
+flowchart LR
+C[Customer] -- "images, static pages" --> CDN[CDN: images, static pages]
+C -- "search, browse" --> API[Browse API]
+C -- "cart, checkout" --> CK[Checkout API: own instances]
+API --> Search[(Search index)]
+API -- "pages and badges, 5 min" --> Cache[(Cache)]
+API -- "cache miss: read replica" --> DB[(Postgres + replica: inventory reserved, reservations)]
+CK -- "re-read price and stock; order + holds, PAID + outbox row in one tx" --> DB
+CK -- "one intent, key = order id" --> Pay[Payment provider]
+Pay -- "webhook" --> CK
+DB --> Outbox[(Outbox table)]
+Outbox --> Relay[Relay: publish, mark sent]
+Relay --> T[Topic / SNS]
+T --> Q1[Fulfilment queue] --> Ful[Fulfilment: dedupe on order id]
+Ful -- "shipment row, unique order id; stock down" --> DB
+T --> Q2[Indexer queue] --> Indexer[Search indexer: writes by version]
+Indexer --> Search
+T --> Q3[Refund queue] --> Refund[Refund worker]
+Refund -- "key = refund:order_id" --> Pay
+Sweeper[Sweeper job: expires 10-min holds] -- "release HELD once" --> DB
+Sweeper -- "cancel intent first" --> Pay
+classDef new stroke:#f60,stroke-width:3px
+class CDN,API,CK,Search,Cache,Q2,Indexer new
+classDef ext fill:#fff,stroke:#8c8c8c
+class C,CDN,Pay ext

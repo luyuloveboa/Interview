@@ -1,0 +1,16 @@
+flowchart LR
+ADM[Tenant admin] -- "connect app" --> API[API + query service: principal filter, final check]
+CR[Crawler: nightly full crawl] -- "list + fetch every item" --> APPS[Source apps]
+CR -- "items + source ACLs" --> NORM[ACL normalizer: app ids to employee ids]
+NORM -- "items, containers, ACLs" --> ITEM[(Item store: items, containers, ACLs)]
+NORM -- "chunks + allow principals" --> IDX[(Search index: BM25, allow field)]
+APPS -- "users, groups" --> DIR[Directory + app group sync]
+DIR --> PRIN[(Principal store: user to groups)]
+U[Employee] -- "search" --> API
+API -- "user to principals, cached 1 min" --> PRIN
+API -- "tenant + allow filter inside search" --> IDX
+API -- "final check on top 50" --> ITEM
+classDef new stroke:#f60,stroke-width:3px
+class API,NORM,ITEM,IDX,DIR,PRIN new
+classDef ext fill:#fff,stroke:#8c8c8c
+class ADM,APPS,U ext

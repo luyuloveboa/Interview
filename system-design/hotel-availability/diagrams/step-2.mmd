@@ -1,0 +1,16 @@
+flowchart LR
+U[Users] -- "search, hotel page" --> SN[Search nodes: whole availability index in RAM]
+U -- "hold, confirm" --> API[Hotel API: holds re-check the primary]
+API -- "lock nights in order, held += rooms" --> DB[(Postgres shards: by hotel_id, inventory, bookings)]
+API -- "authorize, capture, void" --> PAY[Payment service]
+CM[Partner channel managers] -- "push counts and rates" --> API
+SW[Hold sweeper: per shard, every 10 s] -- "expire, held -= rooms" --> DB
+RC[Reconciler: stuck paying, uncaptured] -- "fail and release, or recapture" --> DB
+RC -- "void or capture, same key" --> PAY
+DB -- "CDC from WAL: full rows" --> K[Kafka: inventory + catalog changes, key hotel_id]
+K -- "every node reads all partitions" --> SN
+SN -- "snapshot + offsets every 15 min" --> OBJ[(Object store: index snapshots)]
+classDef new stroke:#f60,stroke-width:3px
+class SN,API,K,OBJ new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,PAY,CM ext

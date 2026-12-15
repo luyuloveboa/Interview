@@ -2,9 +2,11 @@
 
 **Company tags:** `OpenAI`
 
+PDF: [smart-grid.pdf](smart-grid.pdf)
+
 > Part 2 · Design: devices hold MQTT connections; telemetry flows through Kafka into live rollups; every device has a desired / reported state record; fleet commands are expiring overrides, planned and checked against measured load
 
-Diagrams are Mermaid (GitHub renders them). Orange = new or changed in that step. Generic metrics storage (TSDB, rollups, retention) is covered in [Metrics Monitoring](../metrics-monitoring/README.md); this design focuses on device connections, commands and grid events.
+Generic metrics storage (TSDB, rollups, retention) is covered in [Metrics Monitoring](../metrics-monitoring/README.md); this design focuses on device connections, commands and grid events.
 
 ## Part 1 · Requirements, API and data model
 
@@ -59,15 +61,11 @@ Below the line: billing, firmware updates, forecasting which devices to use, dev
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  DV[Devices] -- "HTTP POST telemetry" --> API[API servers]
-  DV -- "GET /commands every 60 s" --> API
-  US[Homeowner / operator] --> API
-  API --> PG[(Postgres: devices, telemetry rows, commands)]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -91,20 +89,7 @@ flowchart LR
 
 ### Step 1 · DD1 Telemetry ingest and live usage
 
-```mermaid
-flowchart LR
-  DV[Devices] -- "MQTT, persistent connection" --> BR[MQTT brokers, ~100]:::new
-  BR --> KF[(Kafka, by device_id)]:::new
-  KF --> SP[Stream processor: 10 s rollups per home / feeder / region]:::new
-  SP --> RD[(Redis: latest value per device + rollups)]:::new
-  SP --> TS[(Time-series DB: rollups)]:::new
-  KF --> OB[(Object store: raw Parquet)]:::new
-  US[Homeowner / operator] --> API[API servers]
-  API --> RD
-  API --> TS
-  classDef new stroke:#f60,stroke-width:3px
-  class BR,KF,SP,RD,TS,OB new
-```
+![Step 1 · DD1 Telemetry ingest and live usage](diagrams/step-1.png)
 
 #### DD1 · Take 1M messages/s and keep dashboards 5 s fresh
 
@@ -128,19 +113,7 @@ flowchart LR
 
 ### Step 2 · DD2 Commands: desired and reported state
 
-```mermaid
-flowchart LR
-  US[Homeowner / operator] --> API[API servers]
-  API -- "write desired, version + 1" --> SH[(Shadow store: desired / reported per device)]:::new
-  API -- "device_id → broker" --> CR[(Connection registry)]:::new
-  API -- "publish desired" --> BR[MQTT brokers]
-  BR --> DV[Devices: apply, enforce own limits]:::new
-  DV -- "reported, version" --> BR
-  BR --> KF[(Kafka)] --> RC[Reconciler: pending set, resend after 30 s]:::new
-  RC --> SH
-  classDef new stroke:#f60,stroke-width:3px
-  class SH,CR,DV,RC new
-```
+![Step 2 · DD2 Commands: desired and reported state](diagrams/step-2.png)
 
 #### DD2 · Apply the latest command exactly once, even after an outage
 
@@ -165,21 +138,7 @@ flowchart LR
 
 ### Step 3 · DD3 Grid events: fan-out, fail-safe, closed loop
 
-```mermaid
-flowchart LR
-  OP[Grid operator] --> API[API servers]
-  API --> GE[(Grid events)]
-  API --> PL[Planner: pick devices by flexibility, 20% margin]:::new
-  PL -- "read 15-min average power, opt-in" --> RD[(Redis: current values + 15-min averages)]
-  PL -- "batched override writes, expires_at" --> SH[(Shadow store)]
-  PL -- "per-broker device lists" --> BR[MQTT brokers: local fan-out]:::new
-  PL -- "chosen device ids per batch" --> ED[(Event devices)]
-  BR --> DV[Devices]
-  SP[Stream processor: chosen devices' drop vs frozen baseline, minus control group]:::new --> PL
-  ED -- "event's devices + baselines" --> SP
-  classDef new stroke:#f60,stroke-width:3px
-  class PL,BR,SP new
-```
+![Step 3 · DD3 Grid events: fan-out, fail-safe, closed loop](diagrams/step-3.png)
 
 #### DD3 · Cut 200 MW in 60 s, safely
 

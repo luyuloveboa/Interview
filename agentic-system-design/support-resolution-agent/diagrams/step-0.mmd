@@ -1,0 +1,10 @@
+flowchart LR
+CU[Customer: chat, email, phone] --> CG[Channel gateway, ASR and TTS for phone]
+CG --> AG[Agent workers: one LLM tool loop per turn]
+AG -- "vector search" --> VI[(Vector index, rebuilt nightly)]
+AG -- "any API, tenant admin credentials" --> TA[Tenant account APIs]
+AG -- "conversation" --> DB[(Postgres)]
+AG -- "model says escalate" --> HD[Tenant helpdesk, human agents]
+AG -- "LLM calls" --> LLM[LLM provider]
+classDef ext fill:#fff,stroke:#8c8c8c
+class CU,TA,HD,LLM ext

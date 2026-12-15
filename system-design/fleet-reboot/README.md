@@ -2,9 +2,11 @@
 
 **Company tags:** `CoreWeave`
 
+PDF: [fleet-reboot.pdf](fleet-reboot.pdf)
+
 > Part 2 · Design: a planner admits machines one at a time into a sliding window, only while every budget (cluster, rack, customer reservation) has room and the wave's failure rate is under its threshold; each machine walks a state machine (cordon, drain with a checkpoint grace period, install to the spare slot, reboot, health check) with a deadline per state, falls back to its old slot or a power cycle over the out-of-band network, and goes to repair when stuck; all state lives in one SQL database behind a single leader with a fenced lease, and every action is keyed and checked against the machine's boot id, so a crashed controller resumes without rebooting anything twice
 
-Diagrams are Mermaid. Orange = new or changed in that step. Draining uses the preempt-with-grace signal and requeue from [GPU Cluster Scheduling](../ai-gpu-cluster-scheduling/README.md), and the wave gating is a simpler cousin of the canary gates in [Model Rollout](../ai-model-rollout/README.md); this design focuses on what differs: taking machines away safely, one machine's life through a reboot, and surviving our own crashes.
+Draining uses the preempt-with-grace signal and requeue from [GPU Cluster Scheduling](../ai-gpu-cluster-scheduling/README.md), and the wave gating is a simpler cousin of the canary gates in [Model Rollout](../ai-model-rollout/README.md); this design focuses on what differs: taking machines away safely, one machine's life through a reboot, and surviving our own crashes.
 
 ## Part 1 · Requirements, API and data model
 
@@ -46,15 +48,11 @@ Below the line: building and testing the image, the repair workflow after hand-o
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  OP[Operator] -- "start rollout" --> CTL[Controller script, state in memory]
-  CTL -- "next 100 machines in list order" --> INV[(Machine inventory)]
-  CTL -- "ssh: install + reboot" --> M[GPU machines]
-  CTL -- "ping until it answers" --> M
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -78,18 +76,7 @@ flowchart LR
 
 ### Step 1 · DD1 Plan batches under capacity limits
 
-```mermaid
-flowchart LR
-  OP[Operator] -- "POST /rollouts: waves, limits" --> CTL[Rollout controller]
-  CTL --> DB[(SQL DB: rollouts, machine tasks)]:::new
-  PL[Planner: sliding window per cluster]:::new -- "admit if cluster, rack, reservation have room" --> DB
-  PL -- "machines out of service, reservations" --> INV[(Inventory + reservations)]
-  GATE[Wave gate: failure rate]:::new -- "pause or open next wave" --> PL
-  CTL -- "cordon, drain with grace" --> SCH[Job scheduler]:::new
-  SCH -- "checkpoint, requeue on updated machines" --> M[GPU machines]
-  classDef new stroke:#f60,stroke-width:3px
-  class DB,PL,GATE,SCH new
-```
+![Step 1 · DD1 Plan batches under capacity limits](diagrams/step-1.png)
 
 #### DD1 · Never more than the limit down, and a bad version stops early
 
@@ -115,17 +102,7 @@ flowchart LR
 
 ### Step 2 · DD2 One machine: drain, reboot, check, and what if it sticks
 
-```mermaid
-flowchart LR
-  CTL[Controller: state machine per machine, deadline per state]:::new --> DB[(SQL DB: machine tasks)]
-  CTL -- "drain" --> SCH[Job scheduler]
-  CTL -- "install to spare slot, reboot, health check" --> AG[Node agent]:::new
-  AG -- "heartbeat: boot id, versions, health result" --> CTL
-  CTL -- "stuck: power cycle" --> BMC[BMC on out-of-band network]:::new
-  CTL -- "failed: hand off" --> REP[Repair queue]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class CTL,AG,BMC,REP new
-```
+![Step 2 · DD2 One machine: drain, reboot, check, and what if it sticks](diagrams/step-2.png)
 
 #### DD2 · Every machine ends healthy and in service, or rolled back, or in repair
 
@@ -151,16 +128,7 @@ flowchart LR
 
 ### Step 3 · DD3 Survive the controller's own crash
 
-```mermaid
-flowchart LR
-  CA[Controller A: leader]:::new -- "lease renew every 10 s, epoch" --> DB[(SQL DB: rollouts, tasks, lease)]:::new
-  CB[Controller B: standby]:::new -.-> DB
-  CA -- "command keyed by task, attempt, epoch" --> AG[Node agent: skips work already done]:::new
-  AG -- "boot id, versions, step" --> CA
-  CA -- "power state, power cycle" --> BMC[BMC on out-of-band network]
-  classDef new stroke:#f60,stroke-width:3px
-  class CA,CB,DB,AG new
-```
+![Step 3 · DD3 Survive the controller's own crash](diagrams/step-3.png)
 
 #### DD3 · A crash costs a minute, and no machine reboots twice
 

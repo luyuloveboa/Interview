@@ -2,9 +2,11 @@
 
 **Company tags:** `Harvey`
 
+PDF: [secure-data-room.pdf](secure-data-room.pdf)
+
 > Part 2 · Design: files, folders and matters are one tree, and access comes from grants on any node that flow down to everything below, worked out at read time from the node's ancestors, so a listing costs a few indexed queries and a revoke is one row; files upload in resumable parts straight to a staging bucket, a worker hashes them on the server, keeps one blob per distinct content inside each firm and encrypts it under that firm's own key; every request writes a durable, hash-chained audit event before it gets an answer, and downloads stream through our servers and are re-checked every 8 MB and at least once a second, so a revoke takes effect on the next request
 
-Diagrams are Mermaid (most Markdown viewers render them). Orange = new or changed in that step. Resumable presigned uploads, dedup that leaks nothing and freeing blobs with reference rows and a delayed sweeper work as in [Image Sharing with Deduplication](../image-sharing-dedup/README.md) (DD2), and asking AI questions over the documents with permission-filtered retrieval as in [RAG Document Q&A](../rag-document-qa/README.md); this design focuses on what differs: inherited permissions that are fast to check, per-firm encryption, and an audit trail with instant revocation.
+Resumable presigned uploads, dedup that leaks nothing and freeing blobs with reference rows and a delayed sweeper work as in [Image Sharing with Deduplication](../image-sharing-dedup/README.md) (DD2), and asking AI questions over the documents with permission-filtered retrieval as in [RAG Document Q&A](../rag-document-qa/README.md); this design focuses on what differs: inherited permissions that are fast to check, per-firm encryption, and an audit trail with instant revocation.
 
 ## Part 1 · Requirements, API and data model
 
@@ -48,16 +50,11 @@ Below the line: AI review and search over the documents, real-time co-editing, r
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  CL[Client: firm user or outside guest] -- "upload whole file, list, share" --> API[API servers]
-  API --> DB[(SQL DB: folders, files, ACL copied onto each file)]
-  API -- "store file" --> OBJ[(Object store: files)]
-  CL -- "download via presigned URL, 1 h" --> OBJ
-  API -- "log lines" --> LOGS[App logs]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -81,15 +78,7 @@ flowchart LR
 
 ### Step 1 · DD1 Permission model: grants inherited at read time
 
-```mermaid
-flowchart LR
-  CL[Client: firm user or outside guest] -- "list folder, open file" --> API[API servers]
-  ADM[Workspace manager] -- "grant, revoke, link with expiry" --> API
-  API -- "one check per listing" --> PC[Permission check: walk ancestors, match grants]:::new
-  PC --> DB[(SQL DB sharded by tenant: nodes, grants, groups, walls)]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class PC,DB new
-```
+![Step 1 · DD1 Permission model: grants inherited at read time](diagrams/step-1.png)
 
 #### DD1 · Fast permission checks on any folder, with inheritance, walls and expiry
 
@@ -114,19 +103,7 @@ flowchart LR
 
 ### Step 2 · DD2 Resumable upload, per-firm encryption, dedup inside a firm
 
-```mermaid
-flowchart LR
-  CL[Client] -- "POST /uploads, then /complete" --> API[API servers]
-  CL -- "PUT 8 MB parts, resumable" --> STG[(Staging bucket)]:::new
-  API -- "version row + job row" --> DB[(SQL DB: nodes, versions, blobs, jobs)]:::new
-  DB -- "claim job" --> WK[Ingest workers: hash, scan, encrypt]:::new
-  STG --> WK
-  WK -- "new data key, wrapped" --> KS[Key service: one key per firm, in HSM]:::new
-  WK -- "encrypted object, deleted on a dedup hit" --> OBJ[(Object store: blobs)]:::new
-  SW[Sweeper: zero refs for 30 days, orphan objects after 1 day]:::new --> OBJ
-  classDef new stroke:#f60,stroke-width:3px
-  class STG,DB,WK,KS,OBJ,SW new
-```
+![Step 2 · DD2 Resumable upload, per-firm encryption, dedup inside a firm](diagrams/step-2.png)
 
 #### DD2 · Large files resume, each firm has its own key, and duplicates are stored once
 
@@ -151,19 +128,7 @@ flowchart LR
 
 ### Step 3 · DD3 Audit every access, revoke at once
 
-```mermaid
-flowchart LR
-  CL[Client] --> API[API servers + download pool: decrypt, stream 8 MB segments, render watermarked pages]:::new
-  API -- "session check, every request and every segment" --> SES[(Session store, server-side)]:::new
-  API -- "grant and wall check, every request and every segment" --> DB[(SQL DB: grants, outbox)]
-  API -- "audit event, acked before the answer" --> LOG[(Audit log: append-only, 3 zones)]:::new
-  DB -- "outbox: shares, revokes, uploads" --> LOG
-  LOG --> AW[Audit writer]:::new
-  AW -- "hourly hash-chained batches, write-once, 7 years" --> ARC[(Object store: audit archive)]:::new
-  AW --> AQ[(Audit query store: by firm and day)]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class API,SES,LOG,AW,ARC,AQ new
-```
+![Step 3 · DD3 Audit every access, revoke at once](diagrams/step-3.png)
 
 #### DD3 · Every access leaves a record that can't be edited, and a revoke works on the next request
 

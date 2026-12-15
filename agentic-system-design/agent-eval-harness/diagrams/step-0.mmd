@@ -1,0 +1,8 @@
+flowchart LR
+DEV[Team engineer] -- "run script" --> SCR[Eval script on a shared dev VM]
+SCR -- "one attempt per task, in order" --> AG[Agent under test]
+AG -- "LLM calls" --> GW[LLM gateway]
+AG -- "real APIs, live web, shared test DB" --> LT[Live tools]
+SCR -- "final answer to an LLM judge" --> RES[(Results sheet: one success rate)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class DEV,LT ext

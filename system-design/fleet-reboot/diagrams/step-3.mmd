@@ -1,0 +1,18 @@
+flowchart LR
+OP[Operator] -- "POST /rollouts: waves, limits" --> CTL[Controller A: leader, fenced lease]
+CTL -- "intent first, epoch check" --> DB[(SQL DB: rollouts, tasks, lease row)]
+CB[Controller B: standby, takes expired lease] -.-> DB
+PL[Planner: sliding window per cluster] -- "recount, admit under budgets" --> DB
+PL -- "in repair, reservations" --> INV[(Inventory: repair status, reservations)]
+GATE[Wave gate: over 3% failed pauses] -- "pause or next wave" --> PL
+CTL -- "cordon, drain with grace" --> SCH[Job scheduler]
+SCH -- "checkpoint, requeue" --> M[GPU machines: agent dedups task, attempt]
+CTL -- "command keyed by attempt, epoch" --> M
+M -- "heartbeat: boot id, health" --> CTL
+CTL -- "stuck: power cycle, max 2" --> BMC[BMC: out-of-band network]
+BMC --> M
+CTL -- "failed: ticket with logs" --> REP[Repair queue]
+classDef new stroke:#f60,stroke-width:3px
+class CTL,DB,CB,M new
+classDef ext fill:#fff,stroke:#8c8c8c
+class OP ext

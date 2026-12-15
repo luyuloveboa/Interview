@@ -2,9 +2,11 @@
 
 **Company tags:** `Anthropic` `OpenAI`
 
+PDF: [prompt-playground.pdf](prompt-playground.pdf)
+
 > Part 2 · Design: a version is an immutable manifest of content hashes, so versions share every unchanged part; the live draft is one row per prompt, overwritten every second with what changed since the last version; pasted documents and long outputs live once per workspace in the object store and are fetched by hash; a run is a row plus a worker that streams from the LLM gateway into a stream buffer, the browser reads it over SSE and resumes after drops, and Stop cancels the upstream call within a second
 
-Diagrams are Mermaid. Orange = new or changed in that step. Limits, token reserve-and-settle and metering are the ones in [LLM API Gateway](../llm-api-gateway/README.md); the stream buffer and SSE resume work as in [Chat assistant](../chatgpt/README.md) DD1; real-time co-editing, if asked, would use OT as in [Collaborative docs](../google-docs/README.md). This design focuses on what differs: storing many small edits of big prompts, very large prompts, and a run path the user can compare, cancel and replay.
+Limits, token reserve-and-settle and metering are the ones in [LLM API Gateway](../llm-api-gateway/README.md); the stream buffer and SSE resume work as in [Chat assistant](../chatgpt/README.md) DD1; real-time co-editing, if asked, would use OT as in [Collaborative docs](../google-docs/README.md). This design focuses on what differs: storing many small edits of big prompts, very large prompts, and a run path the user can compare, cancel and replay.
 
 ## Part 1 · Requirements, API and data model
 
@@ -52,17 +54,11 @@ IDs (prompt_id, version_id, group_id, run_id) are ULIDs with the workspace's sha
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  FE[Browser SPA: editor, run panel, history] -- "autosave whole prompt JSON" --> API[API servers]
-  API --> PG[(Postgres: prompts, versions, runs)]
-  FE -- "run: one long HTTP response" --> API
-  API -- "stream" --> GW[LLM gateway]
-  GW --> M[Model APIs]
-  V[Viewer] -- "/p/prompt_id" --> API
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -86,17 +82,7 @@ flowchart LR
 
 ### Step 1 · DD1 Versions and many small edits
 
-```mermaid
-flowchart LR
-  FE[Browser: editor + IndexedDB copy of the draft]:::new -- "autosave: whole draft every 1 s" --> API[API servers]
-  API -- "overwrite one row per prompt" --> DR[(Postgres: draft)]:::new
-  FE -- "Run or Save: manifest of part hashes" --> API
-  API -- "insert immutable version, reset draft" --> PG[(Postgres: prompt, prompt_version, blob)]:::new
-  V[Viewer with share token] -- "read-only, fork" --> API
-  API -- "token hash → version" --> SH[(Postgres: share_link)]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class FE,DR,PG,SH new
-```
+![Step 1 · DD1 Versions and many small edits](diagrams/step-1.png)
 
 #### DD1 · A version is a manifest of hashes; the draft is one row
 
@@ -121,18 +107,7 @@ flowchart LR
 
 ### Step 2 · DD2 Very large prompts and outputs
 
-```mermaid
-flowchart LR
-  FE[Browser: collapsed document blocks, virtualized viewer, token count in a worker]:::new -- "hashes, which are missing?" --> API[API servers]
-  FE -- "presigned PUT, missing parts only" --> OBJ[(Object store: parts and outputs over 16 KB)]:::new
-  API --> PG[(Postgres: manifests, small blobs, runs with small outputs)]
-  RS[API servers, run path: in-memory cache of parts by hash]:::new -- "assemble request" --> OBJ
-  RS -- "long outputs" --> OBJ
-  GC[Blob GC: mark and sweep]:::new --> PG
-  GC --> OBJ
-  classDef new stroke:#f60,stroke-width:3px
-  class FE,OBJ,RS,GC new
-```
+![Step 2 · DD2 Very large prompts and outputs](diagrams/step-2.png)
 
 #### DD2 · A 2 MB document is uploaded once and stored once
 
@@ -158,20 +133,7 @@ flowchart LR
 
 ### Step 3 · DD3 The run path: stream, cancel, limit, record
 
-```mermaid
-flowchart LR
-  FE[Browser: run panel, one SSE stream per compare group]:::new -- "POST /run-groups" --> RS[Run service: limits, workers, SSE]:::new
-  RS -- "per-user concurrency and runs/min" --> R[(Redis: limits, cancel flags, stream buffer)]:::new
-  RS -- "stream, org limits and metering" --> GW[LLM gateway]
-  GW --> M[Model APIs]
-  RS -- "chunks every 50 ms" --> R
-  R -- "read stream" --> RS
-  RS -- "SSE, resume with Last-Event-ID" --> FE
-  FE -- "POST /runs/id/cancel" --> RS
-  RS -- "run row, output, usage" --> PG[(Postgres: runs)]
-  classDef new stroke:#f60,stroke-width:3px
-  class FE,RS,R new
-```
+![Step 3 · DD3 The run path: stream, cancel, limit, record](diagrams/step-3.png)
 
 #### DD3 · Stream to the browser, stop within a second, record every run
 

@@ -2,9 +2,11 @@
 
 **Company tags:** `Amazon`
 
+PDF: [security-triage-agent.pdf](security-triage-agent.pdf)
+
 > Part 2 · Design: tenants' cloud logs are normalized and appended to a log partitioned by tenant and entity; a stream processor runs stateless rules and stateful event-time detectors (thresholds, sequences) with checkpointed local state and turns \~1.7B events/day into \~200k signals; signals are grouped into cases in the SQL cases DB, which is also the triage queue; one agent per case, small model first and big model only for escalations, investigates with read-only tools whose tenant scope is fixed in code, treats every log field as untrusted data, and writes a schema-checked verdict and summary; humans approve every response action, high-severity cases are never auto-closed, and analyst labels, audited auto-closes and replayed attack scenarios measure precision and recall
 
-Diagrams are Mermaid. Orange = new or changed in that step. Related: [Telemetry Ingestion](../../system-design/telemetry-ingestion/README.md) (receivers, quotas and normalizing many source formats), [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (durable runs, tool gateway, context management for general agents), [Incident Investigation Agent](../incident-investigation-agent/README.md) (an agent querying telemetry to explain an outage), [Untrusted Content Assistant](../untrusted-content-assistant/README.md) (prompt injection from content in depth) and [Agent Eval Harness](../agent-eval-harness/README.md) (trajectory evaluation). This design focuses on what differs: a funnel where cheap deterministic detection cuts 1 TB/day down to \~25k cases/day worth an LLM's time, an agent whose inputs are written by attackers, and a strict tenant boundary around every tool call.
+Related: [Telemetry Ingestion](../../system-design/telemetry-ingestion/README.md) (receivers, quotas and normalizing many source formats), [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (durable runs, tool gateway, context management for general agents), [Incident Investigation Agent](../incident-investigation-agent/README.md) (an agent querying telemetry to explain an outage), [Untrusted Content Assistant](../untrusted-content-assistant/README.md) (prompt injection from content in depth) and [Agent Eval Harness](../agent-eval-harness/README.md) (trajectory evaluation). This design focuses on what differs: a funnel where cheap deterministic detection cuts 1 TB/day down to \~25k cases/day worth an LLM's time, an agent whose inputs are written by attackers, and a strict tenant boundary around every tool call.
 
 ## Part 1 · Requirements, API and data model
 
@@ -46,16 +48,11 @@ Below the line: writing the detection rules themselves, long-term anomaly baseli
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  COL[Tenant collectors] -- "POST /ingest" --> ING[Ingest API]
-  ING -- "append" --> LS[(Log store: columnar, 30 days)]
-  SCH[Scheduler: SQL rules every 15 min] -- "query" --> LS
-  SCH -- "each alert + matching raw logs" --> LLM[LLM: summarize, set severity]
-  LLM -- "alert" --> AQ[Analyst queue]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -80,19 +77,7 @@ flowchart LR
 
 ### Step 1 · DD1 Ingestion and stateful stream detection
 
-```mermaid
-flowchart LR
-  COL[Tenant collectors] -- "POST /ingest" --> ING[Ingest API: auth, per-tenant quota, normalize]:::new
-  ING -- "key = tenant + entity" --> LOG[(Log: 64 partitions, 3 days)]:::new
-  LOG --> SP[Stream processor: stateless rules, stateful detectors, local state]:::new
-  SP -- "checkpoint every 60 s" --> OS[(Object store)]:::new
-  LOG -- "loader" --> LS[(Log store: columnar, 30 days)]
-  SP -- "signals, idempotent upsert" --> DB[(Cases DB: signals, cases)]:::new
-  LB[Late-data job: hourly re-run] -- "query" --> LS
-  LB -- "signals" --> DB
-  classDef new stroke:#f60,stroke-width:3px
-  class ING,LOG,SP,OS,DB,LB new
-```
+![Step 1 · DD1 Ingestion and stateful stream detection](diagrams/step-1.png)
 
 #### DD1 · Read every event once, keep only the state a rule needs
 
@@ -116,19 +101,7 @@ flowchart LR
 
 ### Step 2 · DD2 Where the agent fits: cases, budgets and tiers
 
-```mermaid
-flowchart LR
-  SP[Stream processor] -- "signals" --> DB[(Cases DB: cases, triage queue, agent steps)]:::new
-  W[Triage workers: agent loop per case]:::new -- "claim with SKIP LOCKED, fenced writes" --> DB
-  W -- "small model, then big for escalations" --> GW[LLM gateway]
-  W -- "read-only tool calls" --> TS[Tool server]:::new
-  TS -- "logs, profile and intel tables" --> LS[(Log store)]
-  TS -- "related signals" --> DB
-  W -- "verdict, summary" --> DB
-  DB --> UI[Analyst console]
-  classDef new stroke:#f60,stroke-width:3px
-  class DB,W,TS new
-```
+![Step 2 · DD2 Where the agent fits: cases, budgets and tiers](diagrams/step-2.png)
 
 #### DD2 · The LLM reads 25k cases, not 1.7B events
 
@@ -154,18 +127,7 @@ flowchart LR
 
 ### Step 3 · DD3 Safety and tenant isolation
 
-```mermaid
-flowchart LR
-  W[Triage workers] -- "tool name + args, no tenant id" --> TS[Tool server: tenant from case row, per-tenant DB role]:::new
-  TS -- "row policy tenant_id = case tenant" --> LS[(Log store)]:::new
-  TS -- "results as quoted data, injection scan" --> W
-  W -- "verdict: floor = rule severity" --> DB[(Cases DB)]
-  DB --> UI[Analyst console]
-  UI -- "approve action" --> RS[Response service: reversible actions only, idempotency key]:::new
-  RS -- "tenant connector" --> TC[Tenant cloud: revoke session, isolate host]
-  classDef new stroke:#f60,stroke-width:3px
-  class TS,LS,RS new
-```
+![Step 3 · DD3 Safety and tenant isolation](diagrams/step-3.png)
 
 #### DD3 · Attackers write the agent's input
 
@@ -189,17 +151,7 @@ flowchart LR
 
 ### Step 4 · DD4 Evaluation and feedback
 
-```mermaid
-flowchart LR
-  UI[Analyst console] -- "verdicts = labels" --> DB[(Cases DB)]
-  AS[Audit sampler: 2% of auto-closed]:::new -- "back to analysts" --> UI
-  SL[Scenario library: recorded attacks + benign days]:::new -- "replay nightly" --> RT[Replay tenants: full pipeline]:::new
-  RT -- "cases, verdicts, trajectories" --> EV[Existing eval platform: graders, recall, precision]:::new
-  DB -- "labels, shadow verdicts" --> EV
-  EV -- "gate: no recall drop on high severity" --> W[Triage workers: prompt + model version]
-  classDef new stroke:#f60,stroke-width:3px
-  class AS,SL,RT,EV new
-```
+![Step 4 · DD4 Evaluation and feedback](diagrams/step-4.png)
 
 #### DD4 · Measure the misses, not just the agreements
 

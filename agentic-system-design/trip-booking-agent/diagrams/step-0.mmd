@@ -1,0 +1,8 @@
+flowchart LR
+U[User] -- "chat" --> CS[Chat server: LLM loop with every tool]
+CS -- "LLM calls" --> LLM[LLM provider]
+CS -- "search, book, cancel" --> P[Partner APIs: airlines, hotels]
+CS -- "charge card" --> PSP[Payment provider]
+CS -- "save chat" --> DB[(SQL DB)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,LLM,P,PSP ext

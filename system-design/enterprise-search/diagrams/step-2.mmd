@@ -1,0 +1,20 @@
+flowchart LR
+ADM[Tenant admin] -- "connect app" --> API[API + query service: principal filter, final check]
+APPS[Source apps] -- "webhook hints" --> WH[Change detector: webhooks, 2-min polls, reconcile]
+WH -- "mark tenant + app dirty" --> SQ[(Sync queue: 3 lanes, one pull per tenant + app)]
+SQ --> F[Fetch workers: delta since cursor]
+F -- "take tokens per tenant + app" --> RB[(KV store: rate budgets, 80% of limit)]
+F -- "delta pages, body fetches" --> APPS
+F -- "changed items + ACLs" --> NORM[Index pipeline: normalize ACLs, chunk, embed changed]
+NORM -- "items, containers, ACLs" --> ITEM[(Item store: items, containers, ACLs)]
+NORM -- "chunks + allow principals" --> IDX[(Search index: BM25 + vectors, allow field)]
+APPS -- "users, groups" --> DIR[Directory + app group sync]
+DIR --> PRIN[(Principal store: user to groups)]
+U[Employee] -- "search" --> API
+API -- "user to principals, cached 1 min" --> PRIN
+API -- "tenant + allow filter inside search" --> IDX
+API -- "final check on top 50" --> ITEM
+classDef new stroke:#f60,stroke-width:3px
+class WH,SQ,F,RB,NORM,IDX new
+classDef ext fill:#fff,stroke:#8c8c8c
+class ADM,APPS,U ext

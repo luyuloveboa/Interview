@@ -1,0 +1,10 @@
+flowchart LR
+FE[Browser SPA: editor, run panel, history] -- "autosave whole prompt JSON" --> API[API servers]
+API --> PG[(Postgres: prompts, versions, runs)]
+FE -- "run: one long HTTP response" --> API
+API -- "stream" --> GW[LLM gateway: org limits, metering]
+GW --> M[Model APIs]
+V[Viewer] -- "/p/prompt_id" --> API
+classDef new stroke:#f60,stroke-width:3px
+classDef ext fill:#fff,stroke:#8c8c8c
+class FE,M,V ext

@@ -1,0 +1,28 @@
+flowchart LR
+CU[Customer: chat, email, phone] -- "chat, email" --> CG[Channel gateway: chat and email]
+CU -- "SIP or WebRTC" --> VG[Voice gateway: VAD, barge-in, fixed fillers]
+VG -- "audio in and out" --> SP[Streaming ASR and TTS: GPU pools]
+SP -- "partial and final text" --> RT[Small router model: intent, tools, filler]
+CG --> RT
+RT -- "intent, tool subset" --> AG[Agent workers: streamed tokens, account prefetched]
+AG -- "first sentence onward" --> SP
+HC[Tenant help center: policy docs] -- "webhook or 15 min poll" --> DB[(Postgres: docs, actions, handoffs, labels)]
+IW[Index workers: chunk, embed, set live] -- "claim jobs, SKIP LOCKED" --> DB
+IW -- "write version chunks" --> SI[(Search index: BM25 + vectors, tenant filter)]
+AG -- "hybrid query, rerank" --> SI
+AG -- "check hits are live" --> DB
+AG -- "propose tool call" --> AL[Action layer: identity, policy caps, confirm, idem key]
+AL -- "action rows, advisory lock" --> DB
+AL -- "prefetch once verified, writes" --> TA[Tenant account APIs]
+AL -- "over limit: approval" --> HD[Tenant helpdesk, human agents]
+AG -- "rule fires" --> HO[Handoff builder: code facts + LLM summary]
+HO -- "facts from event log" --> DB
+HO -- "ticket, SIP transfer" --> HD
+HD -- "resolved webhook: outcome" --> DB
+DB -- "hard cases weekly" --> EV[Eval gate + LLM judge: per-tenant sets, 1% sample]
+EV -- "ship only if passing" --> AG
+AG -- "LLM calls" --> LLM[LLM provider]
+classDef new stroke:#f60,stroke-width:3px
+class CG,VG,SP,RT,AG,AL,HO new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CU,HC,TA,HD,LLM ext

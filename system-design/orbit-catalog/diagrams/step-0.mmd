@@ -1,0 +1,9 @@
+flowchart LR
+SEN[Sensors at sites] -- "observations, live" --> ING[Ingest API]
+ING --> PG[(Postgres: observations, catalog)]
+PROC[Processor: nearest predicted object, update orbit] --> PG
+TSK[Tasker: daily plan] -- "plans" --> SEN
+USR[Operators, screening] -- "GET objects" --> API[Catalog API]
+API --> PG
+classDef ext fill:#fff,stroke:#8c8c8c
+class SEN,USR ext

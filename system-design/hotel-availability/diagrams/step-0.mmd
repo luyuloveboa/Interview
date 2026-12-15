@@ -1,0 +1,7 @@
+flowchart LR
+U[Users] -- "search, hotel page, book" --> API[Hotel API]
+API -- "SQL: hotels in city JOIN nights" --> DB[(Postgres: hotels, inventory, bookings)]
+API -- "charge card" --> PAY[Payment service]
+CM[Partner channel managers] -- "push counts and rates" --> API
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,PAY,CM ext

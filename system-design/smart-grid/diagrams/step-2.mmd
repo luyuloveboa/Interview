@@ -1,0 +1,24 @@
+flowchart LR
+DV[Devices: newest version wins, own limits] -- "MQTT telemetry, reported" --> BR[MQTT brokers: about 100 x 100k conns]
+BR -- "push whole desired state" --> DV
+BR -- "by device_id" --> KF[(Kafka: telemetry, reported)]
+KF --> SP[Stream processor: 10 s rollups, 2 s watermark]
+SP -- "latest values, rollups" --> RD[(Redis: values, conn registry, pending set)]
+SP -- "history" --> TS[(Time-series DB: rollups)]
+KF -- "raw Parquet, 30 days" --> OB[(Object store: raw Parquet)]
+BJ[Hourly batch job: recompute late data] -- "read raw" --> OB
+BJ -- "fixed rollups" --> TS
+US[Homeowner / operator] --> API[API servers: versioned desired writes]
+API -- "live view, registry, pending" --> RD
+API -- "history" --> TS
+API -- "WebSocket live usage" --> US
+API -- "settings, version + 1" --> SH[(Cassandra: shadow per device)]
+API -- "publish desired" --> BR
+API --> PG[(Postgres: devices)]
+KF -- "reported" --> RC[Reconciler: resend after 30 s, 3 tries]
+RC -- "update reported" --> SH
+RC -- "pending set" --> RD
+classDef new stroke:#f60,stroke-width:3px
+class DV,KF,RD,API,SH,PG,RC new
+classDef ext fill:#fff,stroke:#8c8c8c
+class DV,US ext

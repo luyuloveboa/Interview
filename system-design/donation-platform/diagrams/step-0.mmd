@@ -1,0 +1,8 @@
+flowchart LR
+D[Donor page] -- "POST /donations" --> API[API servers]
+API -- "charge, wait for the answer" --> PSP[Payment processor]
+API --> DB[(SQL DB: donations)]
+TV[Site and TV total] -- "sum donations" --> API
+SCR[Payout script] -- "sum per charity, bank transfer" --> PSP
+classDef ext fill:#fff,stroke:#8c8c8c
+class D,PSP,TV ext

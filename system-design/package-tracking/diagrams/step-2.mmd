@@ -1,0 +1,21 @@
+flowchart LR
+MAIL[Mail ingest: commit message, no parsing] -- "commit message" --> DB[(Mailbox metadata DB: messages, user_shipment)]
+MAIL -- "change event" --> EV[Kafka: mailbox change feed, key mailbox]
+EV -- "new consumer group" --> EX[Extractor: prefilter, check digits, context]
+EX -- "body, about 3% of mail" --> BLOB[(Mail blob store)]
+EX -- "1: tracking row + watch" --> TDB[(Tracking DB: one row per number, due index)]
+EX -- "2: user_shipment pending, catch-up" --> DB
+POL[Pollers: per carrier and shard, token bucket] -- "claim due rows, 10 min lease" --> TDB
+POL -- "lookup by stage, subscribe once" --> CAR[Carrier APIs]
+CAR -- "webhooks" --> WH[Webhook receiver: verify signature, merge]
+WH -- "merge events, CAS on version" --> TDB
+POL -- "fan-out if newer, sweeper redo" --> DB
+WH -- "fan-out to watchers" --> DB
+DB -- "shipments changed" --> SYNC[Sync push: existing]
+SYNC -- "refetch" --> C[Inbox client]
+C -- "inbox + shipments" --> API[Mail API]
+API --> DB
+classDef new stroke:#f60,stroke-width:3px
+class TDB,POL,WH new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CAR,C ext

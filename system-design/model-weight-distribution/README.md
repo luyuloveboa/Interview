@@ -2,9 +2,11 @@
 
 **Company tags:** `Anthropic`
 
+PDF: [model-weight-distribution.pdf](model-weight-distribution.pdf)
+
 > Part 2 · Design: piece-level P2P inside each rack, seeds as the only nodes that cross a rack or a datacenter boundary, per-link bandwidth budgets, verified pieces and atomic activation
 
-Diagrams are Mermaid (GitHub renders them). Orange = new or changed in that step. A related, simpler variant (a pipelined peer tree inside a rollout) is DD1 of [Model Rollout Platform](../ai-model-rollout/README.md).
+A related, simpler variant (a pipelined peer tree inside a rollout) is DD1 of [Model Rollout Platform](../ai-model-rollout/README.md).
 
 ## Part 1 · Requirements, API and data model
 
@@ -56,16 +58,11 @@ Below the line: loading weights into GPUs and shifting traffic (that is a rollou
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  OP[Operator] --> CO[Coordinator]
-  CO --> PG[(Distribution DB)]
-  CO -- "start: artifact, targets" --> AG[Agent on each of 10,000 machines]
-  AG -- "GET whole checkpoint" --> S3[(Object store, DC 1)]
-  AG -- "progress" --> CO
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -89,24 +86,7 @@ flowchart LR
 
 ### Step 1 · DD1 P2P with locality: seeds cross boundaries, everyone else stays in the rack
 
-```mermaid
-flowchart LR
-  OP[Operator] --> CO[Coordinator]
-  CO --> PG[(Distribution DB)]
-  S3[(Object store, DC 1)] -- "1 copy" --> DS1[DC seeds x16, DC 1]
-  DS1 -- "1 copy per DC, cross-DC" --> DS2[DC seeds x16, DC 2..4]
-  DS1 --> RS[Rack seeds, 2 per rack]
-  DS2 --> RS
-  RS <-- "swarm + HAVE between racks" --> RS
-  RS --> LF[Leaves: 30 per rack, swarm inside the rack]
-  TR[Tracker per DC]:::new
-  RS -. announce / peers .-> TR
-  LF -. announce / peers .-> TR
-  DS1 -. announce .-> TR
-  CO -- "start" --> TR
-  classDef new stroke:#f60,stroke-width:3px
-  class DS1,DS2,RS,LF,TR new
-```
+![Step 1 · DD1 P2P with locality: seeds cross boundaries, everyone else stays in the rack](diagrams/step-1.png)
 
 #### DD1 · Get 1 TB onto 10,000 machines without 10 PB of reads
 
@@ -134,23 +114,7 @@ flowchart LR
 
 ### Step 2 · DD2 Bandwidth caps and priorities
 
-```mermaid
-flowchart LR
-  OP[Operator] --> CO[Coordinator]
-  CO --> PG[(Distribution DB)]
-  CO -- "budgets per link + priority" --> TR[Tracker per DC]
-  S3[(Object store, DC 1)] -- "≤ 40 GB/s" --> DS1[DC seeds, DC 1]
-  DS1 -- "≤ 20 GB/s per DC link" --> DS2[DC seeds, DC 2..4]
-  DS1 --> RS[Rack seeds]
-  DS2 --> RS
-  RS --> LF[Leaves]
-  TR -. "rate caps in announce reply" .-> AG[Agent rate limiter: token buckets, weighted per distribution, low-priority traffic class]:::new
-  AG --- DS1
-  AG --- RS
-  AG --- LF
-  classDef new stroke:#f60,stroke-width:3px
-  class CO,TR,AG new
-```
+![Step 2 · DD2 Bandwidth caps and priorities](diagrams/step-2.png)
 
 #### DD2 · Stay inside every link's budget
 
@@ -179,23 +143,7 @@ flowchart LR
 
 ### Step 3 · DD3 Integrity, failures and completion
 
-```mermaid
-flowchart LR
-  OP[Operator] --> CO[Coordinator]
-  CO --> PG[(Distribution DB: per-machine state)]
-  CO -- "signed manifest" --> TR[Tracker per DC, soft state, 2 replicas]:::new
-  S3[(Object store, DC 1)] --> DS1[DC seeds]
-  DS1 --> DS2[DC seeds, DC 2..4]
-  DS1 --> RS[Rack seeds]
-  DS2 --> RS
-  RS --> LF[Leaves]
-  AG[Agent: verify each piece, persist bitmap, endgame, atomic rename]:::new
-  AG --- RS
-  AG --- LF
-  AG -- "staged / failed" --> CO
-  classDef new stroke:#f60,stroke-width:3px
-  class TR,AG,CO new
-```
+![Step 3 · DD3 Integrity, failures and completion](diagrams/step-3.png)
 
 #### DD3 · Never activate a bad copy, survive every failure
 

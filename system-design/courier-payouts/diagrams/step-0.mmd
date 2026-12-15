@@ -1,0 +1,10 @@
+flowchart LR
+ORD[Order service] -- "order events" --> LOG[(Event log)]
+LOG --> PAY[Pay service: add pay per event]
+PAY --> DB[(SQL DB: courier balance)]
+APP[Courier app] -- "earnings, cash out" --> API[API servers]
+API --> DB
+API -- "send money" --> PS[External payment service]
+CRON[Monday cron: pay every balance] --> PS
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,PS ext

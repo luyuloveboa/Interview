@@ -1,0 +1,16 @@
+flowchart LR
+DEV[Developer] -- "POST /tasks, watch, cancel" --> API[API servers: tasks, events SSE]
+API -- "insert task: queued" --> DB[(Jobs DB: tasks, event log, baselines)]
+W[Agent workers: parse test reports vs baseline] -- "claim, append events, summaries" --> DB
+W -- "model calls, cached prefix" --> GW[LLM gateway]
+W -- "exec, edit, run tests" --> SB[Code sandbox: one microVM per task, no network]
+SS[(Dependency snapshots: repo + lockfile hash)] -- "restore in about 2 s" --> SB
+GH[GitHub] -- "fetch base commit, read-only token" --> GM[Git mirror: token stays outside the VM]
+GM -- "base commit, copy-on-write" --> SB
+SB -- "installs only" --> PM[Package mirror: vetted packages, logged]
+W -- "big outputs, diff checkpoints" --> OS[(Object store: logs, big outputs)]
+W -- "push, create PR with a personal token" --> GH
+classDef new stroke:#f60,stroke-width:3px
+class DB,W,SB,SS,GM,PM new
+classDef ext fill:#fff,stroke:#8c8c8c
+class DEV,GH ext

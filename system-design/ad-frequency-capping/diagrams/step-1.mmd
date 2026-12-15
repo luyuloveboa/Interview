@@ -1,0 +1,11 @@
+flowchart LR
+ADV[Advertiser UI] -- "orders and caps" --> DB[(SQL DB: orders, caps)]
+PL[Player] -- "ad break: which ads?" --> AS[Ad server: check all candidates on one record]
+AS -- "caps per line item" --> DB
+AS -- "one read: viewer record" --> CS[(Counter store: viewer_id, day buckets per key)]
+PL -- "impression beacon" --> BA[Beacon API: add 1 to 4 keys]
+BA -- "today's bucket, trim over 30 days" --> CS
+classDef new stroke:#f60,stroke-width:3px
+class DB,AS,CS,BA new
+classDef ext fill:#fff,stroke:#8c8c8c
+class ADV,PL ext

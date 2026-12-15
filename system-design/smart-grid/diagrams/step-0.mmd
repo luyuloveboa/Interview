@@ -1,0 +1,7 @@
+flowchart LR
+DV[Devices] -- "HTTP POST telemetry" --> API[API servers]
+DV -- "GET /commands every 60 s" --> API
+US[Homeowner / operator] --> API
+API --> PG[(Postgres: devices, telemetry rows, commands)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class DV,US ext

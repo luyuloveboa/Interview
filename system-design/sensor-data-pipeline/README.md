@@ -2,9 +2,11 @@
 
 **Company tags:** `NVIDIA`
 
+PDF: [sensor-data-pipeline.pdf](sensor-data-pipeline.pdf)
+
 > Part 2 · Design: each car's logger cuts its log into 64 MB chunks and hashes them while recording; at the depot the drive stays docked and an uploader sends only the chunks the cloud is missing, flagged events first, and the drive is wiped only after every chunk's hash matches in the cloud; the log is split into 20 s segments, and every (segment, stage, version) is one leased task whose output is keyed by version, so a retry is harmless and a new model is a scoped backfill next to the old labels; search runs SQL over small columnar tables partitioned by day and geo cell, and a dataset is a frozen, hashed manifest that pins a label version and keeps its raw data hot
 
-Diagrams are Mermaid. Orange = new or changed in that step. Leasing tasks and recording each result once work as in [Batch Inference](../ai-batch-inference/README.md) and [Image Processing Service](../image-processing-service/README.md), and versioned manifests that training pins as in [Pretraining Data Pipeline](../ai-pretraining-data/README.md); this design focuses on what differs: terabytes per car arriving at depots, GPU stages that must rerun when a model changes, and finding the right 20 seconds in petabytes of driving.
+Leasing tasks and recording each result once work as in [Batch Inference](../ai-batch-inference/README.md) and [Image Processing Service](../image-processing-service/README.md), and versioned manifests that training pins as in [Pretraining Data Pipeline](../ai-pretraining-data/README.md); this design focuses on what differs: terabytes per car arriving at depots, GPU stages that must rerun when a model changes, and finding the right 20 seconds in petabytes of driving.
 
 ## Part 1 · Requirements, API and data model
 
@@ -46,16 +48,11 @@ Below the line: human labeling, blurring faces and plates, training itself, the 
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  CAR[Test car: one big log file per day] -- "copy at depot" --> DS[Depot server]
-  DS -- "upload whole file" --> OS[(Object store: raw logs)]
-  OS --> GP[Nightly script on GPU boxes: one log at a time]
-  GP -- "detections, scenarios" --> DB[(Relational DB)]
-  ENG[Engineer] -- "SQL" --> DB
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -79,17 +76,7 @@ flowchart LR
 
 ### Step 1 · DD1 Ingest terabytes from depots
 
-```mermaid
-flowchart LR
-  CAR[Car logger: 64 MB chunks, sha256, event markers]:::new -- "swap drive, minutes" --> RACK[Depot upload rack: drives stay docked]:::new
-  RACK -- "manifest, which chunks missing?" --> ING[Ingest service]:::new
-  ING --> DB[(Relational DB: logs, received bitmaps)]:::new
-  RACK -- "PUT chunk + sha256, events first" --> OS[(Object store: one object per chunk)]:::new
-  OS -- "write event: hash matched" --> ING
-  ING -- "all hashes match: free the drive" --> RACK
-  classDef new stroke:#f60,stroke-width:3px
-  class CAR,RACK,ING,DB,OS new
-```
+![Step 1 · DD1 Ingest terabytes from depots](diagrams/step-1.png)
 
 #### DD1 · Every byte arrives once, checked end to end, important parts first
 
@@ -114,18 +101,7 @@ flowchart LR
 
 ### Step 2 · DD2 Processing at scale, and reprocessing
 
-```mermaid
-flowchart LR
-  ING[Ingest service] -- "event chunks in, then log verified: index tasks" --> TT[(Relational DB: tasks per segment, stage, version)]:::new
-  BF[POST /reprocess]:::new -- "tasks at new version, low priority" --> TT
-  TT -- "lease" --> CPU[CPU workers: index, mine scenarios, publish]:::new
-  TT -- "lease, highest priority first" --> GPU[GPU workers: decode + perception, 1,000 GPUs]:::new
-  OS[(Object store: raw chunks)] -- "segment byte range" --> GPU
-  GPU -- "labels at versioned key" --> OUT[(Object store: outputs per stage version)]:::new
-  OUT --> CPU
-  classDef new stroke:#f60,stroke-width:3px
-  class TT,BF,CPU,GPU,OUT new
-```
+![Step 2 · DD2 Processing at scale, and reprocessing](diagrams/step-2.png)
 
 #### DD2 · A crash costs one segment, a new model reruns only what it must
 
@@ -149,19 +125,7 @@ flowchart LR
 
 ### Step 3 · DD3 Scenario search and versioned datasets
 
-```mermaid
-flowchart LR
-  PUB[Publish stage] -- "rows tagged with label version" --> TBL[(Columnar tables: segments, scenarios, embeddings; by day + geo cell)]:::new
-  ENG[Engineer] -- "time, polygon, tags, similar to" --> QE[SQL query engine]:::new
-  QE --> TBL
-  ENG -- "save as dataset" --> DSS[Dataset service]:::new
-  DSS -- "frozen manifest + hash" --> OS[(Object store: manifests, raw, labels)]
-  DSS --> DB[(Relational DB: dataset versions)]
-  TR[Training job: pins name and version] --> OS
-  LC[Nightly lifecycle job: unpinned raw over 90 days to cold]:::new --> OS
-  classDef new stroke:#f60,stroke-width:3px
-  class TBL,QE,DSS,LC new
-```
+![Step 3 · DD3 Scenario search and versioned datasets](diagrams/step-3.png)
 
 #### DD3 · Find the right 20 seconds, then freeze it
 

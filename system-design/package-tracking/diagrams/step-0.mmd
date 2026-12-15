@@ -1,0 +1,8 @@
+flowchart LR
+MAIL[Mail ingest: parse, regex for tracking numbers] -- "message + shipments" --> DB[(SQL DB: messages, shipments)]
+CRON[Cron: every 15 min, each shipment] -- "lookup" --> CAR[Carrier APIs]
+CRON -- "status" --> DB
+C[Inbox client] -- "inbox + shipments" --> API[Mail API]
+API --> DB
+classDef ext fill:#fff,stroke:#8c8c8c
+class CAR,C ext

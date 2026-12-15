@@ -1,0 +1,17 @@
+flowchart LR
+ADV[Advertiser UI] -- "orders and caps" --> DB[(SQL DB: order tree, cap rules at any level)]
+DB -- "changed rows every 15 s" --> SB[Snapshot builder: flatten caps per line item]
+SB -- "versioned snapshot" --> OS[(Object store: record + order snapshots)]
+OS -- "load, swap atomically" --> AS[Ad server: order snapshot in memory]
+PL[Player: beacon queue, retries for 24 h] -- "ad break: which ads?" --> AS
+AS -- "read at request start, 10 ms timeout" --> CS[(Counter store: day buckets + 48 h impression ids)]
+PL -- "beacon + signed token" --> BC[Beacon collectors: verify token]
+BC -- "append, ack once on 3 replicas" --> LOG[(Impression log: partitioned by viewer_id)]
+LOG -- "one partition, in order" --> UP[Counter updaters: one writer, dedup by id]
+UP -- "CAS write: counts + ids" --> CS
+CS -- "hourly snapshot" --> OS
+LOG --> REP[Billing and reporting]
+classDef new stroke:#f60,stroke-width:3px
+class DB,SB,OS,AS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class ADV,PL ext

@@ -1,0 +1,16 @@
+flowchart LR
+DEV[CI or engineer: POST /runs, env specs] -- "env spec" --> SB[Snapshot builder: spec to snapshot]
+SB -- "content-addressed snapshot" --> OS[(Object store: snapshots, recordings, trajectories)]
+DEV -- "POST /runs" --> API[Harness API: expand, cache lookup, cost cap]
+API -- "task x attempt rows" --> DB[(Postgres: tasks, runs, attempts = queue)]
+DB -- "claim rows; results back" --> HW[Harness workers x20: claim, lease, budgets, proxy]
+HW -- "restore fresh microVM, 300 ms" --> VM[Attempt microVM: agent, repo, seeded DB, mocks]
+VM -- "only egress" --> HW
+HW -- "replay tools; trajectory, final state" --> OS
+HW -- "LLM calls tagged with run" --> GW[LLM gateway]
+HW -.-> LT[Live tools: non-gating suite only]
+DB -- "success rate per run" --> RES[(Results sheet: one success rate)]
+classDef new stroke:#f60,stroke-width:3px
+class DEV,OS,API,DB,HW new
+classDef ext fill:#fff,stroke:#8c8c8c
+class DEV,LT ext

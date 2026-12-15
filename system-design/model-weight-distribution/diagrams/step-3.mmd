@@ -1,0 +1,17 @@
+flowchart LR
+OP[Operator] --> CO[Coordinator]
+CO --> PG[(Distribution DB: per-machine state)]
+CO -- "signed manifest" --> TR[Tracker per DC, soft state, 2 replicas]:::new
+S3[(Object store, DC 1)] --> DS1[DC seeds]
+DS1 --> DS2[DC seeds, DC 2..4]
+DS1 --> RS[Rack seeds]
+DS2 --> RS
+RS --> LF[Leaves]
+AG[Agent: verify each piece, persist bitmap, endgame, atomic rename]:::new
+AG --- RS
+AG --- LF
+AG -- "staged / failed" --> CO
+classDef new stroke:#f60,stroke-width:3px
+class TR,AG,CO new
+classDef ext fill:#fff,stroke:#8c8c8c
+class OP ext

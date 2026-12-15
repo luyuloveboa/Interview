@@ -1,0 +1,26 @@
+flowchart LR
+SCH[Scheduler: lease due sources every 1 s] -- "SKIP LOCKED, lease_seq" --> DB[(Postgres: sources, publishers)]
+SCH -- "fetch tasks, Kafka keyed by host" --> F[Fetchers: one owner per host, robots, 304s]
+F -- "conditional GET, 1 s gap" --> PUB[Publisher sites: feeds, APIs, pages]
+PUB -- "push: API, feed hub" --> F
+F -- "new interval, etag if lease_seq" --> DB
+F -- "claim URL in url_seen" --> KV[(Key-value store: articles, stories, user state)]
+F -- "new items" --> RAW[Kafka: raw articles]
+RAW --> EN[Enrich workers: language, topics, SimHash, embedding]
+EN -- "own columns only" --> KV
+EN -- "article text" --> OS[(Object storage: text, clusterer snapshots)]
+EN -- "Kafka keyed by language" --> CL[Story clusterer: one per language, SimHash, kNN]
+CL -- "dup_of, story_id, member" --> KV
+CL -- "state + offset every 10 min" --> OS
+CL -- "story changed" --> SK[Kafka: story updates]
+SK --> RK[Ranker: 72 h in memory, scores every minute]
+RK -- "versioned top 500 lists, cards" --> R[(Redis: topic lists, cards, feed snapshots)]
+APP[App] -- "topic pages" --> CDN[CDN: topic pages, 30 s]
+APP -- "GET /feed, cursor" --> FS[Feed servers: blend, snapshot, hydrate]
+CDN --> FS
+FS -- "lists, snapshot, cards" --> R
+FS -- "user state, clicks, members" --> KV
+classDef new stroke:#f60,stroke-width:3px
+class KV,RK,R,CDN,FS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class PUB,APP,CDN ext

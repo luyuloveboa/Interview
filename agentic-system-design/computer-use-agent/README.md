@@ -2,9 +2,11 @@
 
 **Company tags:** `Amazon`
 
+PDF: [computer-use-agent.pdf](computer-use-agent.pdf)
+
 > Part 2 · Design: each session gets a browser VM from the code sandbox's warm pool, and a stateless worker drives it through an action API, logging every step in the SQL sessions DB; each step sends a screenshot plus a pruned, numbered accessibility tree, acts on element ids, waits for the screen to settle and checks that it changed, and keeps only the last 3 screenshots plus a text log; an egress allowlist, an action gate and user takeovers enforce safety outside the model; a replayable suite on snapshot sites checks final state and catches regressions when UIs change
 
-Diagrams are Mermaid. Orange = new or changed in that step. Related: [Code Execution Sandbox](../../system-design/code-execution-sandbox/README.md) (the microVM warm pool reused here), [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (event log, leases and tool idempotency for general runs), [Untrusted Content Assistant](../untrusted-content-assistant/README.md) (prompt injection defenses in depth), [Trip Booking Agent](../trip-booking-agent/README.md) (payments and confirmations) and [Agent Eval Harness](../agent-eval-harness/README.md) (trajectory evaluation as a shared service). This design focuses on what differs: the only tools are a screen, a mouse and a keyboard, so the agent must perceive state from pixels, check that each action did what it meant, cope with side effects it can't replay, and treat everything on screen as possibly hostile.
+Related: [Code Execution Sandbox](../../system-design/code-execution-sandbox/README.md) (the microVM warm pool reused here), [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (event log, leases and tool idempotency for general runs), [Untrusted Content Assistant](../untrusted-content-assistant/README.md) (prompt injection defenses in depth), [Trip Booking Agent](../trip-booking-agent/README.md) (payments and confirmations) and [Agent Eval Harness](../agent-eval-harness/README.md) (trajectory evaluation as a shared service). This design focuses on what differs: the only tools are a screen, a mouse and a keyboard, so the agent must perceive state from pixels, check that each action did what it meant, cope with side effects it can't replay, and treat everything on screen as possibly hostile.
 
 ## Part 1 · Requirements, API and data model
 
@@ -44,15 +46,11 @@ Below the line: the vision model's training, saved logins across sessions, sched
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  U[User app] -- "task, poll progress" --> API[API server: agent loop in memory]
-  API -- "start browser, screenshot, click x,y" --> BR[Headless browser on the same host]
-  API -- "task + all screenshots so far" --> LLM[Vision LLM]
-  BR -- "any site" --> WEB[Websites]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -75,20 +73,7 @@ flowchart LR
 
 ### Step 1 · DD1 The environment: a VM per session and an action API
 
-```mermaid
-flowchart LR
-  U[User app] -- "POST /sessions" --> API[API servers]
-  API -- "insert session: queued" --> DB[(Sessions DB: sessions, step log)]:::new
-  W[Agent workers: lease session, run loop]:::new -- "claim with SKIP LOCKED, append steps" --> DB
-  W -- "lease VM in about 300 ms" --> SB[Code sandbox: warm pool of browser VMs]:::new
-  SB -- "restore from snapshot" --> VM[Session VM: browser + action daemon]:::new
-  W -- "gRPC with lease_epoch: observe, click, type, scroll" --> VM
-  W -- "screenshots, trees, files" --> OS[(Object store)]:::new
-  W -- "model calls" --> GW[LLM gateway]
-  VM -- "web traffic" --> WEB[Websites]
-  classDef new stroke:#f60,stroke-width:3px
-  class DB,W,SB,VM,OS new
-```
+![Step 1 · DD1 The environment: a VM per session and an action API](diagrams/step-1.png)
 
 #### DD1 · Ready in a second, isolated, and a crash loses one step
 
@@ -112,19 +97,7 @@ flowchart LR
 
 ### Step 2 · DD2 The perception and action loop
 
-```mermaid
-flowchart LR
-  VM[Session VM] -- "screenshot + accessibility tree" --> PB[Perception: prune tree, number elements, draw marks]:::new
-  PB --> CB[Context builder: plan, step log, last 3 screens]:::new
-  CB --> GW[LLM gateway]
-  GW -- "action JSON" --> AV[Action check: schema, element in this frame]:::new
-  AV -- "click element 12" --> VM
-  VM -- "settled screenshot" --> VF[Verify: changed, stuck, budget]:::new
-  VF -- "next step or stop" --> CB
-  VF -- "append step" --> DB[(Sessions DB)]
-  classDef new stroke:#f60,stroke-width:3px
-  class PB,CB,AV,VF new
-```
+![Step 2 · DD2 The perception and action loop](diagrams/step-2.png)
 
 #### DD2 · Point at elements, check every action, keep the prompt flat
 
@@ -150,19 +123,7 @@ flowchart LR
 
 ### Step 3 · DD3 Safety: untrusted screens, takeovers and confirmations
 
-```mermaid
-flowchart LR
-  W[Agent workers] -- "proposed action" --> AG[Action gate: risk class, masked fields, injection flag]:::new
-  AG -- "read, navigate, type" --> VM[Session VM]
-  AG -- "submit, pay, delete: confirm" --> U[User app]
-  U -- "takeover: live view + input" --> LV[Live view relay: WebRTC]:::new
-  LV --> VM
-  VM -- "all traffic" --> EP[Sandbox egress proxy: per-session domain allowlist]:::new
-  EP --> WEB[Websites]
-  AG -- "decisions" --> DB[(Sessions DB)]
-  classDef new stroke:#f60,stroke-width:3px
-  class AG,LV,EP new
-```
+![Step 3 · DD3 Safety: untrusted screens, takeovers and confirmations](diagrams/step-3.png)
 
 #### DD3 · The screen can lie, so the limits live outside the model
 
@@ -186,18 +147,7 @@ flowchart LR
 
 ### Step 4 · DD4 Evaluation and robustness to UI changes
 
-```mermaid
-flowchart LR
-  SU[Task suite: 2k tasks, state checkers]:::new -- "reset seeded state" --> SS[Snapshot sites in the sandbox]:::new
-  PT[UI perturbations: layout, labels, popups]:::new --> SS
-  W[Agent workers, same code as production] -- "run each task 3 times" --> SS
-  W -- "final state and trajectory" --> GR[Checkers + LLM trajectory grader]:::new
-  GR --> EV[Eval platform: pass rates per site and version]
-  DB[(Sessions DB: production steps)] -- "1% sample + stuck + flagged" --> RQ[Review queue]:::new
-  RQ -- "confirmed failures become tasks" --> SU
-  classDef new stroke:#f60,stroke-width:3px
-  class SU,PT,SS,GR,RQ new
-```
+![Step 4 · DD4 Evaluation and robustness to UI changes](diagrams/step-4.png)
 
 #### DD4 · Success is the final state, and a redesign shows up before users notice
 

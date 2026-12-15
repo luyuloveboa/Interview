@@ -1,0 +1,9 @@
+flowchart LR
+ADM[Tenant admin] -- "connect app" --> API[API servers]
+CR[Crawler: nightly full crawl] -- "list + fetch every item" --> APPS[Source apps]
+CR -- "text + tenant_id" --> IDX[(Search index: BM25)]
+U[Employee] -- "search" --> API
+API -- "tenant_id filter" --> IDX
+API -- "can this user read it? per result" --> APPS
+classDef ext fill:#fff,stroke:#8c8c8c
+class ADM,APPS,U ext

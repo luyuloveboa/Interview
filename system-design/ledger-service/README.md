@@ -2,9 +2,11 @@
 
 **Company tags:** `Stripe`
 
+PDF: [ledger-service.pdf](ledger-service.pdf)
+
 > Part 2 · Design: every posting is one balanced, idempotent Postgres transaction on the merchant's shard, with per-shard copies of the platform accounts so almost nothing crosses shards; the rare transaction that does cross moves through transfer accounts as pending, then posted; only an entry that lowers an account with a floor takes a short row lock and an exact check, everything else is appended without a lock and folded into the balance every second, so hot accounts never serialize; each hour is closed into balance snapshots, an export and a chained hash on write-once storage, which serve as-of reads, the audit trail and daily reconciliation against processor settlement files
 
-Diagrams are Mermaid. Orange = new or changed in that step. The payment flow itself (intents, attempts, idempotent processor calls, timeouts with an unknown outcome) is in [Payment](../payment/README.md), which is one caller of this ledger; a small single-purpose ledger with holds and per-shard platform accounts is in [Courier Pay](../courier-payouts/README.md). This design focuses on the ledger as a shared service: many callers, 10M accounts, platform accounts that every payment touches, and books that must match the outside world.
+The payment flow itself (intents, attempts, idempotent processor calls, timeouts with an unknown outcome) is in [Payment](../payment/README.md), which is one caller of this ledger; a small single-purpose ledger with holds and per-shard platform accounts is in [Courier Pay](../courier-payouts/README.md). This design focuses on the ledger as a shared service: many callers, 10M accounts, platform accounts that every payment touches, and books that must match the outside world.
 
 ## Part 1 · Requirements, API and data model
 
@@ -49,15 +51,11 @@ Below the line: the payment flow (see Payment), fee and pricing logic, FX rate s
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  C[Callers: payments, refunds, payouts] -- "POST /transactions" --> API[Ledger API]
-  API -- "insert entries, update balance columns" --> PG[(Postgres: accounts, balances, entries)]
-  D[Merchant dashboard] -- "balance, entries" --> API
-  FIN[Finance: compare totals with processor report] --> PG
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -81,18 +79,7 @@ flowchart LR
 
 ### Step 1 · DD1 Posting: idempotent, balanced, atomic on one shard
 
-```mermaid
-flowchart LR
-  C[Callers, posting from their outbox] -- "POST /transactions, idempotency key" --> API[Ledger API: validate, route by owner]:::new
-  API -- "owner to shard, cached" --> DIR[(Directory: merchant to shard)]:::new
-  API -- "one DB transaction" --> S1[(Shard 1 of 32: accounts, balances, transactions, entries)]:::new
-  API --> S2[(Shard 2 of 32)]:::new
-  S1 -- "commit waits for either standby" --> SB[(2 standbys in other zones)]:::new
-  S1 -- "outbox: pending transfer" --> TW[Transfer worker]:::new
-  TW -- "leg 2, key = txn_id + leg" --> S2
-  classDef new stroke:#f60,stroke-width:3px
-  class API,DIR,S1,S2,SB,TW new
-```
+![Step 1 · DD1 Posting: idempotent, balanced, atomic on one shard](diagrams/step-1.png)
 
 #### DD1 · A posting happens exactly once, all entries or none
 
@@ -119,17 +106,7 @@ flowchart LR
 
 ### Step 2 · DD2 Hot accounts without losing the overdraft check
 
-```mermaid
-flowchart LR
-  C[Callers: single or batch posts] --> API[Ledger API: net effect per account]:::new
-  API -- "lowers a floored account: lock, check, update, last before commit" --> BAL[(Shard: balance rows)]:::new
-  API -- "anything else: entry + unrolled row, no lock" --> ENT[(Same shard: entries, unrolled)]:::new
-  RO[Roller, every second per shard]:::new -- "delete unrolled rows" --> ENT
-  RO -- "add their sum" --> BAL
-  RD[Balance read] -- "balance + sum of unrolled" --> BAL
-  classDef new stroke:#f60,stroke-width:3px
-  class API,BAL,ENT,RO new
-```
+![Step 2 · DD2 Hot accounts without losing the overdraft check](diagrams/step-2.png)
 
 #### DD2 · Hot accounts never serialize, and floors still hold exactly
 
@@ -156,19 +133,7 @@ flowchart LR
 
 ### Step 3 · DD3 As-of balances, audit trail and reconciliation
 
-```mermaid
-flowchart LR
-  SH[(Shards: entries, balances, snapshots)] -- "async replica" --> HC[Hour close per shard]:::new
-  HC -- "balance snapshots" --> SH
-  HC -- "entries export + chained digest" --> OBJ[(Object store: write-once, 7 years)]:::new
-  HC -- "receivable entries as open items" --> RDB[(Recon DB: open items, breaks)]:::new
-  PR[Processor files, bank statements] --> REC[Daily reconciliation]:::new
-  REC --> RDB
-  REC -- "settlement and suspense postings, idempotent" --> API[Ledger API]
-  OPS[Ops tool: breaks, adjustments, second approver]:::new --> API
-  classDef new stroke:#f60,stroke-width:3px
-  class HC,OBJ,RDB,REC,OPS new
-```
+![Step 3 · DD3 As-of balances, audit trail and reconciliation](diagrams/step-3.png)
 
 #### DD3 · Any past balance in one index scan, provable history, books that match the processor
 

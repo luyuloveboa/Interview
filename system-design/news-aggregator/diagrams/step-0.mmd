@@ -1,0 +1,7 @@
+flowchart LR
+CRON[Cron fetcher: every source every 15 min] -- "RSS, APIs, pages" --> PUB[Publisher sites]
+CRON -- "parsed articles" --> DB[(SQL DB: sources, articles)]
+APP[App] -- "GET /feed, /topics, /stories" --> API[Feed API]
+API -- "my topics, ORDER BY time, OFFSET n" --> DB
+classDef ext fill:#fff,stroke:#8c8c8c
+class PUB,APP ext

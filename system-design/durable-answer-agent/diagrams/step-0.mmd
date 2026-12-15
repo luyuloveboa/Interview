@@ -1,0 +1,7 @@
+flowchart LR
+CL[Client] -- "POST /ask, get query_id" --> API[API server: agent loop in memory]
+CL -- "GET progress, sticky to the same server" --> API
+API -- "search" --> SP[Search provider]
+API -- "LLM calls" --> LP[LLM provider]
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,SP,LP ext

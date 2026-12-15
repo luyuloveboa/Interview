@@ -2,9 +2,11 @@
 
 **Company tags:** `OpenAI`
 
+PDF: [cloud-ide.pdf](cloud-ide.pdf)
+
 > Part 2 · Design: one microVM per workspace, lazy restore from a memory snapshot plus a chunked disk, continuous incremental snapshots, a routing gateway that wakes stopped workspaces
 
-Diagrams are Mermaid (GitHub renders them). Orange = new or changed in that step. Why each workspace gets its own microVM (untrusted code, hard limits) is DD1 of [Code Execution Sandbox](../code-execution-sandbox/README.md); this design takes it as given.
+Why each workspace gets its own microVM (untrusted code, hard limits) is DD1 of [Code Execution Sandbox](../code-execution-sandbox/README.md); this design takes it as given.
 
 ## Part 1 · Requirements, API and data model
 
@@ -56,17 +58,11 @@ Below the line: real-time co-editing, git hosting, an AI assistant, billing
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  BR[Browser] -- "WebSocket" --> HO[Host: microVM per workspace]
-  BR -- "create / start / stop" --> CP[Control plane]
-  CP --> PG[(Workspace DB)]
-  CP -- "start ws on host" --> HO
-  HO -- "on start: download whole disk image" --> S3[(Object store)]
-  HO -- "on stop: upload whole disk image" --> S3
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -90,19 +86,7 @@ flowchart LR
 
 ### Step 1 · DD1 Resume in 5 s: memory snapshot and lazy disk
 
-```mermaid
-flowchart LR
-  BR[Browser] -- "WebSocket" --> HO[Host]
-  BR --> CP[Control plane: prefer the last host]:::new
-  CP --> PG[(Workspace DB)]
-  CP -- "start ws, manifest, epoch" --> HO
-  HO --- VM[microVM restored from memory snapshot]:::new
-  VM -- "disk reads, page faults" --> LD[Lazy loader on host: fetch chunk on first touch, prefetch hot set, then the rest of memory]:::new
-  LD --> NV[(Local NVMe chunk cache, base images pre-cached)]:::new
-  LD -- "missing chunks" --> S3[(Chunk store)]
-  classDef new stroke:#f60,stroke-width:3px
-  class CP,VM,LD,NV new
-```
+![Step 1 · DD1 Resume in 5 s: memory snapshot and lazy disk](diagrams/step-1.png)
 
 #### DD1 · Don't copy 120 GB before the user can type
 
@@ -126,21 +110,7 @@ flowchart LR
 
 ### Step 2 · DD2 Durable and cheap: incremental, deduplicated snapshots
 
-```mermaid
-flowchart LR
-  BR[Browser] -- "WebSocket" --> HO[Host]
-  BR --> CP[Control plane]
-  CP --> PG[(Workspace DB: current manifest + epoch)]
-  HO --- VM[microVM]
-  VM --> LD[Lazy loader: tracks dirty chunks]:::new
-  LD -- "every 10 s: upload new chunks by hash" --> S3[(Chunk store, content-addressed)]:::new
-  LD -- "manifest object, then commit if epoch matches" --> CP
-  GC[GC: mark chunks of kept snapshots, sweep the rest]:::new
-  GC --> S3
-  GC --> PG
-  classDef new stroke:#f60,stroke-width:3px
-  class LD,S3,GC new
-```
+![Step 2 · DD2 Durable and cheap: incremental, deduplicated snapshots](diagrams/step-2.png)
 
 #### DD2 · Lose at most 10 s, store each byte once
 
@@ -165,19 +135,7 @@ flowchart LR
 
 ### Step 3 · DD3 Routing, waking and idle stop
 
-```mermaid
-flowchart LR
-  BR[Browser] -- "*.ide.example" --> GW[Gateway: auth, route lookup, wake on connect]:::new
-  BR -- "*.preview-ide.example" --> GW
-  GW -- "ws_id → host_id, cached 10 s" --> PG[(Workspace DB)]
-  GW -- "WebSocket / HTTP" --> HO[Host: idle detector]:::new
-  GW -- "stopped? start" --> CP[Control plane: scheduler, 10% headroom]:::new
-  CP --> PG
-  CP --> HO
-  HO --> LD[Lazy loader] --> S3[(Chunk store)]
-  classDef new stroke:#f60,stroke-width:3px
-  class GW,HO,CP new
-```
+![Step 3 · DD3 Routing, waking and idle stop](diagrams/step-3.png)
 
 #### DD3 · Reach the right VM, wake it, put it to sleep
 

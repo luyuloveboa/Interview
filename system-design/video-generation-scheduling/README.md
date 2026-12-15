@@ -2,9 +2,11 @@
 
 **Company tags:** `OpenAI`
 
+PDF: [video-generation-scheduling.pdf](video-generation-scheduling.pdf)
+
 > Part 2 · Design: a job is split into stages with their own worker pools; the denoising stage is gang-scheduled on whole GPU slices by priority tier and per-user fair share, with admission control when demand passes capacity; latents are checkpointed so a lost node or a preemption costs a few steps
 
-Diagrams are Mermaid (GitHub renders them). Orange = new or changed in that step. Related: [GPU Cluster Scheduling](../ai-gpu-cluster-scheduling/README.md) (training jobs that run for weeks) and [Batch Inference](../ai-batch-inference/README.md) (many short requests). Video generation sits between them: each job is minutes long, needs several GPUs at once, and a user is waiting for it.
+Related: [GPU Cluster Scheduling](../ai-gpu-cluster-scheduling/README.md) (training jobs that run for weeks) and [Batch Inference](../ai-batch-inference/README.md) (many short requests). Video generation sits between them: each job is minutes long, needs several GPUs at once, and a user is waiting for it.
 
 ## Part 1 · Requirements, API and data model
 
@@ -41,17 +43,11 @@ Below the line: the model itself, training, editing an existing video, billing
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  US[User] --> API[API servers]
-  API --> PG[(Jobs DB)]
-  API --> Q[(One FIFO queue)]
-  Q --> W[GPU workers: 8 GPUs each, run the whole pipeline]
-  W --> S3[(Object store: videos)]
-  W --> PG
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -75,19 +71,7 @@ flowchart LR
 
 ### Step 1 · DD1 Split the pipeline into stages
 
-```mermaid
-flowchart LR
-  US[User] --> API[API servers]
-  API --> PG[(Jobs DB: state per stage)]:::new
-  PG --> CPU1[Prompt check + text encoding: small GPU / CPU pool]:::new
-  CPU1 --> SCH[Denoise scheduler]:::new
-  SCH --> DN[Denoise pool: 1 / 4 / 8 GPU slices on H100 nodes]:::new
-  DN -- "latents" --> S3[(Object store)]
-  S3 --> DEC[Decode + output check + video encode on one worker: small GPUs with hardware encoder]:::new
-  DEC -- "MP4" --> S3
-  classDef new stroke:#f60,stroke-width:3px
-  class PG,CPU1,SCH,DN,DEC new
-```
+![Step 1 · DD1 Split the pipeline into stages](diagrams/step-1.png)
 
 #### DD1 · Keep the big GPUs on denoising only
 
@@ -110,15 +94,7 @@ flowchart LR
 
 ### Step 2 · DD2 Who runs next: tiers, fair share, admission
 
-```mermaid
-flowchart LR
-  US[User] --> API[API servers: admission control, ETA]:::new
-  API --> PG[(Jobs DB)]
-  PG --> SCH[Denoise scheduler: queue per tier, tier shares, per-user counts, backfill]:::new
-  SCH --> DN[Denoise pool]
-  classDef new stroke:#f60,stroke-width:3px
-  class API,SCH new
-```
+![Step 2 · DD2 Who runs next: tiers, fair share, admission](diagrams/step-2.png)
 
 #### DD2 · At peak, paid jobs first, nobody hogs, free users get an honest answer
 
@@ -142,16 +118,7 @@ flowchart LR
 
 ### Step 3 · DD3 Node failures, preemption and cancel
 
-```mermaid
-flowchart LR
-  SCH[Denoise scheduler: preempt victims on one node]:::new --> DN[Denoise worker: checkpoint every 10 steps and on preempt]:::new
-  DN -- "latents + step" --> S3[(Object store: checkpoints)]:::new
-  DN -. heartbeat .-> SCH
-  SCH --> PG[(Jobs DB: attempt, checkpoint uri)]:::new
-  PG --> DEC[Decode]
-  classDef new stroke:#f60,stroke-width:3px
-  class SCH,DN,S3,PG new
-```
+![Step 3 · DD3 Node failures, preemption and cancel](diagrams/step-3.png)
 
 #### DD3 · A lost node costs a few steps, not the job
 

@@ -1,0 +1,16 @@
+flowchart LR
+U[User app: confirm cards, no auto images] -- "chat request" --> OR[Orchestrator: runs plan, handles, taint labels]
+MH[New mail hook] -- "triage: reader only" --> OR
+OR -- "user text, typed fields, handles" --> PL[Planner LLM: tools, no untrusted text]
+OR -- "one untrusted item + schema" --> RD[Reader LLM: no tools, typed output]
+OR -- "requests, values, labels" --> DB[(SQL DB: values, tool calls, pending actions)]
+OR -- "big text values" --> OBJ[(Object store: large handles)]
+OR -- "tool call, handles, labels" --> GW[Tool gateway: policy, rate caps, OAuth tokens]
+U -- "confirm with content hash" --> GW
+GW -- "pending action, idempotency key" --> DB
+GW -- "allowed calls, scoped token" --> CN[Mail, calendar, docs APIs]
+GW -- "only user-picked URLs" --> WEB[Web pages]
+classDef new stroke:#f60,stroke-width:3px
+class U,DB,GW new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,CN,WEB ext

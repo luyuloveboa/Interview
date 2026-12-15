@@ -1,0 +1,18 @@
+flowchart LR
+OP[Operator] --> CO[Coordinator]
+CO --> PG[(Distribution DB)]
+S3[(Object store, DC 1)] -- "1 copy" --> DS1[DC seeds x16, DC 1]
+DS1 -- "1 copy per DC, cross-DC" --> DS2[DC seeds x16, DC 2..4]
+DS1 --> RS[Rack seeds, 2 per rack]
+DS2 --> RS
+RS <-- "swarm + HAVE between racks" --> RS
+RS --> LF[Leaves: 30 per rack, swarm inside the rack]
+TR[Tracker per DC]:::new
+RS -. announce / peers .-> TR
+LF -. announce / peers .-> TR
+DS1 -. announce .-> TR
+CO -- "start" --> TR
+classDef new stroke:#f60,stroke-width:3px
+class DS1,DS2,RS,LF,TR new
+classDef ext fill:#fff,stroke:#8c8c8c
+class OP ext

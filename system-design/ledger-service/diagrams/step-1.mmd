@@ -1,0 +1,13 @@
+flowchart LR
+C[Callers: post from outbox, same key on retry] -- "POST /transactions, idempotency key" --> API[Ledger API: validate, route by owner]
+API -- "owner to shard, cached" --> DIR[(Directory: merchant to shard)]
+API -- "one DB transaction, unique key" --> PG[(Postgres x32 shards: by owner, platform copies)]
+PG -- "commit waits for either standby" --> SB[(2 standbys per shard: other zones)]
+PG -- "outbox: pending transfer" --> TW[Transfer worker: cross-shard leg 2]
+TW -- "leg 2, key = txn_id + leg" --> PG
+D[Merchant dashboard] -- "balance, entries" --> API
+FIN[Finance: compare totals with processor report] --> PG
+classDef new stroke:#f60,stroke-width:3px
+class C,API,DIR,PG,SB,TW new
+classDef ext fill:#fff,stroke:#8c8c8c
+class FIN ext

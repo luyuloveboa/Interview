@@ -1,0 +1,7 @@
+flowchart LR
+U[User app] -- "task, poll progress" --> API[API server: agent loop in memory]
+API -- "start browser, screenshot, click x,y" --> BR[Headless browser on the same host]
+API -- "task + all screenshots so far" --> LLM[Vision LLM]
+BR -- "any site" --> WEB[Websites]
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,WEB ext

@@ -1,0 +1,18 @@
+flowchart LR
+SRC[Agents: batch, disk buffer, backoff] -- "push compressed batch" --> RCV[Receivers: auth, quota per source, append raw]
+SCR[Scraper pool: pull-only sources] -- "push like an agent" --> RCV
+RCV -- "raw batch, by source + host" --> LOG[(Replicated log: 3 priority topics, raw)]
+LOG -- "consumer group per class" --> NRM[Normalizers: bundle lookup, scale, rename, allowlist]
+LOG -- "archiver: hourly files" --> ARC[(Object store: raw archive, dead letters)]
+OWN[Source owners] -- "draft mapping; GET /v1/unmapped" --> REG[Mapping registry: catalog, versions, validator]
+REG -- "validate on last-hour sample" --> ARC
+REG -- "compiled bundle, polled" --> NRM
+NRM -- "mapped, new-series rate cap" --> TSDB[(TSDB: canonical series, per-tenant limit)]
+NRM -- "unmapped, capped per tenant" --> QZ[(Quarantine namespace: 7 days)]
+NRM -- "unmapped volume" --> REG
+UI[Dashboards + alert rules] --> Q[Querier]
+Q --> TSDB
+classDef new stroke:#f60,stroke-width:3px
+class NRM,OWN,REG,TSDB,QZ new
+classDef ext fill:#fff,stroke:#8c8c8c
+class SRC,OWN ext

@@ -1,0 +1,9 @@
+flowchart LR
+BR[Browser] -- "WebSocket" --> HO[Host: microVM per workspace]
+BR -- "create / start / stop" --> CP[Control plane]
+CP --> PG[(Workspace DB)]
+CP -- "start ws on host" --> HO
+HO -- "on start: download whole disk image" --> S3[(Object store)]
+HO -- "on stop: upload whole disk image" --> S3
+classDef ext fill:#fff,stroke:#8c8c8c
+class BR ext

@@ -2,9 +2,11 @@
 
 **Company tags:** `ElevenLabs`
 
+PDF: [dubbing-workflow.pdf](dubbing-workflow.pdf)
+
 > Part 2 · Design: every source line, translation and audio clip is an append-only version that records the hash of the exact inputs it was made from; an edit writes the new version and, in the same transaction, flags only that segment's dependents (machine outputs are regenerated, human work goes back for review); edits use compare-and-set per cell and stream to collaborators through a per-project change log; renders are keyed by their input hash, attached only if the cell still wants that hash, and the dubbed track is re-mixed one minute at a time
 
-Diagrams are Mermaid. Orange = new or changed in that step. Leases and retries work as in [Job Scheduler](../job-scheduler/README.md), GPU pools with priority lanes as in [Video Generation Scheduling](../video-generation-scheduling/README.md), and assignment alerts as in [Notification System](../notification-system/README.md); this design focuses on what differs: what each artifact was made from, what goes stale when something changes, and many people editing one project.
+Leases and retries work as in [Job Scheduler](../job-scheduler/README.md), GPU pools with priority lanes as in [Video Generation Scheduling](../video-generation-scheduling/README.md), and assignment alerts as in [Notification System](../notification-system/README.md); this design focuses on what differs: what each artifact was made from, what goes stale when something changes, and many people editing one project.
 
 ## Part 1 · Requirements, API and data model
 
@@ -51,16 +53,11 @@ Below the line: the ML models themselves, voice cloning and consent, lip-sync vi
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  ED[Editor browser] -- "read, write rows" --> API[API servers]
-  API --> DB[(SQL: one row per segment, a column per language)]
-  API -- "upload, regenerate" --> W[Pipeline worker: ASR, MT, TTS, mix]
-  W --> DB
-  W --> OS[(Object store: clips, tracks)]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -86,17 +83,7 @@ flowchart LR
 
 ### Step 1 · DD1 Versions, dependencies and what goes stale
 
-```mermaid
-flowchart LR
-  ED[Editor browser] -- "PATCH with base_rev" --> ES[Edit service: new version + flag dependents, one transaction]:::new
-  ES --> DB[(SQL per project: versions, cells, change log, outbox)]:::new
-  DB -- "outbox: voice or glossary change" --> FAN[Project fan-out worker]:::new
-  FAN --> DB
-  ES -- "machine outputs to redo" --> W[Pipeline worker]
-  W -- "new version, only if the cell still wants its hash" --> ES
-  classDef new stroke:#f60,stroke-width:3px
-  class ES,DB,FAN new
-```
+![Step 1 · DD1 Versions, dependencies and what goes stale](diagrams/step-1.png)
 
 #### DD1 · Every artifact knows what it was made from
 
@@ -122,18 +109,7 @@ flowchart LR
 
 ### Step 2 · DD2 Concurrent edits, assignments and review states
 
-```mermaid
-flowchart LR
-  ED[Editor browser] -- "WebSocket: changes after seq, presence every 10 s" --> GW[Realtime gateway]:::new
-  ED -- "PATCH, review with base_rev" --> ES[Edit service: compare-and-set per cell]:::new
-  ES --> DB[(SQL per project: cells, change log, assignments)]
-  ES -- "after commit: project, seq" --> PS[Pub/sub channel per project]:::new
-  GW -- "presence" --> PS
-  PS -- "changes, presence" --> GW
-  ES -- "assigned, needs review" --> NS[Notification service]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class GW,ES,PS,NS new
-```
+![Step 2 · DD2 Concurrent edits, assignments and review states](diagrams/step-2.png)
 
 #### DD2 · Many people, one project, no lost edits
 
@@ -158,20 +134,7 @@ flowchart LR
 
 ### Step 3 · DD3 Generation pipeline: render only what changed
 
-```mermaid
-flowchart LR
-  ES[Edit service] -- "render request: cell, input hash" --> JT[(Jobs table: unique per input hash)]:::new
-  JT --> SCH[Scheduler: interactive and bulk lanes, fair share per org]:::new
-  SCH --> MT[MT workers: batched per scene]:::new
-  SCH --> TTS[TTS GPU workers]:::new
-  TTS -- "clip under its input hash" --> OS[(Object store: clips, mix chunks)]
-  TTS -- "attach only if the cell still wants this hash" --> ES
-  MT -- "translation, same check" --> ES
-  ES -- "changed or moved clip" --> MIX[Mix workers: 1-minute chunks]:::new
-  MIX --> OS
-  classDef new stroke:#f60,stroke-width:3px
-  class JT,SCH,MT,TTS,MIX new
-```
+![Step 3 · DD3 Generation pipeline: render only what changed](diagrams/step-3.png)
 
 #### DD3 · GPU work grows with edits, not video length
 

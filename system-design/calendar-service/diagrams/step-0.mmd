@@ -1,0 +1,8 @@
+flowchart LR
+APP[Web and mobile apps] -- "views, edits, RSVP, free/busy" --> API[Calendar API]
+API --> PG[(Postgres: users, calendars, events, attendees)]
+API -- "invite and update emails, inside the request" --> MAIL[Email sender]
+CRON[Reminder cron, every minute] -- "scan upcoming events" --> PG
+CRON --> PUSH[Push and email]
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP ext

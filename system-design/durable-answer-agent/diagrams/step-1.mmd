@@ -1,0 +1,12 @@
+flowchart LR
+CL[Client] -- "POST /queries + idempotency key" --> API[API servers: insert query only]
+CL -- "poll progress" --> API
+API -- "insert queued, read events" --> DB[(Jobs DB: queries, event log)]
+W[Agent workers x40: lease, replay, checkpoint] -- "claim SKIP LOCKED, fenced appends" --> DB
+W -- "outputs over 8 KB" --> OS[(Object store: big outputs, answers)]
+W -- "search" --> SP[Search provider]
+W -- "LLM calls" --> LP[LLM provider]
+classDef new stroke:#f60,stroke-width:3px
+class API,DB,W,OS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,SP,LP ext

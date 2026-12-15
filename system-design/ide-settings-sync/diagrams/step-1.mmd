@@ -1,0 +1,9 @@
+flowchart LR
+ED[Editors: cached raw layers, local resolver] -- "edits, pull changes after vector" --> API[Settings API: raw layers, roles, explain]
+AD[Team admin console] -- "edit enforced or default layer" --> API
+API -- "one txn per scope: rows, seq, log" --> PG[(Postgres: layers, seq per scope, change log)]
+DIR[Org directory: SSO provisioning] -- "join, leave, role events" --> API
+classDef new stroke:#f60,stroke-width:3px
+class ED,API,PG,DIR new
+classDef ext fill:#fff,stroke:#8c8c8c
+class ED,DIR ext

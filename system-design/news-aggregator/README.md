@@ -2,9 +2,11 @@
 
 **Company tags:** `Rippling`
 
+PDF: [news-aggregator.pdf](news-aggregator.pdf)
+
 > Part 2 · Design: a scheduler leases due sources from Postgres and hands them to fetchers keyed by host, so politeness is enforced by the one fetcher that owns each host; each source's poll interval halves when a poll finds several new items and grows when it finds none, between 2 min and 6 h; one clusterer per language drops copies by SimHash and joins each article to a story by nearest neighbours among the last 72 h of articles, as a single writer whose state is snapshotted and replayed, so story ids are deterministic; a ranker publishes versioned top lists per topic and region every minute, a user's feed blends their top topics into a 200-story snapshot that the cursor pages through, so new articles never shift a page
 
-Diagrams are Mermaid. Orange = new or changed in that step. Per-host politeness and robots.txt work as in [Web Crawler](../web-crawler/README.md); the leased poller with a sequence number comes from [Webhook Delivery](../webhook-delivery/README.md); banded hash lookups for near-duplicates from [Image Sharing with Deduplication](../image-sharing-dedup/README.md); card hydration and cursor paging from [News Feed](../news-feed/README.md). This design focuses on what differs: a few hundred thousand sources we must poll, not crawl, and the same story written by hundreds of publishers.
+Per-host politeness and robots.txt work as in [Web Crawler](../web-crawler/README.md); the leased poller with a sequence number comes from [Webhook Delivery](../webhook-delivery/README.md); banded hash lookups for near-duplicates from [Image Sharing with Deduplication](../image-sharing-dedup/README.md); card hydration and cursor paging from [News Feed](../news-feed/README.md). This design focuses on what differs: a few hundred thousand sources we must poll, not crawl, and the same story written by hundreds of publishers.
 
 ## Part 1 · Requirements, API and data model
 
@@ -48,15 +50,11 @@ Below the line: training the ranking model, full-text search, breaking-news push
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  CRON[Cron fetcher: every source every 15 min] -- "RSS, APIs, pages" --> PUB[Publisher sites]
-  CRON -- "parsed articles" --> DB[(SQL DB: sources, articles)]
-  APP[App] -- "GET /feed, /topics, /stories" --> API[Feed API]
-  API -- "my topics, ORDER BY time, OFFSET n" --> DB
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -80,21 +78,7 @@ flowchart LR
 
 ### Step 1 · DD1 Ingestion with adaptive poll scheduling and politeness
 
-```mermaid
-flowchart LR
-  SCH[Scheduler: lease due sources]:::new -- "SKIP LOCKED, lease_seq" --> SRC[(Postgres: sources, publishers)]:::new
-  SCH -- "key = host" --> FK[Kafka: fetch tasks]:::new
-  FK --> F[Fetchers: one owner per host, gap, robots, conditional GET]:::new
-  F --> PUB[Publisher feeds, APIs, pages]
-  F -- "result: new interval, etag, lease_seq" --> SRC
-  F -- "conditional insert" --> KV[(Key-value store: url_seen, articles)]:::new
-  PP[Publisher push API]:::new --> RAW
-  F -- "new items" --> RAW[Kafka: raw articles]:::new
-  RAW --> EN[Enrich workers: text, language, topics, entities, SimHash, embedding]:::new
-  EN --> KV
-  classDef new stroke:#f60,stroke-width:3px
-  class SCH,SRC,FK,F,KV,PP,RAW,EN new
-```
+![Step 1 · DD1 Ingestion with adaptive poll scheduling and politeness](diagrams/step-1.png)
 
 #### DD1 · Poll each source about as often as it publishes, never faster than its host allows
 
@@ -119,16 +103,7 @@ flowchart LR
 
 ### Step 2 · DD2 Drop copies and cluster articles into stories
 
-```mermaid
-flowchart LR
-  EN[Enrich workers] -- "key = language" --> CK[Kafka: enriched articles]:::new
-  CK --> CL[Story clusterer, one owner per language: SimHash bands 7 d, kNN of last 72 h]:::new
-  CL -- "dup_of, story_id, story_member" --> KV[(Key-value store: articles, stories)]
-  CL -- "state + offset every 10 min" --> OS[(Object storage: snapshots)]:::new
-  CL -- "story changed" --> SK[Kafka: story updates]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class CK,CL,OS,SK new
-```
+![Step 2 · DD2 Drop copies and cluster articles into stories](diagrams/step-2.png)
 
 #### DD2 · One card per event, however many publishers write it
 
@@ -153,17 +128,7 @@ flowchart LR
 
 ### Step 3 · DD3 Feeds and topic pages at 100k QPS with stable cursors
 
-```mermaid
-flowchart LR
-  SK[Kafka: story updates] --> RK[Ranker: scores every minute, active stories in memory]:::new
-  RK -- "versioned topic lists, story cards" --> R[(Redis: topic lists, cards, feed snapshots)]:::new
-  APP[App] --> CDN[CDN: topic pages, 30 s]:::new
-  CDN --> FS[Feed servers: local cache of lists 30 s, cards 10 s]:::new
-  FS --> R
-  FS -- "read weights, upsert clicks and hides" --> USR[(Key-value store: user state)]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class RK,R,CDN,FS,USR new
-```
+![Step 3 · DD3 Feeds and topic pages at 100k QPS with stable cursors](diagrams/step-3.png)
 
 #### DD3 · Every page in under 200 ms, and a cursor that never repeats or skips
 

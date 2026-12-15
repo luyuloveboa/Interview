@@ -1,0 +1,9 @@
+flowchart LR
+ED[Editor browser: editors, reviewers, actors] -- "read, write rows, upload" --> API[API servers: overwrite cells]
+API --> DB[(SQL: one row per segment, column per language)]
+API -- "ingest, regenerate all" --> W[Pipeline worker: ASR, MT, TTS, mix]
+W --> DB
+W --> OS[(Object store: clips, tracks)]
+classDef new stroke:#f60,stroke-width:3px
+classDef ext fill:#fff,stroke:#8c8c8c
+class ED ext

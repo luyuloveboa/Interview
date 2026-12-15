@@ -2,9 +2,11 @@
 
 **Company tags:** `OpenAI`
 
+PDF: [crossword-solver.pdf](crossword-solver.pdf)
+
 > Part 2 · Design: every clue gets ranked candidate answers from a clue table and a clue model, and every word list lookup is an AND of in-memory bitsets per (length, position, letter); a depth-first search fills the most constrained slot first, propagates crossing letters, tries answers by score and keeps the best fill found before a deadline; solves run as coalesced jobs on a worker pool, solved puzzles are cached, and better fills stream to the user as they are found
 
-Diagrams are Mermaid. Orange = new or changed in that step. Leased jobs work as in [Job Scheduler](../job-scheduler/README.md), and batching model calls on GPUs as in [Batch Inference](../ai-batch-inference/README.md); this design focuses on what differs: candidate lookup by letter pattern, the fill search, and serving a puzzle that a million people open in the same hour.
+Leased jobs work as in [Job Scheduler](../job-scheduler/README.md), and batching model calls on GPUs as in [Batch Inference](../ai-batch-inference/README.md); this design focuses on what differs: candidate lookup by letter pattern, the fill search, and serving a puzzle that a million people open in the same hour.
 
 **About the question:** it is reported often but with few details, so the statement here is reconstructed. Assumptions: American-style grids (every white cell is in an across and a down entry, no rebus or cryptic clues); the input is a typed grid and clue text, not a photo; "solve" means return the most likely full grid, with a confidence per entry, within a time limit; the clue model already exists and we only serve it.
 
@@ -45,15 +47,11 @@ Below the line: building puzzles (the fill engine helps, but it's another produc
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  CL[Puzzle app or user] -- "POST grid + clues" --> API[API servers: solve inside the request]
-  API -- "exact clue match" --> PG[(Postgres: past clues and answers)]
-  API -- "scan for words matching the letters" --> WL[Word list file]
-  API -- "first full fill" --> CL
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -77,17 +75,7 @@ flowchart LR
 
 ### Step 1 · DD1 Ranked candidates and pattern lookup
 
-```mermaid
-flowchart LR
-  API[API servers: solve inside the request] -- "all clues of the puzzle" --> CAND[Candidate lookup: a library, not a service]:::new
-  CAND -- "lookup, fill on miss" --> RC[(Redis: clue candidate cache)]:::new
-  CAND -- "exact match counts" --> PG[(Postgres: past clues and answers)]
-  CAND -- "clue batch" --> GPU[Clue model on GPUs: scores every answer of the length]:::new
-  WL[(Word list + past answers, versioned)] -- "built daily" --> IDX[In-memory pattern index: bitset per length, position, letter]:::new
-  API -- "pattern queries" --> IDX
-  classDef new stroke:#f60,stroke-width:3px
-  class CAND,RC,GPU,IDX new
-```
+![Step 1 · DD1 Ranked candidates and pattern lookup](diagrams/step-1.png)
 
 #### DD1 · Every slot gets ranked answers, and every pattern query takes microseconds
 
@@ -111,18 +99,7 @@ flowchart LR
 
 ### Step 2 · DD2 The fill search
 
-```mermaid
-flowchart LR
-  API[API servers] -- "grid, givens, candidates" --> PROP[Propagate crossing letters]:::new
-  PROP --> PICK[Pick slot with fewest likely answers]:::new
-  PICK --> TRY[Try answers by score, forward check crossings]:::new
-  TRY -- "bound cut: undo" --> PICK
-  TRY -- "pattern AND" --> IDX[In-memory pattern index]
-  TRY -- "full fill better than 20th best" --> BEST[Top 20 full fills + best partial]:::new
-  BEST -- "deadline or no gain for 20% of the limit" --> API
-  classDef new stroke:#f60,stroke-width:3px
-  class PROP,PICK,TRY,BEST new
-```
+![Step 2 · DD2 The fill search](diagrams/step-2.png)
 
 #### DD2 · Most constrained slot first, propagate, branch and bound, stop at the deadline
 
@@ -149,20 +126,7 @@ flowchart LR
 
 ### Step 3 · DD3 Solving as a service
 
-```mermaid
-flowchart LR
-  CL[Puzzle app or user] -- "POST /solves" --> API[API servers: canonical puzzle_key]:::new
-  API -- "lookup; poll job latest fill" --> RES[(Redis: solved puzzles + latest fill per job, object store behind)]:::new
-  API -- "server-sent events" --> CL
-  API -- "miss: insert or join open job" --> JOB[(Postgres: solve jobs with lane column)]:::new
-  PUB[Publisher upload before release] -- "pre-solve job, batch lane" --> JOB
-  JOB -- "lease: SKIP LOCKED, interactive lane first, heartbeat" --> W[Solver workers: 4 cores per job, shared top 20]:::new
-  W --> CAND[Candidate lookup library]
-  W -- "each better fill: job latest key, compare-and-set" --> RES
-  W -- "final fill: compare-and-set" --> RES
-  classDef new stroke:#f60,stroke-width:3px
-  class API,RES,JOB,PUB,W new
-```
+![Step 3 · DD3 Solving as a service](diagrams/step-3.png)
 
 #### DD3 · One solve per puzzle, streamed while it runs
 

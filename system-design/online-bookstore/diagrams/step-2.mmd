@@ -1,0 +1,18 @@
+flowchart LR
+C[Customer] -- "search, browse, cart, checkout" --> API[API: order first, then intent]
+API -- "order + holds; PAID + outbox row in one tx" --> DB[(Postgres: inventory reserved, reservations)]
+API -- "one intent, key = order id" --> Pay[Payment provider]
+Pay -- "webhook" --> API
+DB --> Outbox[(Outbox table)]
+Outbox --> Relay[Relay: publish, mark sent]
+Relay --> T[Topic / SNS]
+T --> Q1[Fulfilment queue] --> Ful[Fulfilment: dedupe on order id]
+Ful -- "shipment row, unique order id; stock down" --> DB
+T --> Q3[Refund queue] --> Refund[Refund worker]
+Refund -- "key = refund:order_id" --> Pay
+Sweeper[Sweeper job: expires 10-min holds] -- "release HELD once" --> DB
+Sweeper -- "cancel intent first" --> Pay
+classDef new stroke:#f60,stroke-width:3px
+class API,Outbox,Relay,Ful,Q3,Refund new
+classDef ext fill:#fff,stroke:#8c8c8c
+class C,Pay ext

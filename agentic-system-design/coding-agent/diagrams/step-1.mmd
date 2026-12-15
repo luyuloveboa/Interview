@@ -1,0 +1,11 @@
+flowchart LR
+DEV[Developer] -- "POST /tasks, watch, cancel" --> API[API servers: tasks, events SSE]
+API -- "insert task: queued" --> DB[(Jobs DB: tasks, event log)]
+W[Agent workers: lease, replay, budgets, stop checks] -- "claim SKIP LOCKED, fenced appends" --> DB
+W -- "model calls" --> GW[LLM gateway]
+W -- "validated tool calls" --> CT[Shared container with network and GitHub token]
+W -- "push, create PR with a personal token" --> GH[GitHub]
+classDef new stroke:#f60,stroke-width:3px
+class API,DB,W new
+classDef ext fill:#fff,stroke:#8c8c8c
+class DEV,GH ext

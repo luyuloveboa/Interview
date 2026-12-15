@@ -2,9 +2,11 @@
 
 **Company tags:** `Netflix`
 
+PDF: [ad-frequency-capping.pdf](ad-frequency-capping.pdf)
+
 > Part 2 · Design: each viewer has one record in an in-memory counter store that holds impression counts per local day for every line item, campaign, advertiser and category they have seen, so a daily cap reads one bucket and a 14-day cap sums 14; played impressions arrive as signed beacons, go through a log partitioned by viewer, and a single writer per partition applies each one exactly once; the ad server keeps the ad order tree with its caps flattened per line item in memory and does one parallel read per ad break, inside a 10 ms budget
 
-Diagrams are Mermaid. Orange = new or changed in that step. The impression pipeline for billing and reporting works as in [Ad Click Aggregator](../ad-click-aggregator/README.md) (signed impression tokens, dedup, stream counts), and per-key counters in a shared in-memory store as in [Rate Limiter](../rate-limiter/README.md); this design focuses on what differs: counts per viewer over day and multi-day windows, checked on every ad break before the ad is chosen.
+The impression pipeline for billing and reporting works as in [Ad Click Aggregator](../ad-click-aggregator/README.md) (signed impression tokens, dedup, stream counts), and per-key counters in a shared in-memory store as in [Rate Limiter](../rate-limiter/README.md); this design focuses on what differs: counts per viewer over day and multi-day windows, checked on every ad break before the ad is chosen.
 
 ## Part 1 · Requirements, API and data model
 
@@ -42,16 +44,11 @@ Below the line: targeting, auction and pacing, budgets, billing and reporting (s
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  ADV[Advertiser UI] -- "orders and caps" --> DB[(SQL DB: orders, caps, impressions)]
-  PL[Player] -- "ad break: which ads?" --> AS[Ad server]
-  AS -- "per candidate: join caps, count impressions in window" --> DB
-  PL -- "impression beacon" --> BA[Beacon API]
-  BA -- "insert impression row" --> DB
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -75,17 +72,7 @@ flowchart LR
 
 ### Step 1 · DD1 Counter data model: one record per viewer, day buckets
 
-```mermaid
-flowchart LR
-  ADV[Advertiser UI] -- "orders and caps" --> DB[(SQL DB: orders, caps)]
-  PL[Player] -- "ad break: which ads?" --> AS[Ad server: evaluate caps on one record]:::new
-  AS -- "caps per line item" --> DB
-  AS -- "one read: viewer record" --> CS[(Counter store: viewer_id → day buckets per key)]:::new
-  PL -- "impression beacon" --> BA[Beacon API]
-  BA -- "add 1 to today's bucket of 4 keys" --> CS
-  classDef new stroke:#f60,stroke-width:3px
-  class AS,CS new
-```
+![Step 1 · DD1 Counter data model: one record per viewer, day buckets](diagrams/step-1.png)
 
 #### DD1 · Counts that answer daily and 14-day caps from one read
 
@@ -110,17 +97,7 @@ flowchart LR
 
 ### Step 2 · DD2 Ingest impressions reliably: signed beacons, log, single writer
 
-```mermaid
-flowchart LR
-  PL[Player: beacon queue, retries for 24 h] -- "impression + signed token" --> BC[Beacon collectors: verify token]:::new
-  BC -- "append; ack once replicated" --> LOG[(Impression log, partitioned by viewer_id)]:::new
-  LOG --> UP[Counter updaters: one writer per partition, dedup by impression_id]:::new
-  UP --> CS[(Counter store)]
-  CS -- "hourly snapshot" --> OS[(Object store)]:::new
-  LOG --> REP[Billing and reporting]
-  classDef new stroke:#f60,stroke-width:3px
-  class BC,LOG,UP,OS new
-```
+![Step 2 · DD2 Ingest impressions reliably: signed beacons, log, single writer](diagrams/step-2.png)
 
 #### DD2 · Every played ad counted once, within seconds
 
@@ -145,18 +122,7 @@ flowchart LR
 
 ### Step 3 · DD3 The check in the request path: ad order snapshot in memory, one parallel read
 
-```mermaid
-flowchart LR
-  ADV[Advertiser UI] --> DB[(SQL DB: advertiser, campaign, line item, creative, cap rules)]:::new
-  DB -- "changes every 15 s" --> SB[Snapshot builder: flatten caps per line item]:::new
-  SB -- "versioned snapshot" --> OS[(Object store)]:::new
-  OS --> AS[Ad server: order snapshot in memory]:::new
-  PL[Player] -- "ad break" --> AS
-  AS -- "one read, started at request start, 10 ms timeout" --> CS[(Counter store)]
-  AS -- "ads + signed beacon tokens" --> PL
-  classDef new stroke:#f60,stroke-width:3px
-  class DB,SB,OS,AS new
-```
+![Step 3 · DD3 The check in the request path: ad order snapshot in memory, one parallel read](diagrams/step-3.png)
 
 #### DD3 · A cap check that fits in 10 ms and never stalls the ad break
 

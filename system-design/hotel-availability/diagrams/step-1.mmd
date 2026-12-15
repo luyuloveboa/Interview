@@ -1,0 +1,12 @@
+flowchart LR
+U[Users] -- "search, hold + idempotency key, confirm" --> API[Hotel API: atomic multi-night hold, confirm]
+API -- "lock nights in order, held += rooms" --> DB[(Postgres shards: by hotel_id, inventory, bookings)]
+API -- "authorize, capture, void" --> PAY[Payment service]
+CM[Partner channel managers] -- "push counts and rates" --> API
+SW[Hold sweeper: per shard, every 10 s] -- "expire, held -= rooms" --> DB
+RC[Reconciler: stuck paying, uncaptured] -- "fail and release, or recapture" --> DB
+RC -- "void or capture, same key" --> PAY
+classDef new stroke:#f60,stroke-width:3px
+class API,DB,SW,RC new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,PAY,CM ext

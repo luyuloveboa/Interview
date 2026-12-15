@@ -2,9 +2,11 @@
 
 **Company tags:** `Anthropic`
 
+PDF: [image-processing-service.pdf](image-processing-service.pdf)
+
 > Part 2 · Design: a batch is split into one task per (image, pipeline) in Postgres; workers lease tasks, write each output under a content-addressed key so a retry rewrites the same object and a repeat is a cache hit, and the current lease holder records the result once; every task's memory is estimated from the image header before decoding and runs in a sandboxed process with a hard limit, so a bad or huge image fails alone; a dispatcher hands the next slot to the tenant using the least of its share right now
 
-Diagrams are Mermaid. Orange = new or changed in that step. Leasing work items and recording each result once work as in [Batch Inference](../ai-batch-inference/README.md), the decoder sandbox as in [Code Execution Sandbox](../code-execution-sandbox/README.md), and per-tenant request limits as in [Rate Limiter](../rate-limiter/README.md); this design focuses on what differs: tasks that vary 1,000× in memory, hostile image files, and many tenants sharing one CPU fleet.
+Leasing work items and recording each result once work as in [Batch Inference](../ai-batch-inference/README.md), the decoder sandbox as in [Code Execution Sandbox](../code-execution-sandbox/README.md), and per-tenant request limits as in [Rate Limiter](../rate-limiter/README.md); this design focuses on what differs: tasks that vary 1,000× in memory, hostile image files, and many tenants sharing one CPU fleet.
 
 ## Part 1 · Requirements, API and data model
 
@@ -44,17 +46,11 @@ Below the line: AI transforms on GPUs (upscaling, background removal), fetching 
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  CL[Client] -- "submit batch" --> API[API servers]
-  API --> PG[(Postgres: batches)]
-  API -- "one message per batch" --> Q[(Queue)]
-  Q --> W[Worker: whole batch in a 16-thread pool]
-  W -- "read inputs, write outputs" --> OBJ[(Object store)]
-  W -- "batch done" --> PG
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -78,17 +74,7 @@ flowchart LR
 
 ### Step 1 · DD1 Tasks, leases and content-addressed outputs
 
-```mermaid
-flowchart LR
-  CL[Client] -- "submit, poll progress" --> API[API servers: validate pipelines]:::new
-  API --> PG[(Postgres, 4 shards: batches, tasks, progress slots)]:::new
-  W[Workers: lease up to 8 tasks, thread pool]:::new -- "lease, finish if attempt matches" --> PG
-  W -- "read input, HEAD or PUT output by hash" --> OBJ[(Object store)]:::new
-  SW[Sweeper]:::new -- "expired leases, finished batches" --> PG
-  SW -- "results file" --> OBJ
-  classDef new stroke:#f60,stroke-width:3px
-  class API,PG,W,OBJ,SW new
-```
+![Step 1 · DD1 Tasks, leases and content-addressed outputs](diagrams/step-1.png)
 
 #### DD1 · A crash costs one task, a retry writes the same object
 
@@ -113,18 +99,7 @@ flowchart LR
 
 ### Step 2 · DD2 Memory limits: probe first, sandbox every task
 
-```mermaid
-flowchart LR
-  PG[(Postgres: tasks)] -- "lease" --> W[Worker]
-  W --> PR[Probe: read header, walk pipeline on dimensions]:::new
-  PR -- "over 100 MP or 4 GB: fail input_too_large" --> PG
-  PR --> SEM[Memory admission: 48 GB budget per worker]:::new
-  SEM --> SB[Fresh sandboxed process per task, up to 16: cgroup memory and CPU limits, no network]:::new
-  SB -- "output" --> OBJ[(Object store)]
-  SB -- "killed: retry once at 2x, then fail exceeded_memory" --> PG
-  classDef new stroke:#f60,stroke-width:3px
-  class PR,SEM,SB new
-```
+![Step 2 · DD2 Memory limits: probe first, sandbox every task](diagrams/step-2.png)
 
 #### DD2 · A bomb or a huge image fails alone, the worker never OOMs
 
@@ -148,19 +123,7 @@ flowchart LR
 
 ### Step 3 · DD3 Per-tenant fairness and a fast lane
 
-```mermaid
-flowchart LR
-  CL[Client] --> API[API servers: quotas and rate limits per tenant]:::new
-  API --> PG[(Postgres: tasks)]
-  API -- "fast-lane task id, after commit" --> DSP
-  PG -- "pages of queued tasks" --> DSP[Dispatcher: queue per tenant, weighted fair share, fast lane]:::new
-  DSP -- "write leases in batches" --> PG
-  W[Workers] -- "long-poll: free slots, budget, finished tasks" --> DSP
-  W -- "finish if attempt matches" --> PG
-  AS[Autoscaler: backlog in core-seconds]:::new --> W
-  classDef new stroke:#f60,stroke-width:3px
-  class API,DSP,AS new
-```
+![Step 3 · DD3 Per-tenant fairness and a fast lane](diagrams/step-3.png)
 
 #### DD3 · Everyone gets their share within seconds
 

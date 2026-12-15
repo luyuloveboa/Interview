@@ -1,0 +1,10 @@
+flowchart LR
+CL[Client: firm user or outside guest] -- "list, open, grant, revoke, link" --> API[API servers: role from ancestors + grants]
+API -- "2 queries per listing" --> DB[(SQL DB by tenant: nodes, grants, groups, walls)]
+API -- "store file" --> OBJ[(Object store: files)]
+CL -- "download via presigned URL, 1 h" --> OBJ
+API -- "log lines" --> LOGS[App logs]
+classDef new stroke:#f60,stroke-width:3px
+class API,DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

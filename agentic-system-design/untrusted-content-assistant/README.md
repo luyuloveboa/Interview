@@ -2,9 +2,11 @@
 
 **Company tags:** `OpenAI`
 
+PDF: [untrusted-content-assistant.pdf](untrusted-content-assistant.pdf)
+
 > Part 2 · Design: an email, calendar and docs assistant where a quarantined reader model with no tools turns each untrusted mail or page into typed fields, a planner sees only the user's request and those fields as handles, and code tracks a taint label on every value; every tool call goes through a gateway that enforces recipient, sharing, egress and rate rules outside any model and asks the user to confirm the exact content of risky writes; every call is logged with its provenance for anomaly alerts and kill switches, and a red-team suite gates every change on attack success and task success together
 
-Diagrams are Mermaid. Orange = new or changed in that step. Related: [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (durable runs, tool idempotency, approvals that wait), [Computer-Use Agent](../computer-use-agent/README.md) (acting in a browser), [Coding Agent](../coding-agent/README.md) (the same egress rules keep private code in), [AI Content Moderation](../../system-design/ai-content-moderation/README.md) (the classifier service reused here), [Telemetry Ingestion](../../system-design/telemetry-ingestion/README.md) (where tool-call logs flow) and [Agent Eval Harness](../agent-eval-harness/README.md) (runs the red-team suite). This design focuses on what differs: the agent reads text written by strangers and holds write access to the user's mail, calendar and docs, so the main problem is keeping that text from steering the writes or carrying data out.
+Related: [AI Agent Platform](../../system-design/ai-agent-platform/README.md) (durable runs, tool idempotency, approvals that wait), [Computer-Use Agent](../computer-use-agent/README.md) (acting in a browser), [Coding Agent](../coding-agent/README.md) (the same egress rules keep private code in), [AI Content Moderation](../../system-design/ai-content-moderation/README.md) (the classifier service reused here), [Telemetry Ingestion](../../system-design/telemetry-ingestion/README.md) (where tool-call logs flow) and [Agent Eval Harness](../agent-eval-harness/README.md) (runs the red-team suite). This design focuses on what differs: the agent reads text written by strangers and holds write access to the user's mail, calendar and docs, so the main problem is keeping that text from steering the writes or carrying data out.
 
 ## Part 1 · Requirements, API and data model
 
@@ -45,16 +47,11 @@ Below the line: mail delivery and spam filtering, connector OAuth, the durable r
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  U[User app] -- "chat request" --> AG[Agent: one model, all tools]
-  MH[New mail hook] -- "triage each mail" --> AG
-  AG -- "LLM calls" --> LLM[LLM]
-  AG -- "read and write with the user's OAuth token" --> CN[Mail, calendar, docs APIs]
-  AG -- "fetch any URL" --> WEB[Web pages]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -77,18 +74,7 @@ flowchart LR
 
 ### Step 1 · DD1 Privilege separation and taint tracking
 
-```mermaid
-flowchart LR
-  U[User app] -- "chat request" --> OR[Orchestrator: runs the plan, keeps handles and labels]:::new
-  MH[New mail hook] -- "triage: reader only" --> OR
-  OR -- "user text + typed fields + handles" --> PL[Planner LLM: never sees untrusted text]:::new
-  OR -- "one untrusted item + output schema" --> RD[Reader LLM: no tools]:::new
-  OR -- "tool calls with labeled args" --> CN[Mail, calendar, docs APIs]
-  OR -- "fetch" --> WEB[Web pages]
-  OR -- "requests, values, labels" --> DB[(SQL DB)]:::new
-  classDef new stroke:#f60,stroke-width:3px
-  class OR,PL,RD,DB new
-```
+![Step 1 · DD1 Privilege separation and taint tracking](diagrams/step-1.png)
 
 #### DD1 · Strangers' text can change data, never which tools run
 
@@ -113,16 +99,7 @@ flowchart LR
 
 ### Step 2 · DD2 Tool permissions, egress rules and blast radius
 
-```mermaid
-flowchart LR
-  OR[Orchestrator] -- "tool call + handles + labels" --> GW[Tool gateway: policy, rate limits, OAuth tokens]:::new
-  GW -- "risky write: exact content" --> DB[(SQL DB: tool calls, pending actions)]
-  U[User app: confirm cards, no auto-loaded images]:::new -- "confirm with content hash" --> GW
-  GW -- "allowed calls, scoped token" --> CN[Mail, calendar, docs APIs]
-  GW -- "fetch only user-picked URLs" --> WEB[Web pages]
-  classDef new stroke:#f60,stroke-width:3px
-  class GW,U new
-```
+![Step 2 · DD2 Tool permissions, egress rules and blast radius](diagrams/step-2.png)
 
 #### DD2 · The policy lives outside the model
 
@@ -149,21 +126,7 @@ flowchart LR
 
 ### Step 3 · DD3 Detection, monitoring and kill switches
 
-```mermaid
-flowchart LR
-  MH[New mail hook] --> OR[Orchestrator]
-  OR -- "each untrusted item: mail, doc, page" --> CLS[Injection classifier, reused service]:::new
-  CLS -- "risk score on the item" --> OR
-  OR --> GW[Tool gateway]
-  GW -- "tool calls with provenance" --> DB[(SQL DB: tool calls, kill flags)]
-  DB -- "change stream" --> TP[Telemetry pipeline and warehouse]
-  TP --> AN[Anomaly jobs: 1-min windows]:::new
-  AN -- "auto-pause user, tool or sender" --> DB
-  OC[On-call] -- "kill switch" --> DB
-  GW -- "reads flags every 10 s" --> DB
-  classDef new stroke:#f60,stroke-width:3px
-  class CLS,AN new
-```
+![Step 3 · DD3 Detection, monitoring and kill switches](diagrams/step-3.png)
 
 #### DD3 · Assume something gets through, and see it within two minutes
 
@@ -187,16 +150,7 @@ flowchart LR
 
 ### Step 4 · DD4 Evaluation: attack success and task success together
 
-```mermaid
-flowchart LR
-  CH[Change: model, prompt, schema or policy] --> EH[Agent eval harness]
-  EH -- "run the real orchestrator, models and gateway" --> SIM[Fake mailbox, calendar, docs, web with injected content]:::new
-  SIM -- "final state and trajectory" --> GR[Graders: state checks + LLM grader]:::new
-  GR -- "attack success, task success, confirm rate" --> GATE[Release gate]:::new
-  TP[Warehouse: incidents, rejected confirmations] -- "new cases" --> SIM
-  classDef new stroke:#f60,stroke-width:3px
-  class SIM,GR,GATE new
-```
+![Step 4 · DD4 Evaluation: attack success and task success together](diagrams/step-4.png)
 
 #### DD4 · You can reach zero attacks by refusing everything
 

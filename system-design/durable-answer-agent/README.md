@@ -2,9 +2,11 @@
 
 **Company tags:** `Perplexity`
 
+PDF: [durable-answer-agent.pdf](durable-answer-agent.pdf)
+
 > Part 2 · Design: a query becomes a row in the jobs DB plus an append-only event log; stateless workers lease queries, replay finished steps from the log instead of paying for them again, and checkpoint the streamed answer every \~2 s; clients follow any query over SSE from any API server and reconnect with the last event id; provider calls go through a client library with timeouts, retries, circuit breakers, a fallback provider and per-worker quota shares, and cancel stops new paid calls within \~10 s
 
-Diagrams are Mermaid. Orange = new or changed in that step. Related: [AI Agent Platform](../ai-agent-platform/README.md) (event log, fenced leases, live streaming for general agent runs), [LLM API Gateway](../llm-api-gateway/README.md) (routing and failover across backends as a shared service) and [LLM Web Search](../ai-llm-web-search/README.md) (what one search step does inside). This design focuses on what differs: one kind of job, small enough to run on the SQL database we already have, and a single answer stream that must survive crashes and reconnects.
+Related: [AI Agent Platform](../ai-agent-platform/README.md) (event log, fenced leases, live streaming for general agent runs), [LLM API Gateway](../llm-api-gateway/README.md) (routing and failover across backends as a shared service) and [LLM Web Search](../ai-llm-web-search/README.md) (what one search step does inside). This design focuses on what differs: one kind of job, small enough to run on the SQL database we already have, and a single answer stream that must survive crashes and reconnects.
 
 ## Part 1 · Requirements, API and data model
 
@@ -42,15 +44,11 @@ Below the line: the search index and ranking, answer quality and prompts, follow
 
 ## Part 2 · Design, step by step
 
+Each step redraws the whole diagram. Blue = our services, white = external, circle = storage, orange outline or orange arrow = new or changed in that step.
+
 ### Step 0 · Baseline (high-level design)
 
-```mermaid
-flowchart LR
-  CL[Client] -- "POST /ask, get query_id" --> API[API server: agent loop in memory]
-  CL -- "GET progress, sticky to the same server" --> API
-  API -- "search" --> SP[Search provider]
-  API -- "LLM calls" --> LP[LLM provider]
-```
+![Step 0 · Baseline (high-level design)](diagrams/step-0.png)
 
 #### Step 0: works, but has problems
 
@@ -74,17 +72,7 @@ flowchart LR
 
 ### Step 1 · DD1 Durable job state and step checkpoints
 
-```mermaid
-flowchart LR
-  CL[Client] -- "POST /queries + idempotency key" --> API[API servers]
-  API -- "insert query: queued" --> DB[(Jobs DB: queries, event log)]:::new
-  W[Agent workers: lease, replay, run next step]:::new -- "claim with SKIP LOCKED, fenced appends" --> DB
-  W -- "large outputs" --> OS[(Object store)]:::new
-  W -- "search" --> SP[Search provider]
-  W -- "LLM calls" --> LP[LLM provider]
-  classDef new stroke:#f60,stroke-width:3px
-  class DB,W,OS new
-```
+![Step 1 · DD1 Durable job state and step checkpoints](diagrams/step-1.png)
 
 #### DD1 · A worker crash costs one call, not the query
 
@@ -110,16 +98,7 @@ flowchart LR
 
 ### Step 2 · DD2 Stream progress to clients that reconnect
 
-```mermaid
-flowchart LR
-  W[Agent workers] -- "commit event" --> DB[(Jobs DB: queries, event log)]
-  W -- "then append event or answer chunk" --> SC[Stream cache: per-query log, 10 min]:::new
-  CL[Client] -- "SSE + Last-Event-ID, any server" --> API[API servers: SSE]:::new
-  API -- "backfill after last seq" --> DB
-  API -- "tail live entries" --> SC
-  classDef new stroke:#f60,stroke-width:3px
-  class SC,API new
-```
+![Step 2 · DD2 Stream progress to clients that reconnect](diagrams/step-2.png)
 
 #### DD2 · Leave, come back, miss nothing
 
@@ -144,19 +123,7 @@ flowchart LR
 
 ### Step 3 · DD3 Flaky providers, rate limits and cancel
 
-```mermaid
-flowchart LR
-  W[Agent workers] --> PC[Provider client in each worker: timeouts, retries, breakers, quota share]:::new
-  PC -- "primary" --> LA[LLM provider A]
-  PC -- "fallback" --> LB[LLM provider B]:::new
-  PC -- "primary" --> SA[Search provider A]
-  PC -- "fallback" --> SB[Search provider B]:::new
-  CL[Client] -- "POST cancel" --> API[API servers]
-  API -- "cancel_requested = true" --> DB[(Jobs DB)]
-  W -- "lease renewal reads cancel" --> DB
-  classDef new stroke:#f60,stroke-width:3px
-  class PC,LB,SB new
-```
+![Step 3 · DD3 Flaky providers, rate limits and cancel](diagrams/step-3.png)
 
 #### DD3 · A provider failing slows queries down, it doesn't fail them
 
