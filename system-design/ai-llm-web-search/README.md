@@ -104,7 +104,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose one deadline with over-fetch and snippet fallback because it's simple, caps the tail, and never sends a site two copies of a request. Hedging each fetch also works and is better for our own index's replicas; I'd add it if fetch tails came from our side, not the sites.
 
-**In the interview:** "Each call gets a 1.8 s deadline; I hedge the provider call, fetch 8 pages in parallel, return when 5 are ready, and fall back to snippets for slow sites, so one slow site never blows p95."
+**In the interview:** "Every call gets one deadline, 1.8 seconds. I hedge the search provider: if there's no answer by about 400 ms, I send a second request to another region and take the first. Then I fetch the top 8 URLs in parallel and return once 5 are ready or at the deadline. A page that isn't ready falls back to its provider snippet, marked partial, and its fetch keeps running up to 5 seconds so the cache can reuse it. I chose over-fetch with snippet fallback over hedging each fetch because it caps the tail and never sends a site two copies of a request; I'd hedge if the tails came from our own index. If the provider is down in both regions, I try a second provider; if every fetch fails, snippets only. Here I'd do the math: 400k fetches a second times about 0.6 seconds, plus fetches running on, is about 400k in flight; at 2k per node that's about 300 nodes with headroom."
 
 ### Step 2 · DD2 Page cache: TTL by type, coalesced fetches
 
@@ -127,7 +127,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose Redis keyed by URL with per-type TTLs because a pipelined lookup is \~2 ms and domain routing gives coalescing for free. A disk-backed store (S3 or Cassandra) is cheaper per TB and better for a long tail kept for days; I'd add it if the hit rate kept climbing as the cache grew past \~2 TB (a long tail worth keeping).
 
-**In the interview:** "I cache clean text by normalized URL in Redis with TTLs by content type, serve stale while refreshing, and route misses by domain so each URL has one fetch in flight, no matter how many calls want it."
+**In the interview:** "I cache clean text in Redis keyed by normalized URL. One pipelined batch for all 8 URLs takes about 2 ms, and only misses go to fetchers. TTLs follow content type: news and home pages 5 minutes, articles 12 hours, docs and PDFs 3 days. Up to twice the TTL I serve stale and refresh in the background with a conditional GET, so a 304 just extends it. For a breaking story, misses are routed by hash of the domain, so one URL lands on one fetcher, which keeps a single fetch in flight per URL. I chose Redis over a disk store like S3 because a pipelined lookup is 2 ms and domain routing already gives coalescing; I'd add disk if the hit rate kept climbing as the cache grew past 2 TB. A shard down just means misses. Here I'd do the math: 60 percent hits cuts 400k fetches to 160k a second; 200M hot pages at 10 KB is 2 TB, about 40 shards of 64 GB."
 
 ### Step 3 · DD3 Clean text, ranked passages, stable citations
 
@@ -151,7 +151,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose BM25 plus the provider's rank because it's CPU-only, \~5 ms, and the provider already ranked the pages. A small cross-encoder reranker on the top \~30 passages is better for vague queries; I'd add it (\~75 GPUs at peak) if evals showed answers missing facts the pages had.
 
-**In the interview:** "Fetchers cache clean main-content text; per call I chunk it into \~200-token passages with offsets, rank them with BM25 plus the provider's rank, and pack the best into the budget, with source ids stable across the conversation."
+**In the interview:** "Fetchers extract the main content before caching: drop scripts, nav, footers and ads, keep headings, lists and tables as markdown. Per call, I chunk pages on headings and paragraphs into about 200-token passages, each with character offsets. I rank them with BM25 against the query plus the provider's rank, at most 3 per page, then pack greedily into max_tokens with the model's own tokenizer, cutting at a sentence. Citations use source_id, a hash of the normalized URL, so it's stable across the conversation, and the passage stays in the transcript even if the page changes. I chose BM25 over a cross-encoder reranker because it's CPU only and about 5 ms; I'd add the reranker if evals showed missing facts. A JS-only page falls back to its snippet, and I keep a 5 percent tokenizer margin. Here I'd do the math: 8 pages of 7k tokens is about 300 passages for a 3k budget; extraction at 160k pages a second is about 1.6k cores."
 
 ### Step 4 · DD4 Safety: injection, unsafe content, robots, site limits
 
@@ -175,4 +175,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose layered defenses because no single filter catches all injections and these are cheap. A quarantined model that summarizes pages first is better when tools have big side effects; I'd add it if red-teaming kept getting through.
 
-**In the interview:** "I strip hidden text, classify passages, wrap results as untrusted data, and require confirmation for side-effect tools; fetchers obey robots.txt, skip paywalls, block private IPs, and rate-limit per domain using domain routing."
+**In the interview:** "Pages are untrusted, so I layer cheap defenses. At extraction I drop hidden text; a small classifier drops instruction-like passages; and results come back wrapped as untrusted tool output. In the runtime, side-effect tools like email need confirmation once web text is in context, and open only takes URLs from results or the user, so a page can't leak data through a URL. Unsafe content gets safe-search, blocklists and a classifier. Fetchers use our own user agent, obey robots.txt, return only snippets for paywalls, and block private IPs. Each domain gets about 5 concurrent and 10 requests a second, with backoff on 429. I chose layers over a quarantined summarizing model because no single filter catches everything; I'd add it if red-teaming got through. If a classifier is down, I fail closed to snippets. Here I'd do the math: 4k tokens times 50k calls, half cached, is 100M tokens a second, about 5k cores."

@@ -113,7 +113,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Network drops → retry that one chunk. Upload abandoned → a sweeper marks versions `uploading` for \~7 days as abandoned and decrements the refs of their committed batches, so Chunk GC deletes chunks left unreferenced
 
-**In the interview:** "The client cuts files into 8 MB chunks, hashes them and uploads straight to S3 with presigned URLs. Resuming is just asking which hashes the server still lacks; /complete then commits the version."
+**In the interview:** "The client cuts the file into about 8 MB chunks, hashes each one, and uploads straight to S3 with presigned URLs, so our servers never carry the bytes. I chose that over proxying through upload servers because bandwidth and durability become S3's problem and resuming is just asking which hashes the server still lacks; I'd switch to a proxy if compliance needed inline virus scans or our own keys. Each URL is for one key, lasts about 15 minutes and carries the chunk's SHA-256, so S3 rejects corrupted bytes. Complete adds references in batches of about 500, only to stored chunks; a batch with a missing hash rolls back and returns it. A dropped connection retries one chunk, and a sweeper abandons versions stuck uploading for 7 days and drops their refs. Here I'd do the math: 50 GB is about 6,400 chunks, sent 4 to 8 at a time, at about 100 URLs per call, so about 64 calls."
 
 ### Step 2 · DD2 Fast transfers anywhere: add edge network
 
@@ -138,7 +138,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - An edge is down → the client retries through another edge, or straight from S3
 - A corrupted chunk fails its hash check and is downloaded again
 
-**In the interview:** "Downloads go through CloudFront with short-lived signed URLs per chunk, uploads through S3 Transfer Acceleration. Far-away users get edge speeds, and our servers still never touch the bytes."
+**In the interview:** "Downloads go through CloudFront and uploads through S3 Transfer Acceleration, so a user far from our region enters the nearest edge and rides the provider's backbone. Download-urls names a version and the chunks wanted and returns about 100 short-lived signed URLs, one per chunk, so a resume never mixes versions. The client pulls 4 to 8 chunks in parallel, resumes with range requests, checks each hash and reassembles. I chose managed CloudFront because it signs URLs natively and adds no servers of ours; I'd switch to our own edge proxies or multi-region buckets if CDN spend dominated or we needed custom edge logic. If an edge is down, the client retries through another edge or straight from S3, and a corrupted chunk fails its hash and is fetched again. Here I'd do the math: one 8 MB chunk per request keeps a retry cheap, a few parallel streams fill most home links, and a 50 GB file becomes about 6,400 small, independent requests."
 
 ### Step 3 · DD3 Sync: change log + push hints
 
@@ -163,7 +163,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Crash between commit and publish, or a dropped message → hint lost; devices also call /changes on (re)connect and hourly. Notification service down → devices poll every \~5–10 min; a shard primary fails → its sync standby takes over
 
-**In the interview:** "Every commit appends to a per-namespace change log and devices sync by cursor. After commit, File service publishes 'namespace changed' on Redis pub/sub to the WebSocket nodes; a lost hint only delays sync."
+**In the interview:** "Every namespace gets its own change log: each metadata change appends seq, file, op and version in the same transaction, and devices keep a cursor per namespace and call changes to catch up. Each device also holds a WebSocket to a Notification node subscribed in Redis to its namespaces; after commit, File service publishes 'namespace changed'. I chose publish after commit on small Redis over CDC into Kafka because a lost hint only delays sync and the cursor is the truth; I'd switch when a consumer like search or audit needs every change in order. If we crash before publishing, devices still call changes on reconnect and hourly, and poll every 5 to 10 minutes if Notification is down. Conflicts are a compare-and-set on latest_version; the loser becomes a conflicted copy. Here I'd do the math: 250M connections at 1M per node is about 300 nodes; 30 days of log is about 650 GB; and commits serialize at 200 to 500 a second per namespace, far above any real folder."
 
 ### Step 4 · DD4 Upload only what changed
 
@@ -186,7 +186,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a ref-count bug frees a live chunk → the grace period and S3 versioning (deleted objects kept a few more days) let us restore it
 
-**In the interview:** "Files are lists of content-defined chunk hashes, so an edit re-uploads only changed chunks, deduped per namespace. Ref counts and a zero-ref index drive GC, with a 30-day grace and S3 versioning as safety nets."
+**In the interview:** "A file version is an ordered list of chunk hashes, so after an edit the client re-hashes and uploads only chunks the server doesn't have. Boundaries come from a rolling hash, min 2 MB, average 8, max 16, so inserting bytes near the start leaves most chunks unchanged. Dedup is per namespace, because global dedup would let someone test whether another user has a given file. For GC I chose ref counts over mark and sweep: when a count hits zero, that transaction sets unreferenced_since, GC reads only that index and deletes after a 30-day grace, re-checking zero under the row lock complete also takes. Old versions keep their chunk lists for 30 days, then cleanup lowers their counts. If a ref-count bug frees a live chunk, the grace period and S3 versioning let us restore it, and then I'd add mark-and-sweep audits. Here I'd do the math: about 1 EB in 8 MB chunks is about 125B rows, far too many to scan, so GC touches only candidates."
 
 ### Step 5 · DD5 Sharing and access control
 
@@ -209,4 +209,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** revoked mid-download → the current URL works until it expires (minutes), so revoking takes effect quickly; new URLs are refused. The move job crashes → it resumes from the last moved file and re-scans unrelayed outbox rows, so the recipient still gets the reverse row
 
-**In the interview:** "Sharing turns the item into its own namespace with its own change log, and members get a reverse row for 'shared with me'. Only file rows move; chunks stay put, so sharing a huge folder copies no bytes."
+**In the interview:** "Sharing turns the item into its own namespace with its own change log and member rows. A Share move job moves the file rows one by one: it marks a file moving, so commits get a retryable error, copies the rows, flips the location and logs 'moved' so devices keep their local copies. Chunks never move; moved versions keep pointing at the namespace that uploaded them. I chose that over moving chunk ownership because sharing then moves only metadata and GC stays plain ref counts; I'd switch if a namespace had to be billed or deleted as a unit. The job also relays an outbox that gives the recipient a reverse row for 'shared with me'; after a crash it resumes from the last moved file. Revoking refuses new URLs, and current ones expire within minutes. Here I'd do the math: a company folder can have 60k members, so hints are coalesced and jittered, and changes reads a caught-up replica, so one edit doesn't send 60k reads to the primary."

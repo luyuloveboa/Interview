@@ -102,7 +102,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a precomputed in-RAM trie because ranking changes daily but is read 1.5M times/s, it needs no extra hop or cluster, and \~17 GB fits per server. Elasticsearch completion suggesters also work and are better when the data changes per second or doesn't fit in RAM; I'd switch if a locale grew past \~50 GB.
 
-**In the interview:** "Ranking changes daily but is read 1.5M times a second, so I precompute each prefix's top 12 in a daily Spark job and every server holds the whole trie in RAM. A failed build just keeps yesterday's snapshot."
+**In the interview:** "Finding the top 10 for a prefix has to be a lookup, not a scan and sort. So a daily Spark job scores each query by distinct searchers, decayed with a 7-day half-life, keeps about 100M queries, and builds a trie per locale where every node stores its 12 best query ids. The output is an immutable, versioned snapshot in S3; every server in a locale group loads it into RAM beside the old one and swaps a pointer, so rollback is just pointing back. A lookup walks the trie and returns the node's list in microseconds. I chose an in-RAM trie over Elasticsearch completion suggesters because ranking changes daily but is read 1.5M times a second, with no extra hop; I'd switch if a locale grew past 50 GB. If the daily build fails, servers keep the last snapshot. Here I'd do the math: the largest locale is 30M queries, about 165M nodes, around 11 to 17 GB, so it fits in RAM without sharding."
 
 ### Step 2 · DD2 Trending queries within minutes
 
@@ -124,7 +124,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose merging a small boosted set at read time because it applies in seconds, never depends on which snapshot a server has loaded, and costs \~200 MB. A full replacement top 10 per prefix, tied to a snapshot version, also works and is better when ranking needs signals beyond one score; I'd switch then.
 
-**In the interview:** "I don't rebuild the trie for trends. A Flink job publishes a few scored, boosted queries per prefix; servers merge them with the trie's top 12 and return the top 10. If the job dies, boosts just expire."
+**In the interview:** "I don't rebuild the trie for trends. A Flink job counts distinct searchers per query in 5-minute windows. A query far above its usual rate gets a score in the trie's units, if it has at least 50 searchers and passes the classifier. For each of its prefixes the job publishes that prefix's boosted set to a compacted Kafka topic, re-emitted every minute, and each entry expires 10 minutes after emission. Servers keep a map of boosted sets and per request merge them with the trie's 12, returning the top 10 by score. I chose a read-time merge over a full replacement top 10 tied to a snapshot version because it applies in seconds; I'd switch if ranking needed more than one score. If the job dies, boosts expire and the trie answers alone. Here I'd do the math: at most 1M boosted prefixes at 200 bytes is 200 MB per server, and 5-minute windows plus propagation and caches give about 10 minutes."
 
 ### Step 3 · DD3 1.5M requests/s under 100 ms
 
@@ -145,7 +145,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose the CDN for 1–3 character prefixes only because they're the hottest keys, the same for everyone, and a 1 min TTL keeps trends fresh. Caching every prefix at the edge also works and is better when servers are the bottleneck; I'd switch if long-prefix hit rates were high, but it delays trends and takedowns.
 
-**In the interview:** "Debounce, a client prefix cache and the CDN for 1–3 character prefixes cut most of the 1.5M/s. The rest hits in-memory servers in every region, so latency is just distance to the nearest region."
+**In the interview:** "The cheapest request is the one never sent. The client debounces about 150 ms, which keeps it at 5 requests per search instead of 15, and caches each prefix for 2 minutes, so backspace is free. The CDN serves 1 to 3 character prefixes, the hottest keys and the same for everyone, with a 1-minute TTL, taking an assumed 30 to 40 percent. The rest goes to in-memory servers in every region behind geo-DNS, so latency is just distance. I chose the CDN for short prefixes only over caching every prefix at the edge because a 1-minute TTL keeps trends and takedowns fresh; I'd cache more if long-prefix hit rates were high. If a region is down, geo-DNS sends users to the next one, slower but working. Here I'd do the math: 1.5M a second minus the CDN is about 1M, and at 50k per server that's about 20 servers of load, a few hundred with every locale at N plus 1."
 
 ### Step 4 · DD4 Safe, private, hard to game
 
@@ -166,4 +166,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose filtering at build time plus a polled blocklist because the read path stays a lookup, the file is tiny, and 30 s meets "takedowns take effect within a few minutes". Pushing takedowns over a stream also works and is better when takedowns must land in seconds; I'd switch if legal required faster removal.
 
-**In the interview:** "I filter at build time: k-anonymity, distinct searchers against bots, a classifier. Takedowns go in an S3 blocklist servers poll every 30 seconds, plus a CDN purge: gone from servers and the CDN within a minute, from every client within \~2–3 min."
+**In the interview:** "I filter at build time and in the Trending job, so reads stay a lookup. Privacy: a query is suggested only if at least 50 distinct users searched it. Gaming: scores count distinct searchers, accounts under 7 days don't count, and each hashed IP prefix counts only a few times, so a bot repeating a query can't move it. Content: a blocklist and a classifier run before the snapshot or any boost ships. For takedowns, trust and safety add a query to a blocklist file in S3 that servers poll every 30 seconds, and its few short prefixes are purged from the CDN. I chose a polled file over pushing takedowns on a stream because it's tiny and simple; I'd switch if legal needed removal in seconds. If the classifier is down, boosts stop. Here I'd do the math: a 30-second poll plus the purge clears servers and the CDN within a minute, and 2-minute client caches make it 2 to 3 minutes everywhere, inside our target."

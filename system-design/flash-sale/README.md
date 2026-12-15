@@ -106,7 +106,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a Redis list + conditional row update because the gate is O(1) in memory and Postgres still guards every unit. Postgres alone with FOR UPDATE SKIP LOCKED on unit rows also works and is better for small sales (≤ \~5k req/s); I'd use it when no Redis is available.
 
-**In the interview:** "Redis hands out unit numbers with an atomic LPOP in a Lua script, then I flip that unit's row to held with a conditional update. Redis absorbs contention; Postgres guarantees no oversell."
+**In the interview:** "Redis is the gate and Postgres unit rows are the truth. At sale creation, Redis gets a free list of the 10k unit numbers. Reserve is one Lua script: it records the user in a buyers hash and pops a unit number; an empty list is an instant sold out, so losers never reach Postgres. The winner then flips that unit's row to held with a conditional update where status is available; each winner touches a different row, so there's no lock contention. If that write fails, or the unique index blocks a second unit for the same user, the unit goes back on the list. If Redis is down, reserve fails closed with a 503 and the list is rebuilt from the rows. Postgres alone with SKIP LOCKED is fine for small sales, under about 5k requests a second. Here I'd do the math: one Redis shard runs about 100k scripts a second, and only about 10k winner writes reach Postgres, about 10 ms each."
 
 ### Step 2 · DD2 The spike: CDN, admission, early sold-out
 
@@ -129,7 +129,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a token bucket plus a cached sold-out state because they reuse the gateway and CDN and units go in under a second; in effect a random draw among first-second arrivals. A waiting room (queue tickets, admitted in arrival order) is better when fairness must be strict; I'd add one if users complain or units ≫ 10k.
 
-**In the interview:** "The CDN serves the page and a 1-second status. The gateway admits \~20k reserves/s and 429s the rest with jitter; once sold out, Sale servers answer locally without touching Redis."
+**In the interview:** "About 1M users arrive in seconds, so the page is static on the CDN, and the status call is cached for 1 second. The gateway runs a token bucket per sale that admits about 20k reserves a second in total and answers the rest with 429 and a jittered Retry-After of 1 to 3 seconds. Once the free list is empty, each Sale server keeps a local sold-out flag for a second and answers 409 without calling Redis; expired holds can return units, so the flag is rechecked every second. It reuses the gateway and CDN and is in effect a random draw among first-second arrivals; a waiting room is better if fairness must be strict. If the CDN is down, the Sale service serves the page behind the same limits. Here I'd do the math: 1M users times 2 to 3 tries over 5 seconds is about 500k a second, about 50 gateway nodes; 20k admitted a second claims 10k units in half a second."
 
 ### Step 3 · DD3 Hold expiry and payment
 
@@ -152,7 +152,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a 10 s sweeper over expires_at because the index is tiny and it reuses the Sale service. Redis key expiry or a delayed queue releases closer to the second; I'd switch if the hold dropped to under a minute.
 
-**In the interview:** "Pay creates the intent before marking the row paying; the sweeper claims a row before canceling and releases only after the cancel; webhooks read the row by intent id, so a lost race is voided, never charged."
+**In the interview:** "Payment can race the 10-minute hold expiry. Pay creates the intent first, keyed by reservation_id with manual capture, then marks the row paying only if it's still held and unexpired; if that matches nothing, the intent is voided. The authorized webhook reads the row by intent id: sold means a duplicate, no row means the unit was released so we void, otherwise we capture and mark sold. A sweeper every 10 seconds frees expired held rows; a paying row it first claims as releasing, retrieves the intent, and frees the unit only after a confirmed cancel. If the provider is down, rows stay paying or releasing and get retried, since retrieve and cancel are idempotent. I chose a sweeper over Redis key expiry because the index is tiny; I'd switch if holds dropped under a minute. Here I'd do the math: at most 10k holds, indexed on status and expires_at, so a sweep takes a few milliseconds."
 
 ### Step 4 · DD4 Bots, fairness, limits
 
@@ -176,4 +176,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose account rules plus per-user and per-IP limits because they reuse the gateway and stop the cheap attacks; multi-account bots can still hold units until the card check voids them. Bot-scoring services or invite-only lotteries are better for high-resale drops; I'd add one if most winners turn out to be linked accounts.
 
-**In the interview:** "Only aged, phone-verified accounts can reserve; the gateway limits per user and IP before admission, Redis plus a unique index enforce one per user, and the card fingerprint catches multi-account buyers."
+**In the interview:** "Fair-ish means one unit per real person, using existing components. Only accounts that existed before the sale was announced, with a verified phone, can reserve, checked from the session token. The gateway limits each user to 2 reserves a second and each IP to about 20, before the token bucket, so bots don't burn shared admission. One unit per user is the Redis buyers hash as the fast path and the partial unique index as the guarantee. Multi-account buyers are caught before capture: at authorization, if a sold row in this sale has the same card fingerprint, we void with no charge and release the unit. A misflagged real user only sees 429s, never a wrongly sold unit. Bot scoring or invite-only lotteries are better for high-resale drops; I'd add one if most winners turn out to be linked accounts. Here I'd do the math: the buyers hash is at most 10k ids, about 1 MB, and limit counters fit in gateway memory, with each user on one node."

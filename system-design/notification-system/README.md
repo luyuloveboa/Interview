@@ -105,7 +105,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose Kafka topics per channel and Redis SET NX because both handle 60k/s easily and keep channels isolated. A DB-backed queue (SKIP LOCKED) is simpler and better below \~1k/s; I'd use it for a small product.
 
-**In the interview:** "The API derives notification_id from the idempotency key, upserts the row and enqueues per channel. Channel workers claim each send in Redis before calling the provider, so Kafka's redeliveries don't reach the user twice."
+**In the interview:** "The API derives notification_id from the sender and idempotency key, upserts one row per channel without touching status, and produces one Kafka message per channel, keyed by user. It returns 202 only after the Kafka ack, so a failed produce means the caller retries with the same key. Kafka is at-least-once, so before sending a worker does SET NX on a Redis claim for that id and channel, sending for a minute, then sent for a day; a copy that sees sent is skipped. If a worker dies mid-send, the redelivered copy waits until the claim expires, a rare duplicate. If Redis is lost, dedup falls back to the row's status. I chose Kafka and Redis over a DB-backed queue with SKIP LOCKED, which is simpler and better below about 1k a second. Here I'd do the math: 60k messages a second at about 1 KB is 60 MB a second, and 1B claims a day at 80 bytes is about 80 GB of Redis."
 
 ### Step 2 · DD2 Retries, provider outages, failover
 
@@ -129,7 +129,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose Kafka retry topics and in-worker breakers because they reuse Kafka and need no new service. A delay queue (SQS) gives per-message delays and is better when backoff must be exact; I'd switch if retry topics multiplied.
 
-**In the interview:** "Workers split permanent from transient errors, retry transient ones through delay topics until expires_at, and a per-provider breaker fails SMS and email over to a second vendor; push to a down provider just waits in its own topic."
+**In the interview:** "Workers classify provider errors. Permanent ones, like an invalid token or a hard bounce, mark the row failed with no retry. Transient ones delete the claim and go through retry topics at 30 seconds, 5 minutes and 30 minutes, then a DLQ, and an expired OTP is dropped, not sent late. Each worker keeps a circuit breaker per provider: over 20% errors in 30 seconds opens it. SMS and email have a second vendor, so an open breaker shifts traffic there; APNs and FCM have no alternative, so the breaker pauses only that provider's topic and messages wait in Kafka. A timeout can hide a send that went through, so failover may duplicate an SMS, which beats losing an OTP. I chose retry topics over a delay queue like SQS because they reuse Kafka; I'd switch if retry topics multiplied. Here I'd do the math: a 1-hour FCM outage at 30k a second is about 100M messages, 100 GB in Kafka, drained at double rate in about an hour."
 
 ### Step 3 · DD3 Preferences, quiet hours, per-user limits
 
@@ -153,7 +153,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose checking once at accept time plus a re-check when scheduled rows fire because it keeps workers simple and the window is about a minute. Checking in the worker right before sending is better when queues back up for hours; I'd add it if lag regularly passed minutes.
 
-**In the interview:** "Before enqueue I apply the category's rules: opt-outs, quiet hours in the user's time zone and Redis per-user counters. Quiet or over-limit sends go to a scheduled table or a digest; security alerts always go."
+**In the interview:** "Before enqueue, the Notification service applies the category's rules. Security and OTP bypass quiet hours and limits; transactional respects opt-outs; marketing also needs explicit opt-in. During quiet hours in the user's time zone, a non-urgent send becomes a row in the scheduled table, and the minute poller re-runs it through the same checks. Per-user limits are Redis counters per channel per hour and marketing per day; over the limit it's suppressed or folded into a digest, so twelve likes become one push. If Redis is down, limits fail open for transactional and closed for marketing; if preferences are unreadable, only security goes and the rest waits. I chose checking at accept time, plus a re-check when scheduled rows fire, over checking in the worker right before sending, because workers stay simple; I'd add the worker check if lag regularly passed minutes. Here I'd do the math: 500M preference rows at about 200 bytes is 100 GB, and about 60k counter increments a second is trivial for Redis."
 
 ### Step 4 · DD4 100M-user campaigns in their own lane
 
@@ -177,4 +177,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose separate topics and worker pools per lane because isolation is guaranteed and easy to reason about. One shared topic with weighted fair consumption uses capacity better when bulk is rare; I'd switch if idle lane pools became costly.
 
-**In the interview:** "Campaigns fan out in 100k-user chunks with cursors and per-user deterministic ids into a bulk lane. Critical, normal and bulk have their own topics and workers, and bulk only gets half of each provider's quota."
+**In the interview:** "A campaign is split into about 1,000 chunks of 100k users; fan-out instances claim chunks, run the preference checks and produce to bulk topics. Each chunk keeps a cursor, and notification_id is a hash of campaign and user whose upsert leaves status alone, so if a fan-out instance dies, another resumes from the cursor and never double-sends. Critical, normal and bulk lanes have their own topics and worker pools, so a campaign never queues ahead of an OTP. Bulk gets at most half of each provider's token bucket and a total cap of about 50k a second. Cancel stops the fan-out and puts the id in a Redis set that workers check. I chose separate pools over one shared topic with weighted fair consumption because isolation is guaranteed; I'd switch if idle lane pools became costly. Here I'd do the math: 100M pushes at 50k a second is about 35 minutes; cancel takes up to a minute, so up to about 3M sends can still go out."

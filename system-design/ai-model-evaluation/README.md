@@ -103,7 +103,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a worker dies → its items' leases expire and they are retried; the inference fleet is busy → items wait in the queue and the run's ETA moves out
 
-**In the interview:** "The Eval API fans each run out into per-sample work items keyed by run, suite, sample and index; workers upsert results into Postgres, so a crash resumes where it stopped and progress is just a count."
+**In the interview:** "The Eval API expands each run into per-sample work items: run times suites times samples times n, about 500k for a release suite. Each item is keyed by run, suite, sample and index, so a retry upserts its own row. Workers render the prompt, call the inference fleet in large batches, write the output to S3 by content hash and the row to Postgres. A crashed run resumes from items with no row. Outputs are cached by model version, prompt, sampling, seed and index, so re-runs and re-grades reuse them; unpinned endpoints bypass the cache. I chose a queue plus Postgres rows over a workflow engine because it's one service with idempotent upserts; I'd switch if runs grew multi-stage chains with approvals. A dead worker's leases expire and its items retry. Here I'd do the math: 500k samples times 1k tokens is 500M tokens; in 2 hours that's about 70k tokens a second, about 10 replicas, and 50M generations a day need about 80."
 
 ### Step 2 · DD2 Reproducible: version everything
 
@@ -124,7 +124,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a manifest references a version that was deleted → the run is refused; versions referenced by gates or releases are kept
 
-**In the interview:** "Every input is addressed by content hash and each run freezes a manifest, so the same manifest reproduces the score, and a comparison is valid only when the model is the only difference."
+**In the interview:** "I version every input by content. A dataset version is the hash of its contents, a grader is a container image digest plus config, and the model is a checkpoint hash. Each run freezes a manifest of all of it plus the seed and sampling settings, so re-running a manifest reproduces the run, and two runs are compared only when everything but the model matches. I chose hashes and a frozen manifest over copying every input into a bundle per run because they're cheap and make silent drift impossible; I'd switch to bundles if auditors needed runs to outlive the registry. For sampling noise I use temperature 0 where possible, otherwise fixed seeds with the spread reported, and a canary suite measures GPU batching noise. A manifest that references a deleted version is refused. Here I'd do the math: a manifest is a handful of hashes, so 1k runs a day is trivial; what I'd estimate is storage for versions that gates pin, since those are never deleted."
 
 ### Step 3 · DD3 Grading at scale
 
@@ -146,7 +146,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** the sandbox pool is short → grade items wait in the queue while generation continues; the run finishes later and no work is redone
 
-**In the interview:** "Grading is a second item type in the same queue: the worker enqueues a grade item pointing at the stored output; code goes to the sandbox, judge calls to a separate pool, and infra errors retry rather than fail."
+**In the interview:** "Grading is a second item type in the same queue, handled by the same workers. After writing the output to S3, the worker enqueues a grade item holding only the output reference, so a crash loses nothing, and the grade lands in the same row. Code goes to the sandbox, a microVM with no network: failing tests, a crash, the 5-second CPU limit or the 20-second wall clock is a fail, but a worker timeout or a sandbox infra error retries up to 3 times, then becomes infra-error, never a model fail. Judges are pinned models from a different family on a separate pool, calibrated on human labels, and pairwise items swap positions. I chose one pool with two item types over separate grading pools because workers just make async calls; I'd split if grading starved generation. Here I'd do the math: about 600 grades a second, 10% code at 5 CPU seconds, is about 300 sandbox slots, up to 900 at peak."
 
 ### Step 4 · DD4 Statistics and release gates
 
@@ -168,4 +168,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a suite in a gate errors out → the gate fails closed and names the suite; a human can override with a logged reason that expires after one release
 
-**In the interview:** "A stats library in the Eval API computes paired per-sample CIs against a re-run baseline. Every suite's 95% lower bound must beat −margin, which caps shipping a real drop at 5%; margins ≥ \~4.9× SE let an unchanged model pass."
+**In the interview:** "A stats library inside the Eval API computes everything on demand from per-sample rows. Pairing candidate and baseline per sample removes easy versus hard variance, so fractions of a point show. The gate is non-inferiority: a suite passes if the 95% one-sided lower bound on the paired difference is above minus the margin and the score is above a floor. Shipping needs every suite to pass, so the chance of shipping a drop bigger than the margin is capped at 5% with no correction. I chose an in-process library over a precomputing stats service because a bootstrap over 500k rows takes seconds; I'd switch if gate queries took over 10 seconds. A suite that errors makes the gate fail closed, with a logged override that expires after one release. Here I'd do the math: 1k samples at 70% give a standard error of about 1.4 points, so a 1-point move is noise; for an unchanged model to pass all 100 suites, margins must be about 4.9 paired standard errors."

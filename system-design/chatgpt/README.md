@@ -113,6 +113,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Redis loses a shard → the worker continues from its last checkpoint and sends reset(offset), so clients cut their text back to the same point
 - Deploys → drain long-lived connections before taking a node down
 
+**In the interview:** "I decouple generation from the connection. Sending is a normal POST that returns the reply's message_id and a short-lived stream token; tokens come back on a separate SSE stream. The GPU worker appends about 50 ms chunks to a Redis Stream, where each entry ID is the text offset, so a client that drops reconnects with Last-Event-ID and gets only what it hasn't shown. A disconnect doesn't stop generation; the worker checkpoints to the database every 2 seconds, so Redis is just a 10-minute cache. If a streaming node dies, the client reconnects elsewhere and replays from the buffer; if Redis loses a shard, the worker continues from its checkpoint and sends a reset with the offset. I chose SSE because one-way push is all we need and it's plain HTTP, and Redis Streams because XREAD resumes from any entry ID. Here I'd do the math: about 300k streams at peak, sharded by message_id over about 40 Redis shards, is about 7.5k streams per shard."
+
 ### Step 2 · DD2 GPU scheduling: add GPU scheduler
 
 ![Step 2 · DD2 GPU scheduling: add GPU scheduler](diagrams/step-2.png)
@@ -140,6 +142,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - GPU worker dies → missed lease renewals; the generation moves to another worker and continues from the text already sent (DD6)
 - A whole pool is down → switch to the other pool and run degraded
+
+**In the interview:** "A GPU scheduler sits in front of a large-model pool and a small-model pool, with queues by model and priority, paid ahead of free. I admit by cost, not request count: prompt tokens plus max_tokens, and a request only goes to a replica with enough free KV-cache memory, because that's the real limit. The same conversation goes to the same replica to reuse its prompt cache. When the queue is full I return 429 with Retry-After instead of queueing forever; under overload free traffic falls back to the small model, and long free generations can be preempted. If a worker dies, its lease lapses and another continues from the text already sent. It only places requests, so it's off the per-token path. At larger scale I'd split prefill and decode onto separate GPU pools. Here I'd do the math: 30k messages a second and 300k concurrent streams at peak, divided by what one replica holds, gives the replica count."
 
 ### Step 3 · DD3 Rate limits & metering: add Rate limiter, Kafka, Usage
 
@@ -169,6 +173,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Kafka down → generation continues; the daily job publishes the missing usage from Conversation DB
 - Flink down → restore from the checkpoint, dedupe by generation_id
 
+**In the interview:** "The gateway limits requests per minute, and Chat service reserves tokens, because only Chat knows the real prompt size after it builds the context. Buckets are per user, tier and model in Redis, and one Lua script checks and deducts atomically in under 1 ms. I reserve prompt tokens plus max_tokens keyed by generation_id, so a retried send can't reserve twice, and settle once with the real count; the settle sets a marker, so a takeover can't settle twice. A reservation has a 10-minute TTL refreshed with the lease, so a crash gives tokens back. Each finished generation emits one usage event through Kafka and Flink, deduped by generation_id, for exact billing. If Kafka is down, a daily job compares the token count on the message with usage and re-sends what's missing. Here I'd do the math: at about 30k messages a second at peak, each send is one reserve and one settle, each a Lua call under 1 ms, tiny next to the 1 second first-text goal."
+
 ### Step 4 · DD4 Storage & cold data: add cache, context builder, S3
 
 ![Step 4 · DD4 Storage & cold data: add cache, context builder, S3](diagrams/step-4.png)
@@ -196,6 +202,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Redis down → read Cassandra directly, just slower; the sidebar order is rebuilt
 - Archive fails halfway → write to S3, verify, then delete; safe to rerun
 
+**In the interview:** "Messages go in Cassandra, partitioned by conversation and a bucket, clustered by a time-ordered ULID, with a new bucket every 1,000 messages so long chats don't make huge partitions. It's write-heavy and each chat is read in order, which fits. Messages form a tree by parent_id, so regenerate is a new branch, and the context builder walks up the current branch, trims to the token budget and compresses older turns into a summary. Recent turns of active chats are cached in Redis; if Redis is down we read Cassandra, just slower. Chats untouched for 6 months move to S3 Glacier Instant Retrieval, which reads in milliseconds, so reopening still feels instant. We write, verify, then delete whole partitions, which leaves one tombstone instead of one per row, and it's safe to rerun. Here I'd do the math: 2 to 3 TB of new messages a day is about 1 PB a year, which is why cold chats leave Cassandra."
+
 ### Step 5 · DD5 Safety & privacy: add Moderation, Output guard, deletion
 
 ![Step 5 · DD5 Safety & privacy: add Moderation, Output guard, deletion](diagrams/step-5.png)
@@ -221,6 +229,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - A guard node dies → the worker resends from the last approved offset to another guard node; the guard keeps no other state
 - Guard overloaded → hold the stream rather than release unchecked text; after a few seconds end the reply with an error
 - Delete task fails → it retries until it succeeds (SQS in DD6)
+
+**In the interview:** "Ownership: the gateway turns the JWT into a user_id, and Chat checks conversation.user_id on every read and write. Input: Moderation, its own service because it changes often, checks the message before the GPU; a flagged one gets a refusal. Output: the worker streams raw text to an Output guard that releases it in steps, the first about 10 tokens with a fast classifier, then every 32, each check seeing the previous 200 tokens, so content split across steps is still caught. The worker saves only up to the approved offset, so the database never holds unchecked text. If the guard is overloaded, I hold the stream rather than release unchecked text. Here I'd do the math: first text is about 100 ms of requests, 100 of writes and context, 50 input check, 100 queue, 350 prefill and first tokens, 50 guard and SSE, so about 0.75 seconds; and 1.5 checks per stream per second is 450k checks a second at peak."
 
 ### Step 6 · DD6 Reliability: add SQS, fenced leases, idempotency, multi-region
 
@@ -258,6 +268,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - A task keeps failing → DLQ + alert; delete tasks must eventually succeed
 - Delivery is at-least-once → tasks must be idempotent (deletes can safely run twice)
 
+**In the interview:** "The send flow first writes a dedupe row on conversation and client_message_id, if not exists, with the message and generation ids chosen up front; then it reserves, moderates, takes the conversation lock, saves, hands off and marks committed. Every step is an idempotent upsert, so a retry is safe. A GPU worker holds a lease in DynamoDB, renewed every 5 seconds, and each handover bumps the epoch. Buffer writes check the epoch in a Lua script, so a paused worker is rejected, and the final commit is one conditional write on the epoch, so exactly one reply wins; usage is counted once per generation_id. I put leases in DynamoDB, not Redis, because they need linearizable conditional writes. Each user's home region replicates to a second one in the same jurisdiction; if it goes down, DNS moves users there and they see the reply up to the last checkpoint. Here I'd do the math: 300k streams renewing every 5 seconds is about 60k DynamoDB writes a second."
+
 ## Part 3 · More deep dives: inside the GPU server, cost, and extensions
 
 ### DD7 · Why one model spans a whole server of GPUs
@@ -286,6 +298,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - One GPU dies → the whole replica stops (every GPU holds part of every layer); the scheduler drains it and moves its generations (DD6)
 - Interconnect saturated → tokens/s drop for the whole replica; watch NVLink / InfiniBand use, not just GPU use
 
+**In the interview:** "A frontier model's weights are hundreds of GB plus the KV cache, and one GPU has 80 to 192 GB, so one replica spans a whole 8-GPU server. Inside the server I use tensor parallelism: every layer's matrices are cut into 8 slices, all GPUs work on each token, then combine with an all-reduce twice per layer per token, so it only works over NVLink. Across servers, only when one isn't enough, I add pipeline parallelism: each server holds a block of layers and passes activations once per block, so InfiniBand is fine. For the rest of the design, the scheduler places requests on whole replicas. If one GPU dies, the whole replica stops, so the scheduler drains it and moves its generations by lease takeover. Here I'd do the math: hundreds of GB of weights against 80 to 192 GB per GPU decide whether one server is enough, and replicas equal GPUs divided by GPUs per replica."
+
 ### DD8 · Speculative decoding
 
 ![DD8 · Speculative decoding](diagrams/part3-2.png)
@@ -311,6 +325,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** the acceptance rate drops (new model, unusual prompts) → switch speculation off automatically when it stops paying off
 
+**In the interview:** "Decode makes one token per forward pass, and each pass is limited by reading weights from memory, so the GPU is partly idle. With speculative decoding, a small draft model in each replica guesses the next k tokens, say 4, and the big model checks them all in one pass, keeps the longest prefix it agrees with, and adds one of its own. The output is exactly what the big model would write; only speed changes. It cuts the time between tokens, not time to first token, which is mostly prefill. The cost is that the draft takes GPU memory from the KV cache, and at large batch sizes the GPU is already busy, so I turn it on per pool by load. If the acceptance rate drops, it switches off automatically. Here I'd do the math: good guesses give about 2 to 3 times the tokens per step, so fewer GPU seconds per reply and more streams per replica."
+
 ### DD9 · Cheaper requests: routing and caching
 
 ![DD9 · Cheaper requests: routing and caching](diagrams/part3-3.png)
@@ -334,6 +350,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** router or cache down → skip it and send the prompt to the large model; it costs more but never breaks
 
+**In the interview:** "A model router, a small classifier, scores how hard a prompt is and picks the small or large model; users who chose a model keep it, and under load free traffic is routed down first. A semantic cache embeds the prompt and looks for a near-duplicate in a vector index; above a high threshold, like cosine 0.95, it returns the stored answer without a GPU. The risk is a plausible but wrong answer, so I keep the threshold high, check hit quality offline, and only cache prompts that pass the personal-context screen, with no memory, no files and nothing time-dependent. The key includes the model and system-prompt version, so a model change invalidates it. If the router or cache is down, I skip it and use the large model: it costs more but never breaks. Here I'd do the math: the saving is hit rate times GPU cost per reply, so I'd measure the hit rate on real traffic first."
+
 ### DD10 · Multimodal input and cross-chat memory
 
 ![DD10 · Multimodal input and cross-chat memory](diagrams/part3-4.png)
@@ -356,3 +374,5 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Privacy:** users can see and delete their memories; deleting a chat and the GDPR flow (DD5) also purge the Vector DB; temporary chats are never mined for memories
 
 **When things fail:** Memory service slow → answer without memories after a short timeout; encoder overloaded → queue media requests separately so text chats stay fast
+
+**In the interview:** "For media, the client uploads straight to S3 with a presigned URL, and the message carries only file references, so big files never pass through Chat. A vision or audio encoder on GPUs turns media into tokens before the LLM. Memory is a retrieval problem: an async extractor reads finished chats from Kafka, pulls out lasting facts, embeds them and stores them per user in a vector DB. For each prompt, Chat asks the Memory service for the top-k relevant facts and adds them within the token budget; that's different from the summary, which only compresses one chat. Users can see and delete memories, and deleting a chat or the GDPR flow purges the vector DB. If memory is slow, I answer without it after a short timeout; if the encoder is overloaded, media queues separately so text stays fast. Here I'd do the math: one image can be over 1k tokens, so the scheduler's cost estimate has to count that extra prefill and KV-cache memory."

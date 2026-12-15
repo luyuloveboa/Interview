@@ -105,7 +105,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** the scheduler is replicated with leader election; a new leader rebuilds state from the Job DB and the nodes' reported allocations; running jobs are untouched
 
-**In the interview:** "I swap the default scheduler for a gang scheduler like Kueue or Volcano: all-or-nothing admission stops half-started jobs and deadlocks, and a topology scorer keeps each job inside as few scalable units as possible."
+**In the interview:** "I replace pod-by-pod placement with a gang scheduler like Kueue or Volcano: a job is admitted only when all its pods fit, so there are no half-started jobs and two big jobs can't deadlock. Placement follows topology: the scorer fills whole nodes, then the fewest scalable units, then the fewest spine groups, so mostly data-parallel traffic crosses the spine. Small jobs pack into partly used nodes to keep whole units free; a big job next in line reserves blocks, and small jobs backfill only if their max_runtime ends before the reservation. I chose an off-the-shelf scheduler with a greedy score because it's proven and fast; I'd switch to an ILP optimizer if placement-caused all-reduce time passed about 5% of a step. If the leader dies, a new one rebuilds state from the Job DB and node reports; running jobs are untouched. Here I'd do the math: a 16k-GPU job is 2,000 of our 2,500 nodes, about 63 scalable units, so keeping whole units free is what lets it start."
 
 ### Step 2 · DD2 Detect failures, restart automatically
 
@@ -127,7 +127,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** the scheduler leader dies → jobs keep running; the new leader takes over watchdog and pending restarts within seconds
 
-**In the interview:** "Health agents and a step-counter watchdog report to the gang scheduler; on a bad node it stops the gang, swaps in the nearest spare and restarts from the last checkpoint in about five minutes, no human involved."
+**In the interview:** "A health agent on every node watches GPU errors and NVLink and InfiniBand links and reports to the gang scheduler; the job reports its step counter. Many failures crash nothing, like a stuck NCCL collective, so the watchdog restarts a job whose counter hasn't moved for about 10 times its normal step time. On a failure the scheduler stops the whole gang, cordons the suspect node, swaps in the nearest spare from a pool of about 75, and restarts every rank from the last complete checkpoint in about 5 minutes. I chose whole-gang restart from the scheduler because it already owns placement and spares; I'd switch to elastic in-place recovery above about 50k GPUs, or if goodput fell below 90%. A scheduler failover doesn't stop running jobs. Here I'd do the math: one interruption every 3 hours costs 5 minutes to restart plus 5 to 6 minutes of lost work, about 11 of 180 minutes, plus 1 to 2% checkpoint pauses, so about 92% goodput."
 
 ### Step 3 · DD3 Checkpoints that barely pause training
 
@@ -149,7 +149,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a checkpoint write fails partway → it never gets its complete flag, and restarts use the previous one
 
-**In the interview:** "Each node writes its \~2.8 GB (each rank \~350 MB) asynchronously, pausing training only seconds; on a restart survivors read from local NVMe and the replacement pulls just its shard from object storage, falling back one checkpoint if needed."
+**In the interview:** "I make checkpoints sharded and async: each rank saves only its own shard, all in parallel; training pauses only 5 to 10 seconds to copy GPU state to pinned host memory, then a background thread writes to local NVMe and uploads it to object storage. On restart, survivors read local NVMe and only the replacement pulls its shard from object storage. A checkpoint counts only when every shard has landed, so a partial write is skipped and we use the previous one. I chose NVMe plus object storage over peer RAM copies because the common failure loses one node and the newcomer fetches one small shard; I'd switch if restore took over a minute. Here I'd do the math: a 405B model with Adam is about 5.6 TB, about 2.8 GB per node over 2,000 nodes, so the upload takes about 2 minutes at 50 GB a second; Young and Daly's rule with a 10-second pause and a failure every 3 hours gives about 8 minutes, so roughly every 10."
 
 ### Step 4 · DD4 Quotas, priorities and preemption
 
@@ -171,4 +171,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a victim ignores SIGTERM → it is killed after the grace period and resumes from its last periodic checkpoint
 
-**In the interview:** "Quotas and priority classes are just tables in the Job DB; the scheduler lends idle quota and preempts lowest priority, then borrowed, then smallest jobs, giving each victim time to checkpoint before it requeues."
+**In the interview:** "Quotas and priority classes are tables in the Job DB, and the gang scheduler enforces them. Each team has guaranteed GPUs; idle quota can be borrowed by others, marked borrowed, and reclaimed when the owner needs it. Priority classes go pretraining, research, opportunistic. When it must preempt, it takes lowest priority first, then borrowed jobs, then the fewest GPUs, so a 2,000-node gang is almost never the victim. Victims get SIGTERM with a grace period sized to their upload, checkpoint to object storage, and requeue with their place; one that ignores SIGTERM is killed and resumes from its last periodic checkpoint. Big jobs' waits are bounded by reservations and max_runtime caps. I chose a fixed order over cost-based victim selection because it's predictable and easy to explain; I'd switch if preemption waste passed 2% of cluster hours. Here I'd do the math: restarting a big gang costs about 100k GPU-minutes, so the fixed order spares it, and reclaiming borrowed GPUs takes only the 2 to 3 minute grace period."

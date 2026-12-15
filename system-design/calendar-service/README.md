@@ -195,7 +195,7 @@ GROUP BY u.user_id;
 
 **Trade-off:** I chose one event row plus attendee rows, sharded by organization, over a copy per attendee sharded by user, because every query stays a local join and most edits are one row (only a time change touches every attendee). Per-user copies are better for a consumer product where invites cross users at random; I'd switch if cross-org invites dominated.
 
-**In the interview:** "Times are ranges and the organizer is an attendee, so my window is one GiST lookup on my attendee rows by (user, span), joined to instances with &&: edges included, no duplicates; free/busy is the same join merged with range_agg."
+**In the interview:** "Times are tstzrange columns and the organizer is always an accepted attendee, so everything I own or am invited to is in my attendee rows, each with a copy of the event's span. My window is one GiST lookup on user and span, joined to instances by overlap. Ranges are half-open, so the 11 pm call shows on both days, and the unique event and user pair means no duplicates. Free/busy is the same join for several users, merged with range_agg. Data is sharded by organization, so both are local joins; a slow shard in a cross-org free/busy returns that user as unknown after 300 ms. I chose this over a copy per attendee sharded by user because most edits stay one row; I'd switch if cross-org invites dominated. Here I'd do the math: about 15 GB a day is 16 TB for 3 years, so 16 shards of 1 TB; peak 7k reads a second is about 440 per shard at 1 ms, easy on the primary."
 
 ### Step 2 · DD2 Recurring events with exceptions
 
@@ -220,7 +220,7 @@ GROUP BY u.user_id;
 
 **Trade-off:** I chose materializing instances per event for 12 months over expanding rules at read time, because window, free/busy and reminder queries stay plain indexed SQL and a rule edit costs hundreds of rows, not hundreds per attendee. Read-time expansion is better when series are edited far more than read, or queries look years ahead.
 
-**In the interview:** "The RRULE stays the truth; I materialize one row per instance per event for 12 months, expanded in the event's time zone, exceptions are instance rows flagged modified that regeneration never overwrites, and the window SQL doesn't change."
+**In the interview:** "The RRULE stays the truth, and I materialize one row per instance, per event and not per attendee, 12 months ahead. I expand in the event's time zone, so 9:00 every Monday stays 9:00 local across daylight saving. An exception is that instance's row flagged modified; original_start stays as its identity. A rule edit is one transaction that upserts instances, never overwriting modified rows, then deletes ones the new rule no longer produces; a start-time change drops exceptions and the UI warns. The materializer extends each series in its own transaction with the same upsert, so a crash just resumes, and if it falls behind there are still 11 months. I chose this over read-time expansion because window, free/busy and reminder queries stay plain indexed SQL; read-time wins if series are edited far more than read. Here I'd do the math: 50M series times about 60 instances is 3B rows, about 525 GB, 33 GB per shard; per attendee it would be 15B rows."
 
 ### Step 3 · DD3 Editing an event with thousands of attendees
 
@@ -244,7 +244,7 @@ GROUP BY u.user_id;
 
 **Trade-off:** I chose one event row with attendee rows, so only time changes are O(attendees), over a copy per attendee, where every edit is O(attendees) but reads never join. For events past \~100k people I'd invite a group instead: one (event, group) row, a UNION branch over my groups, and attendee rows created only when someone answers.
 
-**In the interview:** "A big-event edit is one row unless the time changes; then one UPDATE resets RSVPs and bumps time_version. Version checks stop lost updates, RSVPs count only for the time they saw, and an outbox drives a debounced, paged fan-out."
+**In the interview:** "A big-event edit is one events row unless the time changes. A time change also runs one UPDATE over its attendees in the same transaction: new span, RSVP back to needs_action, time_version bumped. A stale version gets a 409, so no lost updates. An RSVP only matches if its time_version is the one the user saw; the edit and the RSVP lock the same row, so an accept for the old time matches zero rows. Notices go through an outbox row in the edit's transaction; the notifier waits for 60 seconds of quiet, then pages through attendees 1k at a time with a saved cursor, and the notification key drops repeats if it dies mid-way. I chose this over a copy per attendee, where every edit is O of attendees; past 100k people I'd invite a group instead. Here I'd do the math: the 10k-row UPDATE takes 0.1 to 0.2 seconds, 1 to 2 for the 100k all-hands, and about 50M notices a day is about 600 a second."
 
 ### Step 4 · DD4 Reminders at scale
 
@@ -280,4 +280,4 @@ WHERE NOT o.cancelled AND lower(o.during) >= :due AND lower(o.during) < :due + i
 
 **Trade-off:** I chose scanning instances by start time over one delayed job per attendee and instance (the Job Scheduler pattern), because there is no reminder state to keep in sync with edits and the index already exists. Delayed jobs are better when reminder times are arbitrary absolute times ("remind me at 7:42") rather than offsets from a start.
 
-**In the interview:** "Reminders are a per-shard scan each minute of instances starting at minute plus offset, joined to attendees, so moves and cancels apply automatically; a cursor and idempotency keys make it at-least-once without duplicates."
+**In the interview:** "I keep no reminder rows: each minute, one scanner per shard asks which instances start at that minute plus each offset in use, so a moved meeting is found at its new minute and a cancelled or declined one isn't. The scanner holds an advisory lock so a standby takes over, and a cursor row records the last minute done. Each reminder is handed off keyed by event, original start, actual start, user and offset; the actual start keeps a moved instance's new reminder from being dropped as a repeat. If the scanner dies mid-minute, the standby redoes that minute and the key drops repeats. I chose this over a delayed job per attendee and instance because there's no reminder state to keep in sync; delayed jobs win for times like 'remind me at 7:42'. Here I'd do the math: 50M a day is about 580 a second, but the busiest minute holds about 1M, 62k per shard; all 1M handed off within 30 seconds is about 33k a second."

@@ -105,7 +105,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose presigned multipart uploads to S3 because S3 takes the bandwidth, durability and retries, and resume is just ListParts. Our own chunk-upload service (as in Dropbox) also works and is better when we need dedup, delta sync or scanning bytes in flight; I'd switch if content had to be inspected before it lands.
 
-**In the interview:** "Clients upload 64 MB parts straight to S3 with presigned URLs, resume by asking which parts S3 already has, and retry complete until it answers; a lifecycle rule and a sweeper clean up abandoned uploads."
+**In the interview:** "Instead of one long request through our servers, the client uploads straight to S3 with a multipart upload. The client cuts the file into 64 MB parts and sends them in parallel, each signed with its checksum. To resume, upload-status lists the parts S3 already has and the client sends only the missing ones; a part sent twice just overwrites itself. Complete joins the parts without copying, and it's idempotent, so the client retries until it answers. If the Video service is down, parts stay in S3 and the client resumes later; a lifecycle rule aborts uploads left after 7 days and a sweeper marks them failed. I chose presigned S3 over our own chunk service because S3 takes bandwidth, durability and retries; I'd switch if bytes had to be inspected before they land. Here I'd do the math: 10,000 parts of 64 MB is about 640 GB, above the 256 GB limit, and keeping 1 PB a day off our servers is the point."
 
 ### Step 2 · DD2 Fast transcoding into many renditions
 
@@ -127,7 +127,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose Temporal because thousands of tasks per video, retries and fan-in are exactly what it tracks, so I write no state machine. SQS plus a job table with a per-video done counter also works and is lighter for a short fixed pipeline; I'd switch if running a Temporal cluster at \~4.2k tasks/s became the operational burden.
 
-**In the interview:** "On complete I start one Temporal workflow per video that cuts it into 10 s chunks and transcodes every chunk × rendition in parallel, so a 1-hour video is \~2,000 small retryable tasks, ready in minutes."
+**In the interview:** "On complete I start one Temporal workflow per video, with workflow id equal to video_id, so a retried complete never starts a second run. The first task indexes keyframes. Then every 10-second chunk times every rendition, 144p to 1080p H.264, is one task that writes its five 2-second segments as their own objects. A final task writes the HLS and DASH playlists and thumbnails, and sets status ready. If a worker dies, Temporal times the task out and runs it elsewhere; tasks are retry-safe because they write the same keys. I chose Temporal because thousands of tasks per video with retries and fan-in is what it tracks; SQS plus a job table with a done counter is lighter, and I'd switch if running Temporal became the burden. Here I'd do the math: a 1-hour video is 360 chunks times 6, about 2,000 tasks, so minutes; 1M uploads a day is about 360M tasks a day, about 4.2k a second."
 
 ### Step 3 · DD3 Adaptive streaming from a CDN
 
@@ -149,7 +149,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose one S3 object per 2 s segment because every CDN caches whole objects well, a miss fetches exactly one segment, and nothing is special. One CMAF file per rendition with byte ranges also works and is better when object count drives cost (\~12k objects per video-hour); I'd switch if per-object request and tiering overhead became significant.
 
-**In the interview:** "Each 2 s segment of each rendition is its own object behind a multi-CDN; the player starts at a low rendition and adapts per segment, and signed cookies keep private videos cacheable once for everyone."
+**In the interview:** "Video bytes only come from a CDN. GET video returns the master manifest's CDN URL, and the player fetches 2-second segment objects. With adaptive bitrate, the player measures download speed and buffer and switches rendition at the next segment boundary; segments start on the same keyframes, so it's seamless. To start fast it begins at a low rendition and steps up as the buffer fills. Private videos get a signed cookie covering manifest and segments, left out of the cache key, so each segment is cached once for everyone. If a CDN region degrades, DNS or the player fails over to another CDN. I chose one object per segment because every CDN caches whole objects well; one CMAF file with byte ranges is better if object count drives cost. Here I'd do the math: 5B views a day is about 60k starts a second; at 10 minutes and 3 Mbps that's 35M streams, about 100 Tbps, more than one CDN, so I use several plus ISP caches."
 
 ### Step 4 · DD4 Scale and cost: hot metadata, cold videos
 
@@ -171,4 +171,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose cache-aside Redis plus automatic S3 tiering because the hot head is small and the cold tail only pays slightly slower starts. Encoding every rendition and codec up front also works and is better when most uploads get watched (a curated catalog); I'd switch if popular videos waited too long for AV1.
 
-**In the interview:** "Video rows go through Redis with a few-second in-process copy for viral videos; storage tiers by popularity, and 4K or AV1 is encoded only once a video actually gets popular."
+**In the interview:** "For metadata, the Video service reads rows through Redis, cache-aside with a 10-minute TTL, and a change deletes the key; the DB is Postgres sharded by video_id with replicas. For a viral video each instance also keeps the row in-process for a few seconds, so one Redis shard doesn't take every request. If Redis is down, reads fall to the replicas and the in-process copies absorb the hottest rows. For storage, segments sit in S3 Intelligent-Tiering, and raw originals move to Glacier Instant Retrieval after 30 days. 4K and AV1 are encoded only once a video passes about 10k views a day. I chose this over encoding everything up front because most videos are rarely watched; for a curated catalog I'd encode all. Here I'd do the math: AV1 saves about 70 MB a view, so at 10k views that's 700 GB, about 7 dollars a day, against a one-time encode of 50 cents to a dollar. We add 1.7 PB a day, so tiering matters."

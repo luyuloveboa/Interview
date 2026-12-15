@@ -99,7 +99,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** the process restarts → the node comes back empty (durability is out of scope); clients see misses and refill from the source of truth
 
-**In the interview:** "Each node is a hash map plus a doubly linked LRU list, so get, set and evicting the tail are all O(1). Expired keys go lazily on read, plus a Redis-style sampled sweep every 100 ms."
+**In the interview:** "Each node is a hash map plus a doubly linked LRU list. Get moves the node to the head, set inserts at the head, delete unlinks, and before a set would go over the memory limit I evict from the tail. All O(1). Expiry is lazy on read, plus a Redis-style sweep that samples about 20 keys every 100 ms and repeats while more than a quarter are expired, so dead keys don't pile up. For concurrency I use about 64 stripes, each with its own map, list and lock; LRU becomes approximate, which is fine for a cache. I chose the exact list over sampled LRU because it's simple to reason about; I'd switch if pointer overhead passed about 20% of RAM. If the process restarts, the node comes back empty and clients refill from the database. Here I'd do the math: a 64 GB node holds about 45 GB of data after pointers, the hash table, fragmentation and OS headroom."
 
 ### Step 2 · DD2 1 TB: shard with consistent hashing
 
@@ -121,7 +121,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** Config service unavailable → clients keep routing with their cached ring; membership changes and failovers (DD3) wait until it's back
 
-**In the interview:** "Clients cache the ring from etcd and go straight to the right shard in one hop. When a shard joins I don't migrate data: the \~1/N keys that moved just miss once and refill from the database."
+**In the interview:** "I shard on a consistent-hash ring: each shard owns about 200 virtual nodes, and a key goes to the first one clockwise from its hash, so adding a shard moves only about 1/N of the keys. The ring lives in etcd with a ring_version; the client library watches it and routes straight to the right shard in one hop. When a shard joins I don't migrate data: moved keys miss once and refill from the database. The gap I accept is that a set or delete on a stale ring within about a second can be lost, so a stale value can live until its TTL, at most 24 hours. If etcd is down, clients keep their cached ring. I'd switch to a proxy with live migration if a resize overloaded the database. Here I'd do the math: 1 TB at 45 GB usable per node is about 23 nodes; I run 32 for headroom, about 32 GB and 3k requests a second each."
 
 ### Step 3 · DD3 High availability: replicas and failover
 
@@ -144,7 +144,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a zone down → its shards promote replicas elsewhere; a third of the 96 nodes (32 shards × 3) is lost until replaced
 
-**In the interview:** "Each shard has two async replicas in other zones; after \~3 s without heartbeats, etcd promotes the most caught-up one. Losing a few hundred ms of sets is fine; deletes wait for one replica, so a failover never loses one."
+**In the interview:** "Each shard gets two replicas in other zones. The primary applies a set, acks, then streams it async in sequence order, so a set stays one round trip; deletes are rare, so a client delete waits for one replica's ack, about 1 ms. After about 3 seconds without the primary's heartbeat, the Config service promotes the most caught-up replica, which has every acked delete, and bumps shard_epoch and ring_version so clients switch. Replicas reject an older epoch, so a partitioned old primary can't overwrite anything; it rejoins with a fresh copy. The cost is losing the last few hundred ms of sets, which a cache can afford, but a deleted key never comes back. I chose async over quorum sets because staleness is acceptable here; I'd switch if a client needed read-your-writes across failover. Here I'd do the math: one dead shard is about 1/32 of traffic missing; 32 shards times 3 is 96 nodes, and a zone outage loses a third of them until replaced."
 
 ### Step 4 · DD4 Hot keys and tail latency
 
@@ -166,4 +166,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a shard overloaded anyway → timeouts return a miss quickly and the near cache absorbs repeats
 
-**In the interview:** "The primary already sees every request, so it flags keys above \~2k req/s and the client keeps them in local memory for a few seconds. A viral key then costs its shard a few hundred req/s, not 50k."
+**In the interview:** "A viral key lands on one node, so the primary, which already sees every request, counts accesses in a top-K sketch and flags keys above about 2k requests a second. The client library keeps that key in local memory for 1 to 5 seconds, never past expires_at, and its own set or delete clears it. The flag clears only after true demand, including reported near-cache hits, stays under 1k a second for 30 seconds, so it doesn't flap. For tail latency, connections are pooled, a 5 ms timeout returns a miss, single-flight per key stops miss storms, and TTL jitter keeps keys from expiring together. I chose the near cache over replica reads because skipping the network beats any server fix; I'd switch if hot keys had to change within a second. Here I'd do the math: 50k requests a second at 20 KB is 1 GB a second on one node; with 500 hosts refreshing every 2 seconds, it's 250 a second."

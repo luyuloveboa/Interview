@@ -105,7 +105,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose per-file tasks with deterministic S3 keys because they need no extra state store, retries are free, and Spark already schedules tasks. A workflow engine with a task table (Airflow, Flyte) is better when many teams share stages; I'd add one if listing prefixes got slow past \~10M parts.
 
-**In the interview:** "Each stage is a million per-file tasks whose output key depends only on code and input versions, so retries are idempotent and a rerun skips parts that already exist."
+**In the interview:** "Each pipeline stage runs as per-file tasks: one task is one 1 GB WARC of about 30k pages, so about a million tasks per stage, run by Spark on spot CPUs. The output key is stage, code version, input version and file id, and a whole-object PUT is atomic, so a retry or a speculative copy writes the same bytes. On restart, one listing of the output prefix finds the missing parts. I chose this over a workflow engine with a task table because it needs no extra state; I'd add one if many teams shared stages or listing got slow past about 10M parts. A lost spot node only reruns its tasks, and a page that crashes the parser goes to a quarantine file; a task fails only past 1% bad records. Here I'd do the math: 30B pages at about 20 pages a second per core is 420k core-hours, about 21 hours on 20k cores, which fits the one to two day rebuild."
 
 ### Step 2 · DD2 Near-dup dedup: MinHash LSH + union-find
 
@@ -129,7 +129,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose MinHash LSH with single-machine union-find because it's one Spark shuffle and 10B ids fit in 80 GB. Exact-substring dedup (suffix arrays) also removes repeated paragraphs inside docs, better when boilerplate within pages matters; past \~50B docs, or if \~4 h no longer fits, I'd partition union-find by hash(doc_id) and merge component ids in a second pass.
 
-**In the interview:** "After exact dedup I compute MinHash signatures for the \~10B survivors, band them 14 × 8 so \~0.8-similar docs collide, emit star edges per bucket, and run union-find on one big machine to write a versioned drop list."
+**In the interview:** "After exact dedup by URL and text hash, about 10B docs remain. For each doc I take 5-word shingles and 112 MinHash values, then band them 14 by 8: docs sharing a whole band are candidates, which catches 92% of pairs at 0.8 similarity and only 5% at 0.5. I shuffle by band hash and in each bucket emit edges from every doc to the bucket's smallest id, a star, so a million-doc bucket is a million edges, not a trillion. Union-find on one big-memory machine keeps one doc per component and writes a versioned drop list. I chose MinHash over suffix-array dedup because it's one shuffle; suffix arrays win when repeated paragraphs inside pages matter. If the union-find machine dies, I rerun from the edge files. Here I'd do the math: 10B ids at 8 bytes is 80 GB of RAM, and up to 140B edges at 10M a second is about 4 hours; past about 50B docs I'd partition union-find."
 
 ### Step 3 · DD3 Filters, mixture, versioned manifests
 
@@ -153,7 +153,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose materializing each mix as pre-shuffled shards because the loader stays trivial and one manifest defines a run. Seeded on-the-fly mixing from per-source shards saves \~60 TB per version, better when trying many mixes; I'd switch if mix experiments became weekly, and add a catalog DB only if lineage queries became routine.
 
-**In the interview:** "Classifiers write scores as columns, and a versioned recipe sets thresholds and weights. The mix job writes pre-shuffled shards plus a content-hashed manifest in S3 that the run config pins, so any run's data is reproducible."
+**In the interview:** "Classifiers write scores, not deletions: quality and toxicity from fastText become columns, and the recipe's thresholds decide what's kept, so changing a threshold needs no rerun. The recipe holds thresholds, weights like 75% web, 20% code and 5% books, the tokenizer and a seed. The mix job repeats each source to hit its weight, hashes seed, doc id and copy index to pick shard and order so repeats spread out, then tokenizes and packs 4,096-token sequences. Its manifest is immutable JSON in S3 whose id is its content hash, and the run config pins it. A classifier bug means re-score and a new manifest; old runs keep theirs. A takedown goes on a deny list for the next version. I chose materialized shards over on-the-fly mixing because the loader stays trivial; I'd switch if mix experiments became weekly. Here I'd do the math: 15T tokens at 4 bytes is 60 TB per mix, which is the price of that choice."
 
 ### Step 4 · DD4 Deterministic, resumable dataloader
 
@@ -177,4 +177,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose fixed-length pre-shuffled shards with one integer of state because resume is arithmetic and works on any number of ranks. Stateful streaming loaders (shuffle buffers, per-worker cursors) suit on-the-fly mixing of variable-length docs; I'd switch if we moved to on-the-fly mixing.
 
-**In the interview:** "Every sequence has a fixed global index, so step s reads samples s·B to (s+1)·B split across ranks. The only state is consumed_samples, saved inside each model checkpoint, so resume is exact even with fewer GPUs."
+**In the interview:** "Every sequence is exactly 4,096 tokens and the shards are pre-shuffled, so the manifest defines one global order: sample g maps to a shard, plus a byte offset. Step s reads the B samples starting at s times B, and each data-parallel rank reads its slice. The only state is consumed samples, one integer saved inside each model checkpoint. If we restart on fewer nodes, the global batch stays fixed and gradient accumulation fills in, so the order holds. Each node prefetches about 50 steps and checks every sequence against a CRC in the shard footer; an S3 error is retried, never skipped, and a CRC mismatch re-fetches, then stops loudly. I chose this over stateful streaming loaders because resume works on any number of ranks; I'd switch only for on-the-fly mixing. Here I'd do the math: a step is 16.8M tokens at 4 bytes, about 67 MB, and every 5 seconds that's 13 MB a second for the whole job, so the trainer never waits."

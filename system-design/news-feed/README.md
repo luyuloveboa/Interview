@@ -103,7 +103,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose Redis sorted sets because every load reads them in \~1 ms, trimming to \~200 is one command, and a lost feed is rebuilt by pull. A feed table (DynamoDB/Cassandra) also works and is better when feeds must be long or durable; I'd switch if the \~10.5 TB of RAM cost more than the latency is worth.
 
-**In the interview:** "I precompute each feed as a Redis sorted set of \~200 post ids, filled by fan-out workers off the post change stream; a missing feed is rebuilt by the old pull, so the cache never holds truth."
+**In the interview:** "I precompute each feed as a Redis sorted set of the newest 200 post ids, so a feed load is one ZRANGE from the cursor plus one batch hydrate. Posting stays one write: the Posts DB change stream goes to Kafka keyed by author, and workers page the followers and ZADD and trim each feed, which is idempotent. Only users active in 30 days have a feed; a load that finds none rebuilds it with the old pull over my 500 most recently followed accounts, so a lost feed is simply rebuilt. If workers fall behind, feeds are stale but still load. I chose Redis over a feed table in DynamoDB or Cassandra because every load reads it in about a millisecond; I'd switch if the RAM cost more than the latency is worth. Here I'd do the math: 1.5B feeds times 200 entries at 35 bytes is about 10.5 TB, about 235 shards; peak fan-out is 20k posts times 150 active followers, about 3M adds a second."
 
 ### Step 2 · DD2 Celebrities: pull, don't push
 
@@ -125,7 +125,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a fixed \~100k threshold recomputed daily because 100k adds is < 1 s of worker time and with the \~3-day overlap a flip only shifts where posts come from. Flipping live off follower_count with hysteresis also works; I'd switch if accounts went viral within hours and their followers saw minutes of fan-out lag.
 
-**In the interview:** "Accounts over \~100k followers, flagged by a daily job, aren't fanned out. At read time I query who I follow and merge those celebrities' last \~50 posts from a small cache into my feed."
+**In the interview:** "Accounts with more than about 100k followers aren't fanned out. Follower counts come from the follows change stream, and a daily job sets is_celebrity and publishes the celebrity ids as a file every Feed instance and worker loads. The Post service keeps each celebrity's newest 50 post ids in a recent-posts set. At read time I query my followee ids and merge my celebrities' sets into my feed by score. On demotion an id stays in the file about 3 days, so workers push and Feed still pulls, and the merge dedups, so no posts drop out. I chose a fixed threshold recomputed daily over flipping live with hysteresis because a flip only shifts where posts come from; I'd switch if accounts went viral within hours. Here I'd do the math: 100M adds per post is minutes of lag, while 500k celebrities times 50 ids at 30 bytes is only about 750 MB."
 
 ### Step 3 · DD3 Viral posts and hot keys
 
@@ -147,7 +147,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a few-second in-process cache because it spreads one key over hundreds of servers, adds no Redis machinery, and seconds of staleness fit the 1-min target. Replicating hot keys to N Redis keys also works and is better when servers are few or memory-tight; I'd switch if per-instance hit rates dropped and one shard still ran hot.
 
-**In the interview:** "Every Post service instance keeps hot posts in memory for a few seconds and coalesces misses, so one viral post costs each server one fetch every few seconds instead of melting one Redis shard."
+**In the interview:** "Hydration reads the Post cache first with one MGET of about 30 ids; misses go to Posts DB in one batch and are written back with a 3 day TTL; the hit rate is over 95%. For hot keys, each Post service instance keeps an in-process cache of post bodies and celebrity sets for a few seconds, and single-flight makes concurrent misses wait for one fetch, so a viral post costs each server one Redis read every few seconds. Edits and deletes write Posts DB, then delete the cache key, and again a second later, so a miss in flight can't write back the old body. I chose the in-process cache over replicating hot keys to N Redis keys because it spreads one key over hundreds of servers with no new machinery; I'd switch if servers were few. Here I'd do the math: 300k loads a second times 30 ids is 9M key reads, so I size by load, about 150 shards."
 
 ### Step 4 · DD4 Paging, unfollows, deletes, lost caches
 
@@ -168,4 +168,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose filtering at read time plus rebuild-by-pull because it is always correct whatever the cache holds, and needs no markers or replay. Keeping followee sets and feed states in Redis also works and saves the \~5 ms Query; I'd switch if Follows DB reads became a real cost at peak.
 
-**In the interview:** "A (created_at, post_id) cursor means new posts never shift pages; each page is filtered against my followee list and deleted flags, and a lost feed shard is simply rebuilt by pull on the next load."
+**In the interview:** "Paging uses a created_at and post_id cursor, so new posts at the top never shift a page. A page reads about 30 candidates older than the cursor, drops deleted posts and authors not in my followee list, and returns up to 20. Past the cached entries, Feed falls back to the old pull with the same cursor. The follows change stream also updates feeds: unfollow removes that author's entries, follow adds their newest 20 posts. Deletes only mark the post, and hydration drops it. If a feed shard is lost, the replica is promoted and fan-out rewinds a few seconds of Kafka; if both are lost, feeds rebuild by pull on the next load, rate-limited. I chose read-time filtering plus rebuild over keeping followee sets in Redis because it's correct whatever the cache holds; I'd switch if the Query became a real cost. Here I'd do the math: 200 cached entries at 20 a page is about 10 pages, so only deep scrolls pay for the pull."

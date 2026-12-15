@@ -109,7 +109,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a Redis route table plus direct RPC because it's one batched lookup per message and needs no new system. Pub/sub (each gateway subscribes for its users) is better when many services push to users; I'd switch if presence and typing needed the same fan-out.
 
-**In the interview:** "Gateways only hold sockets; a stateless Chat service does the work. Gateways record device → gateway in Redis, so delivery is one lookup plus one RPC per gateway; anything missed is caught by sync."
+**In the interview:** "I split the chat servers into WebSocket gateways that only hold sockets and a stateless Chat service that does the work. On connect a gateway records in Redis which gateway holds that device; on disconnect it compare-and-deletes, so a fast reconnect isn't wiped. To deliver, Chat service stores the message, acks, reads the recipients' routes in one batch and sends one RPC per gateway. A route to a dead gateway, whose 10 second liveness key expired, is skipped and that device catches up at its next sync. If a gateway dies, its devices reconnect with jittered backoff over about 30 seconds and sync. I chose a Redis route table over pub/sub because it's one batched lookup and no new system; I'd switch if presence and typing needed the same fan-out. Here I'd do the math: 250M sockets at about 200k per gateway, about 20 KB each, is 1,250 gateways, so I run about 2,000; route reads peak near 6M a second on about 100 Redis shards."
 
 ### Step 2 · DD2 Ordering: per-conversation seq, dedup
 
@@ -132,7 +132,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a gap-free seq per conversation because order only matters inside a conversation and sync becomes one range read. Snowflake-style time ids avoid the read-before-write and suit channels with thousands of messages/s; I'd switch if write conflicts appeared.
 
-**In the interview:** "Each conversation has a head seq; one conditional write in its partition stores the message, its client_msg_id and the new head. Resends dedup on client_msg_id and devices dedup on seq: at least once delivered, exactly once on screen."
+**In the interview:** "Order only matters inside a conversation, so each one has a gap-free seq instead of timestamps. Chat service reads the head and makes one conditional write in that partition: the message at head plus one, a dedup row for the client_msg_id, and the new head, only if the head is unchanged and no dedup row exists. The client resends until acked, so if Chat service dies after the write but before the ack, the resend hits the dedup row and gets the original seq. Delivery is at least once, and devices insert by conversation and seq, so a repeat is a no-op. I chose this over Snowflake-style time ids because sync becomes one range read; I'd switch if write conflicts appeared. Here I'd do the math: 1.5M writes a second at peak, one 3-item write each, but a busy group sends at most 10 a second, so conflicts are rare."
 
 ### Step 3 · DD3 Offline + multi-device: cursor sync, push
 
@@ -155,7 +155,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose device-held cursors against cached heads because it needs no per-device server state or extra write per delivery. A per-device inbox of pending ids is better for thin clients without local storage; I'd switch if most sessions were storage-less web.
 
-**In the interview:** "On connect each device sends its per-conversation cursors; I compare them with heads cached in Redis and return only what's newer. Offline devices get an APNs/FCM push, but push is a hint; sync guarantees delivery."
+**In the interview:** "Each device keeps a cursor per conversation. After each commit, before the ack, Chat service raises the conversation's head in Redis with a max-only update; if that fails, there's no ack, the client resends and the dedup path raises it. On connect the gateway registers the route first, then the device sends its cursors; Chat service reads the user's member rows, fetches the heads in one MGET, and returns messages newer than each cursor, 50 per page. Every device of the user gets each message, the sender's other devices too. Devices with no live socket get an APNs or FCM push, but push is only a hint; sync guarantees delivery. I chose device-held cursors over a per-device inbox because it needs no per-device state on the server; I'd switch for storage-less web clients. Here I'd do the math: about 150k syncs a second at peak times 50 conversations is 7.5M pipelined head reads a second, plus about 2M pushes a second before collapsing."
 
 ### Step 4 · DD4 Groups: fan-out per gateway, receipt cursors
 
@@ -178,4 +178,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose one stored copy plus a route lookup per member because groups cap at 500 and most deliveries go to live sockets. Pub/sub per group (gateways subscribe for their members) is better for channels with tens of thousands of members; I'd switch if the cap rose past a few thousand.
 
-**In the interview:** "A group message is stored once; I look up members' routes and send one batch per gateway. Receipts are per-member cursors, 'read up to N', so 500 readers cost 500 tiny writes, and big groups show coalesced counts."
+**In the interview:** "A group message is stored once, never copied per member. Member lists are cached by member_version from the head row read on every send, so a removed member is never sent to. Chat service does one MGET of members' routes, groups them by gateway and sends the RPCs in parallel. Receipts are per-member cursors, read up to N, batched per member for 2 seconds, so one write covers every older message. Groups up to 32 forward receipts live; bigger ones send each sender a coalesced count every 2 seconds. If an instance dies, up to 2 seconds of receipts are lost, but cursors are cumulative, so the next one covers them. I chose one stored copy plus route lookups over pub/sub per group because groups cap at 500; I'd switch past a few thousand members. Here I'd do the math: a busy 500-member group at one message a second is about 250 socket sends and at most 250 cursor writes a second."

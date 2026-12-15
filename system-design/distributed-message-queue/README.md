@@ -102,7 +102,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose segments on local disk plus the page cache because sequential I/O and sendfile run at disk and network speed and add nothing. Tiered storage (old segments in S3) is better when retention is long or brokers must be replaced fast; I'd switch past \~2 weeks of retention.
 
-**In the interview:** "Each partition is an append-only log of 1 GB segments with a sparse offset index. Producers batch and compress, the broker writes batches unchanged to the page cache, and consumers are served from it with sendfile."
+**In the interview:** "Each partition is a directory of 1 GB segment files; only the newest is appended to, with a sparse offset index for lookups. Producers wait up to 5 ms, batch per broker and compress, and the broker appends the batch unchanged, so the same bytes go to disk, followers and consumers. Writes land in the page cache with no fsync per message; durability comes from replicas. Tail reads go out with sendfile, zero copy. I chose local disk plus page cache because sequential I/O runs at disk and network speed; I'd move old segments to S3 past about 2 weeks of retention. A crashed broker truncates at the last batch with a valid CRC and refetches the rest from the leader. Here I'd do the math: 18 PB needs about 200 brokers; 30 GB/s of writes with replicas is 150 MB/s each, and 200 GB of page cache holds the last 22 minutes, so tail reads hit memory."
 
 ### Step 2 · DD2 Replication: leader, followers, ISR, controller
 
@@ -126,7 +126,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose leader-follower with ISR because the ack waits only for in-sync replicas (a slow follower is dropped, not waited on) and one controller runs every election. Raft per partition is better when no central controller is wanted; I'd switch if controller failover became the bottleneck.
 
-**In the interview:** "Each partition has 3 replicas in 3 zones; followers fetch from the leader. I ack once the in-sync set has the batch, expose only the high-watermark, and a Raft controller elects a new leader from the ISR."
+**In the interview:** "Each partition has 3 replicas in 3 zones: the leader takes reads and writes, and followers fetch from it like consumers. With acks=all and a minimum of 2 in sync, the leader acks once every in-sync replica has the batch, and refuses writes below 2; consumers read only up to the high-watermark. When a leader is lost, after about 10 seconds without heartbeats the controller picks a new one from the in-sync set and bumps the leader epoch, and replicas truncate to the new leader's log. If every in-sync replica is gone, the partition waits offline rather than lose data. Losing a zone shrinks the set to 2; writes continue. I chose an in-sync set because a slow follower is dropped, not waited on; I'd use Raft per partition if controller failover became the bottleneck. Here I'd do the math: replication adds 20 GB/s, and 20k partitions times 3 is 60k replicas, about 300 per broker, with leaders spread evenly."
 
 ### Step 3 · DD3 Consumer groups: offsets topic, rebalancing
 
@@ -150,7 +150,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a compacted offsets topic because it reuses the log, replication and elections we already have. Storing offsets in the consumer's own database is better when results go there: one transaction makes them effectively exactly-once; I'd do that for consumers writing to a DB.
 
-**In the interview:** "A broker coordinates each group, giving each partition to one member. Consumers commit offsets after processing into a compacted, replicated topic; on a crash the partition moves and resumes from the last commit."
+**In the interview:** "A broker coordinates each group: the leader of one partition of the internal offsets topic, picked by hashing the group id mod 50. The coordinator gives each partition to exactly one member, so order holds. Rebalances are incremental, so only moved partitions pause. Consumers commit the next offset after processing, every 5 seconds, so delivery is at least once. Offsets go to a compacted, replicated topic because it reuses the log, replication and elections we already have; I'd keep offsets in the consumer's own database when results go there, since one transaction makes them effectively exactly once. If a consumer dies, after the 45-second session timeout its partitions move and the new owner resumes from the last commit, reprocessing up to 5 seconds of messages. Here I'd do the math: about 100k group-partition pairs committing every 5 seconds is 20k tiny writes a second, too many for the controller but easy across 50 log leaders."
 
 ### Step 4 · DD4 Idempotent producers, retention, compaction
 
@@ -174,4 +174,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose broker-side sequence numbers because they cost a few bytes per batch and need no extra store. Consumer dedup by business key is better when the application resends; I'd add it for payments-like consumers.
 
-**In the interview:** "Each producer gets an id and numbers its batches per partition; the leader acks repeats without appending. Retention deletes whole segments past 7 days; keyed topics are compacted to the latest value."
+**In the interview:** "Each producer gets an id and epoch, and every batch carries a sequence number per partition. The leader keeps the last 5 sequences per producer and partition: a repeat is acked without appending, and a gap is rejected, so retries never duplicate or reorder. A new leader rebuilds that state from the log. I chose broker-side sequences because they cost a few bytes per batch and need no extra store. A restarted producer gets a new id, so a resend after restart can duplicate; consumers like payments dedup by business key. Retention works on whole segments: they roll at 1 GB or 1 hour, and one is unlinked once its newest message is over 7 days old. A size cap is only a safety valve that pages on-call. Keyed topics are compacted to the latest value per key. Here I'd do the math: 150 MB/s per broker is about 13 TB a day, so it holds 90 TB and deletes about 540 GB an hour, as cheap unlinks."

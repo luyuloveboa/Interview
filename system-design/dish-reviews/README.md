@@ -94,7 +94,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose vote rows in Postgres as the truth with counts folded in once a second, because the one-vote rule already needs a row per vote and a recount is always possible. INCR in Redis is faster and fine for likes nobody pays for, but failover or eviction loses counts; I'd switch only past \~100k votes/s.
 
-**In the interview:** "A vote is a unique row plus a delta row in one transaction; an aggregator folds deltas into the counts once a second, so counts are exact, a hot row is written once a second and Redis is only a cache."
+**In the interview:** "A vote is one transaction: lock or insert the vote row on review and user, update it, and add a delta row with new minus old. The same vote again writes nothing, so a retry is harmless, and the row lock serializes two devices. Once a second per shard, an aggregator reads up to 10k deltas, sums them per review, updates up, down and score, and deletes those deltas in the same transaction, so each vote counts exactly once and a hot review's row is written once a second. Redis only caches counts, written set-if-newer on a version, so a stale read can't overwrite a newer count. I chose this over INCR in Redis because failover or eviction loses counts, and we need the vote rows anyway; I'd switch only past 100k votes a second. Here I'd do the math: peak 6k votes a second is about 15 to 20k writes a second over 16 shards, about 1k each."
 
 ### Step 2 · DD2 Sort by top or newest while scores move
 
@@ -119,7 +119,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a ranked snapshot per list because it gives stable pages for one query per list per 5 minutes. A Redis sorted set updated on every vote reacts within seconds, but it still reshuffles between pages and must be rebuilt after eviction; I'd add it only for a "trending now" tab where order must change within seconds.
 
-**In the interview:** "Newest uses a (created_at, id) cursor; top reads from a ranked snapshot of the top 1,000 ids rebuilt every 5 minutes, and the cursor holds snapshot id and position, so a scroll never repeats or skips."
+**In the interview:** "Newest uses a keyset cursor on created_at and review_id; new reviews only arrive at the top, so pages never repeat or skip. Top is harder: a keyset on score skips a review that climbs past the cursor. So the first top request reads the top 1,000 ids from a replica into a Redis list, a snapshot rebuilt every 5 minutes and kept 15. The cursor is snapshot id plus position, so a whole scroll comes from one order, with live counts on each card. If the snapshot is evicted, or the scroll passes 15 minutes or position 1,000, it falls back to keyset on score and the client drops ids it already showed. I chose this over a sorted set updated on every vote because that still reshuffles between pages; I'd add one only for a trending tab. Here I'd do the math: about 200k lists viewed per 5 minutes is about 670 rebuilds a second and about 1.6 GB in Redis."
 
 ### Step 3 · DD3 Hot restaurants and hot reviews
 
@@ -144,4 +144,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose sharding votes by voter because it spreads every hot review evenly with no hot-key detection, at the cost of cross-shard batches. Moving a hot restaurant to its own shard is simpler, but one viral review still lands on one primary; I'd do that only if spikes stayed under \~2k votes/s per restaurant.
 
-**In the interview:** "Votes are sharded by voter so a viral review spreads over every shard, each shard sends one deduplicated batch per second, and API servers cache first pages for a second."
+**In the interview:** "I shard votes by voter, so the one-vote rule stays a local unique key and a viral review's votes spread over 16 shards. Every second each vote shard sends each review shard one stored batch with a batch_seq, resending it until acked; the review shard applies it only if batch_seq is above last_applied_seq for that vote shard. That's exactly once with no distributed transaction; a review row takes at most 16 updates a second. API servers cache first pages for one second, and a rebuild takes a SET NX lock, so an evicted hot key costs one query. Giving a hot restaurant its own shard is simpler, but one viral review would still hit one primary; I'd do that only below about 2k votes a second. Here I'd do the math: 5k votes a second over 16 shards is about 310 votes, 940 writes, per shard, not 15k on one, and 200 API servers send at most 200 Redis reads a second for the hot key, not 50k."

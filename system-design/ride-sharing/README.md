@@ -104,7 +104,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose H3 cells as sorted sets in Redis because writes are O(log n) on small keys spread over many shards, stale drivers drop out by score, and data rebuilds every 4 s. Redis GEO with one key per city is simpler and fine for small markets; I'd use it if every city fit one shard.
 
-**In the interview:** "Drivers stream GPS every 4 s; I keep only the latest point in Redis: a hash per driver and a sorted set per H3 cell scored by time. Nearby search reads 7 cells and skips stale drivers."
+**In the interview:** "I keep only each driver's latest point, in Redis. Each update writes a hash per driver with a 30-second TTL and, only while the driver is free, adds them to a sorted set for their H3 resolution 8 cell, scored by time. Nearby search reads the pickup cell and its ring, 7 cells or about 1.2 km, widening to 19 if needed. Reads first trim entries older than 10 seconds, so stale drivers drop out. If a Redis primary dies, the replica takes over and anything lost is rewritten within 4 seconds, so no persistence. I chose cells over Redis GEO per city because writes spread over many shards; GEO is fine if every city fits one shard. Here I'd do the math: 5M drivers every 4 seconds is 1.25M updates, about 2.5M write commands plus 500k rider polls, so 3M a second at 150k per shard, about 20 primaries and 1 GB."
 
 ### Step 2 · DD2 Matching: one offer at a time, conditional accept
 
@@ -127,7 +127,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose one offer at a time with conditional UPDATEs because the database picks the single winner, it's durable, and drivers aren't spammed. Offering 2–3 drivers at once with the same accept UPDATE is better when acceptance is low; I'd switch if median time to accept passed \~30 s.
 
-**In the interview:** "Dispatch offers one driver at a time for 10 s. Offer and accept are conditional UPDATEs on the ride and driver rows in one transaction, so exactly one driver wins and no driver holds two rides."
+**In the interview:** "I offer one driver at a time, for 10 seconds, so drivers aren't spammed, and the database picks the winner. The offer is a conditional UPDATE on the driver row, only if they have no ride and no live offer, plus one on the ride row, in one transaction; zero rows means roll back and try the next driver. Accept sets the ride to accepted only if it's still matching, offered to this driver and not expired, and sets the driver's current ride in the same transaction: one row means confirmed, zero means 'offer expired'. Rider cancel is the same kind of update, so cancel and accept can't both win. If a Dispatch instance dies, another claims its rides when their 15-second lease expires. I'd offer two or three drivers at once if median time to accept passed 30 seconds. Here I'd do the math: 1k requests a second at peak, about two offers and one accept each, is 3k transactions a second plus 3k lease renewals, fine for Postgres."
 
 ### Step 3 · DD3 Peaks: surge per cell, batches, airport queues
 
@@ -152,7 +152,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a 30 s loop and short batches only in hot cells because they reuse Dispatch and Redis and keep normal matching instant. A streaming job (Flink) is better when pricing uses many signals or ML forecasts; I'd switch if prices had to react in under 10 s.
 
-**In the interview:** "Every 30 s Dispatch compares requests and free drivers per H3 cell and writes a capped multiplier to Redis; quotes are signed with it. Hot cells match in 1 s batches; airports use a FIFO driver queue."
+**In the interview:** "Each new request increments a demand counter for its resolution 7 cell, and supply is the count of free drivers seen in the last 10 seconds across its 7 smaller cells. Every 30 seconds one Dispatch loop per city, holding a Redis lease, maps demand over supply to a smoothed multiplier from 1.0 to 3.0 with a 2-minute TTL. The quote is a signed token, so the rider pays what they saw. In hot cells, requests are held about a second and matched as a batch by ETA, so 20 riders don't chase the same driver, and the first offer still goes out under 2 seconds. If the surge owner dies, its lease moves within 30 seconds, and multipliers expire to 1.0 after 2 minutes. A 30-second loop reuses Dispatch and Redis; I'd move to Flink if prices had to react in under 10 seconds. Here I'd do the math: a big city has about 200 res-7 cells, so about 7 surge writes a second."
 
 ### Step 4 · DD4 Trip durability, payments, recovery
 
@@ -176,4 +176,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose conditional updates plus an outbox in Postgres because \~12k writes/s fit, steps must commit with the driver row, and the outbox makes the charge happen once. A workflow engine (Temporal) is better when trips gain many long steps (tolls, splits, disputes); I'd switch then.
 
-**In the interview:** "The ride row is the state machine: each step is a conditional UPDATE plus an event row. Completion and a payment outbox row commit together, and a retry loop charges with key ride_id, so nothing is charged twice."
+**In the interview:** "The ride row is the state machine: requested, matching, accepted, arrived, in trip, completed. Each step is an UPDATE conditioned on the expected status, plus a ride_event row in the same transaction. Phones send each step with a client_event_id, so a retry returns the current state. Completion and a payment outbox row commit together, and a loop charges with ride_id as the idempotency key until Payments confirms, so it's charged once even if Payments is down. Ride DB is sharded by city, and a driver moves cities only when free, so steps never cross shards. A dead primary fails over to its sync standby in about 30 seconds, losing no committed step. I chose this over a workflow engine like Temporal because 12k writes a second fit and each step commits with the driver row; I'd switch when trips gain tolls, splits or disputes. Here I'd do the math: 1k rides a second at about 6 steps, plus offers and leases, is about 12k writes a second."

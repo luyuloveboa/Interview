@@ -92,7 +92,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose "write the row, then send" plus a sweeper over a sparse index because the crash window is tiny and the sweeper reads only unfinished rows. A change stream from the URL DB into the frontier is better when every URL must be queued within seconds; I'd switch if stuck rows were common.
 
-**In the interview:** "The URL table is the source of truth: a URL gets a row before it's queued, every step is an idempotent status move, and a sweeper over an index of unfinished rows re-sends anything stuck, so a crash costs only time."
+**In the interview:** "The URL table is the source of truth. Every URL first gets a row by a conditional put on url_hash, and whoever wins sends it to the SQS frontier and marks it sent. A crawler fetches, stores the raw HTML in S3, marks the row fetched, then deletes the message, so a crash makes it reappear. The S3 write feeds a parse queue for separate parser workers, since fetch is I/O-bound and parse is CPU-bound. A failed fetch is re-sent after 30 seconds, 2 minutes, then 10. A sweeper reads a sparse index of unfinished rows and re-sends anything stuck over an hour. I chose write-then-send plus a sweeper over a change stream because the crash window is tiny; I'd switch if stuck rows were common. Here I'd do the math: 50B URLs at about 300 bytes is 15 TB, and a full scan costs about $500 and hours, so the sweeper reads only the unfinished index."
 
 ### Step 2 · DD2 Politeness: a host-aware frontier
 
@@ -113,7 +113,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose limits per hostname because it is one key per host and matches robots.txt and crawl-delay. Adding a per-IP limit also works and is better when thousands of subdomains share one server (shared hosting, blog farms); I'd switch if sites behind one IP started answering 429.
 
-**In the interview:** "The frontier keeps a queue per host and a sorted set of hosts by next allowed time, so politeness is the scheduling rule itself: a crawler only ever leases a URL from a host that is due."
+**In the interview:** "The frontier becomes host-aware in Redis: each host has a short queue, and a sorted set orders hosts by next allowed time. A crawler leases a URL only from a host whose time has come, and each fetch pushes that time out by 1 second, the crawl-delay, or longer after a 429 or 503. So politeness is the scheduling rule itself. A host's first lease is its robots.txt, cached about a day; disallowed URLs are skipped, and if robots.txt returns a 5xx the host waits with backoff. Overflow beyond about 100 URLs is parked in the table and refilled by the sweeper. If a Redis shard is lost, its hosts pause until the sweeper refills them. I limit per hostname because it matches robots.txt; I'd add a per-IP limit if sites behind one IP answered 429. Here I'd do the math: 23k pages a second at 1 per host means at least 23k hosts in flight, and host queues take about 200 GB across 64 Redis shards."
 
 ### Step 3 · DD3 Skip duplicates and crawler traps
 
@@ -134,7 +134,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a Bloom filter in front of conditional puts because it answers \~1M checks/s from memory and only new URLs reach DynamoDB. Checking DynamoDB alone also works and is better at small scale (≤ \~50k checks/s) with no false positives; I'd switch if missing \~0.1% of new pages mattered. Content rows with pending → stored and a \~15 min takeover close the dangling-pointer window; I'd add them if text were read per URL mid-crawl.
 
-**In the interview:** "Links are normalized, a Bloom filter in Redis drops the ones probably seen, and a conditional put on url_hash is the real check; text is deduped by content hash, and depth and per-host caps stop traps."
+**In the interview:** "The parser first normalizes links: lowercase host, drop fragments and tracking parameters, sort the query. Then a Bloom filter in the same Redis drops links probably seen, and only new ones reach DynamoDB, where the conditional put on url_hash stays the real check. I chose the Bloom filter because it answers from memory; checking DynamoDB alone is better at small scale with no false positives, and I'd switch if missing 0.1% of new pages mattered. A lost filter is rebuilt from the URL DB while the conditional put still blocks duplicates. For text, a conditional put on content_hash makes the first URL the owner and the only writer of the text. Traps stop at depth about 20, a max URL length, a page cap per host and dropping repeated path segments. Here I'd do the math: 50 links times 23k pages a second is about 1M checks a second, and 50B URLs at 0.1% false positives is about a 90 GB filter, sharded."
 
 ### Step 4 · DD4 Scale: 10B pages in 5 days
 
@@ -155,4 +155,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose parsers writing large files directly because it removes a whole batch job and training reads big files anyway. Small per-page objects plus an hourly compaction job also works and is better when text must be readable within seconds; I'd switch if losing a parser's \~15 min buffer (re-parsed from raw HTML) got too costly.
 
-**In the interview:** "At 1 request/s per host I need 23k hosts in flight, so breadth is the point; \~100 async crawler machines and \~1,200 parser cores do it, and parsers write 100 MB JSONL files straight to S3."
+**In the interview:** "At 1 request a second per host, 23k pages a second needs at least 23k hosts in flight, so the goal relies on breadth, and very large sites get a page cap. Crawlers are async with a local caching DNS resolver, fetch only text/html and cut bodies at about 2 MB. Parsers buffer text and write 100 MB JSONL files straight to S3. I chose that over small objects plus an hourly compaction job because it removes a batch job and training reads big files anyway; I'd switch if text had to be readable within seconds. A crashed parser loses its 15-minute buffer, but its rows stay fetched and the sweeper re-parses them. Here I'd do the math: 500 async fetches at about 1 second each is 500 pages a second per machine, so about 50 machines, 100 with headroom; 50 ms of parsing a page is about 1,200 cores."

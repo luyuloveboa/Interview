@@ -106,7 +106,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose IVF-PQ with SSD re-ranking because it needs \~30× less RAM, scan cost is predictable and segments are easy to rebuild. HNSW in RAM also works and is better for small collections (< \~50M vectors) or p99 < 10 ms; I'd offer it if a tier needed that.
 
-**In the interview:** "40 TB of floats won't fit in RAM, so I keep 128-byte PQ codes in memory, probe \~64 IVF lists, and re-rank the top 200 with full vectors from NVMe: \~1.4 TB of RAM instead of \~41."
+**In the interview:** "40 TB of float vectors won't fit in RAM, so I store each shard as IVF-PQ. K-means gives about 16k centroids per 50M vectors, and product quantization cuts each 1024-dim vector to 128 bytes, 32 times smaller. A query compares against the centroids, scans the nearest 64 lists with lookup tables, keeps the best 200, and re-ranks those with full vectors from local NVMe. I chose this over HNSW in RAM because it needs about 30 times less memory and segments are easy to rebuild; HNSW is better for collections under about 50M or a p99 under 10 ms. Recall drifts as new data moves away from the centroids, so compaction retrains them, and a weekly job replays sampled queries against exact search and tunes lists probed and re-rank depth. A slow SSD means re-ranking fewer. Here I'd do the math: 10B times 136 bytes of code and id is about 1.4 TB of RAM per copy, versus about 41 TB for HNSW."
 
 ### Step 2 · DD2 Scale: shards, scatter-gather, replicas from a log
 
@@ -129,7 +129,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a Kafka partition per shard because replicas stay identical without our own replication protocol and the offset gives read-your-writes. Primary-backup replication inside the Index nodes also works and avoids Kafka, better at small scale; I'd switch if running Kafka cost more than it saved.
 
-**In the interview:** "I put ≤ 50M vectors per shard, write every change to that shard's Kafka partition, which all 3 replicas consume, and scatter queries to one replica per shard, hedging slow ones and merging the top k."
+**In the interview:** "I split the index into shards of at most 50M vectors: small collections share a shard, big ones are split by hash of id. The Router appends every upsert and delete to that shard's Kafka partition and returns the offset, and 3 replicas in 3 zones consume it, so they apply the same writes in the same order. I chose a Kafka partition per shard because replicas stay identical without our own replication protocol, and the offset gives read-your-writes; primary-backup inside the index nodes avoids Kafka and is better at small scale. A query goes to one replica per shard and the Router merges the top k; no answer by about 15 ms sends a hedge to another replica, and past the deadline I return flagged partial results. A dead replica's replacement loads segments and replays the log from the manifest offset. Here I'd do the math: 10B over 50M is 200 shards; a 256 GB node holds about 20, so 10 nodes per copy, 30 with 3 replicas."
 
 ### Step 3 · DD3 Fresh writes and deletes: segments, tombstones
 
@@ -154,7 +154,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a small mutable HNSW plus immutable IVF-PQ segments because writes stay cheap, sealed segments never change and recovery is a download. Updating one HNSW in place also works and is better for small collections with few deletes; I'd use it if seals and compactions cost too much CPU.
 
-**In the interview:** "New writes go into a small in-memory HNSW, searchable within a second; one replica seals it into IVF-PQ in S3 every \~10 minutes. Deletes are tombstone bitmaps, and compaction drops dead rows and retrains centroids."
+**In the interview:** "IVF-PQ needs trained centroids, so new writes can't go into it directly. Each replica inserts consumed writes into a small in-memory HNSW, searched next to the sealed segments, so a write is visible in about a second. Every 10 minutes one replica holding a lease seals it into IVF-PQ in S3 and writes a manifest with the log offset. A delete is a tombstone that sets a delete bit through each segment's id to row map. On a manifest swap, replicas drop mutable rows at or below its offset and re-apply newer tombstones, so no deleted row comes back. I chose this over one HNSW updated in place because sealed segments never change; in place is better for small collections with few deletes. If the sealer dies mid-build, the lease moves and the seal is redone from the log. Here I'd do the math: 50k writes a second over 200 shards is 250 per shard, so 10 minutes is about 0.6 GB per shard."
 
 ### Step 4 · DD4 Filtered search and multi-tenancy
 
@@ -179,4 +179,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose bitmaps applied during the scan with an exact fallback because results always reach k and no separate index is needed. Post-filtering with over-fetch also works and is better when filters keep most rows; I'd switch if nearly all filters matched > 50% of rows.
 
-**In the interview:** "Each segment keeps metadata bitmaps; I apply the filter during the IVF scan and fall back to an exact scan when it keeps < 1%. Small tenants share shards behind a forced collection filter; big ones get their own partitions."
+**In the interview:** "A filter like lang equals de and year at least 2024 may keep 0.1 percent of a shard, so post-filtering the top 200 returns nothing. Each segment keeps an inverted index from value to roaring bitmap; the filter becomes one bitmap, ANDed with the delete bitmap, and the IVF scan skips rows whose bit is 0 and probes more lists until it has 200 candidates. Under about 1 percent I skip IVF, scan the matching codes exactly and re-rank, so I return k whenever k exist. Post-filtering with over-fetch is better only if nearly all filters match over half the rows. For tenants, the Router always adds the collection filter from the API key; past 5M vectors a collection gets its own segments, past 50M its own shards. Per-tenant quotas return 429, and the largest tenants get dedicated nodes. Here I'd do the math: a 50M-row bitmap is about 6 MB, and an exact scan of 500k codes is 64 MB, about 12 ms on one core."

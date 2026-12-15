@@ -100,7 +100,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a VM crashes or hangs → the agent kills it; the call returns an error and the session is marked gone
 
-**In the interview:** "Containers share the host kernel, so for hostile code I give every session its own Firecracker microVM under a jailer, no NIC by default, talking to the agent over vsock."
+**In the interview:** "All code is untrusted, and a container boundary is just the shared Linux kernel. So every session gets its own Firecracker microVM with its own guest kernel; the host exposes only a few virtual devices, so an escape needs a hypervisor or KVM bug. The VM process runs under a jailer, so even a Firecracker bug lands in an empty jail. Inside, the interpreter runs unprivileged on a read-only root. There's no NIC by default; egress sessions only route to the egress proxy, and the host agent talks to the guest over vsock, never the network. I chose Firecracker over gVisor because it gives VM isolation at near-container speed; I'd switch to gVisor if we had to run on cloud instances without nested virtualization. If a VM crashes or hangs, the agent kills it, the call errors and the session is marked gone. Here I'd do the math: about 125 ms boot and 5 MB overhead, so 100k sessions cost only about 500 GB of overhead."
 
 ### Step 2 · DD2 Fast start: warm pool and snapshots
 
@@ -123,7 +123,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a host's pool runs dry → restore on demand (slower start); placement (DD3) prefers hosts with warm VMs
 
-**In the interview:** "The slow part is starting Python and imports, so I snapshot a warmed-up VM per image and size and restore it in \~30 ms, with a small warm pool per host for bursts."
+**In the interview:** "Booting a VM is not the slow part; starting Python and importing libraries takes 1 to 3 seconds. So for each image and size class I boot once, start the interpreter, import common packages and take a Firecracker memory snapshot, which restores in 20 to 50 ms. Each host also keeps a few restored VMs waiting per popular key; a new session claims one in about 10 ms. The catch is that clones must differ, so on the VM generation id change the guest reseeds its random generators and fixes the clock before user code runs. I chose snapshots plus a small pool over a big pool of booted VMs because a snapshot skips interpreter start and imports; I'd grow the pool if restore p95 passed 100 ms. If a pool runs dry, I restore on demand. Here I'd do the math: 300 starts a second over 200 hosts is 1.5 a second each, so 30 seconds of buffer is about 45 warm VMs per host."
 
 ### Step 3 · DD3 Sessions: sticky routing and placement
 
@@ -147,7 +147,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** host lost → its sessions return "session lost". Postgres failover (\~30 s) → clients retry with the same exec_id; the standby has every row. Standby lost → execs pause until it's swapped
 
-**In the interview:** "Session → host never changes, so API servers cache the route; placement picks the less loaded of two random warm hosts. Each exec_id gets a synchronously replicated row with a lease, so retries never run code twice."
+**In the interview:** "A session's route to its host and VM never changes, so API servers just cache it. On create, placement picks two random hosts with a warm VM for that key and takes the less loaded. For retries, I insert the session and exec_id row with ON CONFLICT DO NOTHING before running, synchronously replicated, so a repeat returns the first result or status. The agent renews a lease every 10 seconds; a sweeper takes expired rows and asks the guest whether it finished, is running or never started, and writes unknown if it can't tell. I chose placement inside the API plus Postgres over a separate scheduler because hosts are few and routes are immutable; I'd add a scheduler past 1k hosts or for GPUs. A Postgres failover is about 30 seconds, and clients retry with the same exec_id. Here I'd do the math: 5k execs at 2 seconds is 10k vCPUs, but 100k sessions at up to 1 GB is 100 TB, so memory sets about 200 hosts."
 
 ### Step 4 · DD4 Abuse and noisy neighbors
 
@@ -169,4 +169,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a host behaves oddly (unexpected processes, integrity check fails) → drain it, keep it for forensics, replace it
 
-**In the interview:** "I layer limits: timeouts and output caps per exec, fixed memory and disk per VM, CPU quotas and core scheduling per host, quotas per tenant, and an allowlisting egress proxy."
+**In the interview:** "Some code is hostile or careless, so I put fixed limits at every layer, each catching what the one inside missed. Per exec, a timeout, default 30 seconds, interrupts the code and keeps the session; if it won't stop, the interpreter restarts and the caller is told memory is lost. Output is capped at 64 KB inline, the rest to S3. Per VM, memory, disk and process count are fixed. Per host, cgroup CPU quotas, and core scheduling keeps tenants off sibling hyperthreads. Per tenant, max concurrent sessions and CPU-seconds a day, small for new or free tenants, with no egress. Egress goes only through the proxy with allowlists and logging; mining or scanning kills the session and flags the tenant. I chose shared hosts with layered limits over dedicated hosts per tenant; I'd add dedicated hosts if side-channel risk or a contract required it. Here I'd do the math: 100k sessions over 200 hosts is about 500 VMs per host, so per-VM limits really matter."

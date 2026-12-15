@@ -108,7 +108,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a regional copy plus a pipelined peer tree because it reuses node NICs and NVMe, adds no service, and cuts bucket reads \~16×. A regional cache cluster or P2P system (e.g. Dragonfly) is better when many versions churn daily; I'd switch if peer serving hurt inference latency.
 
-**In the interview:** "I copy weights once per region, then seed nodes read the bucket and everyone else streams shards from a parent in a pipelined tree, verifying sha256 per shard. 1 TB reaches 500 nodes in \~4 minutes."
+**In the interview:** "At registration I split the weights into about 2 GB shards with a sha256 manifest and copy them once to a bucket in each region. Per region, about 32 seed nodes read the bucket, and every other node streams shards from a parent's NVMe in a binary tree, pipelined. A shard counts only after its checksum matches, and only fully staged versions load. Pulls run while the node still serves, and NVMe keeps both versions, so rollback needs no download. If a parent dies, the child takes the remaining shards from the bucket. I chose this over a P2P system like Dragonfly because it adds no service; I'd switch if versions churned daily. Here I'd do the math: all 500 nodes straight from the bucket is 500 TB at 160 GB a second, about 52 minutes; with the tree, a parent's 8 GB a second upload feeds two children at about 4 each, so 1 TB takes about 4 minutes."
 
 ### Step 2 · DD2 Capacity during a rollout: in-place swaps, warmup
 
@@ -132,7 +132,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose in-place batches under a capacity floor because GPUs are the scarcest resource and weights are already on NVMe, so a swap is minutes. Blue/green with a full surge is better for small models or idle capacity and gives instant rollback; I'd use it when the model fits in spare nodes.
 
-**In the interview:** "I can't double 2,000 GPU nodes, so I swap replicas in place in batches, never dropping below forecast demand plus 5%, and only mark a replica ready after warmup and golden-prompt checks."
+**In the interview:** "We can't double 2,000 GPU nodes, so I swap replicas in place, in batches, under a capacity floor: forecast demand over per-replica throughput, plus 5 percent. A batch drains only if ready replicas minus the batch stay above the floor; big steps run off-peak, and the 1 percent canary uses existing headroom nodes. A swap stops new requests, lets streams finish for up to 5 minutes, then restarts the engine from local NVMe. A replica is ready only after warmup and golden prompts give the expected outputs. If a replica fails readiness it's retried on another node; over 5 percent failing pauses the rollout. I chose this over blue-green because GPUs are scarce; for small models with spare nodes, blue-green gives instant rollback. Here I'd do the math: a batch is 5 to 8 minutes: drain, 50 seconds to load 1 TB at 20 GB a second, then warmup; at 30 percent a batch, 50 to 100 percent is two batches, about 16 minutes."
 
 ### Step 3 · DD3 Traffic shifting: sticky per-version routing
 
@@ -157,7 +157,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose hashing plus a version hint kept by the chat backend because routers stay stateless and every router makes the same choice. A session table (Redis) is better when clients can't carry the hint; I'd add one if many callers sent no conversation id.
 
-**In the interview:** "Routers hash the conversation id into 10,000 buckets against a per-region split, and the chat backend carries the chosen version as a hint, so raising the weight moves only new conversations."
+**In the interview:** "The controller pushes a split per model and region, in basis points. For a new conversation the router hashes the conversation id into 10,000 buckets and picks the new version if the bucket is below the weight, so raising the weight only moves buckets from old to new. The router returns the version in a header; the chat backend stores it and sends it back as a hint, so later turns stay on one version. Hints expire after 30 minutes idle, so the last drain can't stall. If the controller is unreachable, routers keep the last split and never default to the new version; on rollback they ignore hints for the bad version. I chose hashing plus a hint because routers stay stateless; I'd add a Redis session table if many callers sent no conversation id. Here I'd do the math: 20k requests a second over about 100 routers is about 200 each, and the cost is one hash per request, so routing adds nothing."
 
 ### Step 4 · DD4 Automated canary analysis and rollback
 
@@ -180,4 +180,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose fixed steps with canary-vs-control tests and hard thresholds because they're explainable, reuse existing metrics, and catch crashes and safety spikes within one step. A longer A/B test on quality (win rate, retention) is better for subtle changes; I'd add it as a gate if regressions slipped past canaries.
 
-**In the interview:** "Each step compares the new version against the old one in the same region and window; a hard breach like 2× errors or a safety spike rolls back automatically within \~a minute, a soft one pauses and pages."
+**In the interview:** "Before step one, the offline eval and safety report must pass. Then the controller compares canary against control at every step: control is old-version conversations started in the same region and window, since the canary only has new conversations. The 1 percent step runs in one region first, with at least 30 minutes and 90k requests. A hard breach, like errors above twice control, a crash loop or a safety spike, is checked continuously and rolls back on its own. A soft breach, like latency drift, pauses and pages. If metrics are missing I pause and never promote blind; if the controller crashes, another takes the lease from Postgres. I chose fixed steps and hard thresholds because they're explainable; for subtle quality changes I'd add a longer A/B gate. Here I'd do the math: 1 percent of 5k a second is 50 a second, 90k requests in 30 minutes; at 0.1 percent that's about 90 errors, so a doubling to 180 is about z of 9."

@@ -109,7 +109,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a due-time column and sparse index in Chat DB because each turn already writes that row, so the debounce is free. A delay queue (SQS) is better if other consumers need the events or polling becomes a hot spot.
 
-**In the interview:** "Each turn pushes the conversation's extract_due_at out 10 minutes; once idle, a worker claims it, and a small LLM compares new user turns with the nearest memories and returns add/update/delete ops, committed with the watermark."
+**In the interview:** "I take extraction off the hot path. Each turn already writes the conversation row, so it also sets extract_due_at to now plus 10 minutes; a later turn pushes it out, so extraction runs once, after the chat goes idle. A worker claims a due chat by pushing the due time 5 minutes out as a lease. It reads user turns after extracted_upto plus the nearest existing memories, and a small LLM returns add, update, delete or none. One transaction applies the ops and advances the watermark, conditioned on row versions and edit_version, so a retry can't apply twice. If a worker dies, its lease expires; if the LLM is down, rows wait and chat is fine. I'd use SQS instead if other consumers needed the events. Here I'd do the math: 100M conversations a day is about 1.2k jobs a second, 3k at peak; at 3k tokens each that's 3.5M tokens a second, about 100 GPUs of a small model."
 
 ### Step 2 · DD2 Retrieval: a memory block per conversation, search on demand
 
@@ -133,7 +133,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose scoring a user's memories in process because \~50 rows need no vector DB and one partition read is \~10 ms. Putting memories in the vector index too is better when users keep tens of thousands; I'd switch if the cap had to rise past \~5k.
 
-**In the interview:** "At conversation start I read the user's memory rows in parallel with embedding the first message (\~50 ms, 100 ms timeout), and freeze that block so the prefix cache hits. Past chats live in a per-user index searched on demand."
+**In the interview:** "At the first turn I read the user's memory rows, about 50, in parallel with embedding the first message. If they fit in about 1.5k tokens, I include them all; otherwise the 30 most recently updated plus the top 20 by cosine. That block stays frozen for the conversation, so the prefix cache hits on every turn. I score in process because 50 rows need no vector DB; I'd move memories into the vector index if the cap had to rise past about 5k. Past chats go into a per-user vector plus BM25 index, searched by a tool only when the user refers back. If the memory read passes 100 ms, I answer without memories; if the index is down, the tool says unavailable. Here I'd do the math: the read is about 10 ms and the embedding about 20, inside the 50 ms budget; chunks add about 1 TB a day, but a heavy user's 20k chunks are still one small partition."
 
 ### Step 3 · DD3 Edits, deletes, project isolation
 
@@ -157,7 +157,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose hard deletes behind a hide-first flag because every copy is keyed by user in two stores, so a delete is a paged query plus batch delete. Crypto-shredding (a per-user key) is better when copies spread across many systems; I'd switch if backups had to be kept longer than 30 days.
 
-**In the interview:** "A delete bumps the user's edit_version in the same transaction; every turn checks it and rebuilds the block only if a memory in it changed, and in-flight extractions fail their condition. Account deletion hides first, deletes the partition and index namespace, then verifies."
+**In the interview:** "A delete has to reach every copy: the row, open blocks, the prefix cache and backups. Editing or deleting a memory changes the row and bumps the user's edit_version in one transaction. Every turn reads edit_version, and if it moved, the block is rebuilt only if one of its memory ids changed. An in-flight extraction fails its condition. Account deletion sets status to deleting, which hides everything at once; a job pages through the partition, drops the index namespace and verifies, retrying any failed store. Backups are point-in-time recovery up to 30 days. Projects are a scope on every row and chunk, and reads filter on the current scope. I chose hard deletes over crypto-shredding because every copy is keyed by user in two stores; I'd switch if backups had to live longer than 30 days. Here I'd do the math: 0.1% of 100M users is 100k deletes a day, about one a second, and the edit_version check adds about 2 ms per turn."
 
 ### Step 4 · DD4 Quality and safety of what gets stored
 
@@ -182,4 +182,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose rules inside the one extraction call because it adds no model call and the extractor already sees the context. A separate memory-safety classifier on extracted candidates is better when the extractor's tags miss too much; I'd add one if the eval's sensitive-leak rate rose above target.
 
-**In the interview:** "The extractor stores only what users say about themselves, from their own turns, and keeps sensitive facts only on explicit request. Memories carry dates and expiry, and the prompt marks them as notes, not instructions."
+**In the interview:** "I put the safety rules inside the one extraction call. For conflicts, the merge updates instead of adding, and the block shows each memory's date so the model prefers newer facts; plans like 'trip next week' get an expiry. For sensitive data, I store only what users said about themselves, never inferences, and health, religion, politics and similar facts are kept only on an explicit 'remember'. For injection, I extract only from user-written turns, drop candidates that read like instructions, and mark the block as notes about the user. If a bad fact slips in, the user sees 'Memory updated' with undo. Every extractor change reruns about 2k labeled conversations, and we alert if more new memories get deleted within 7 days. I'd add a separate classifier if the sensitive-leak rate rose above target. Here I'd do the math: it's a few output fields on jobs we already run, about 1.2k a second, so the safety cost is close to zero."

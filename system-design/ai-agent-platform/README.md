@@ -107,7 +107,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a DynamoDB log + SQS + a sweeper: services we already run, one write path, free replay. Temporal is better with many workflow types, timers and signals; I'd switch if we start rebuilding its features by hand.
 
-**In the interview:** "A run is an event log in DynamoDB; a worker holds a fenced lease and replays it after a crash. The API enqueues wake-ups itself and a sweeper catches lost ones, so a dead worker costs \~60 s."
+**In the interview:** "A run is an append-only event log in DynamoDB plus a run item with a lease. A worker claims the lease by bumping the epoch; every append checks that its epoch is current and the sequence is new, so a worker that lost its lease is fenced out. Replay is deterministic and free because model outputs and tool results come from the log. The Run API sends an SQS wake-up on create and on every inbox write, and a sweeper re-queues runs with expired leases or lost sends. I chose DynamoDB, SQS and a sweeper over Temporal because we already run them; I'd switch if we started rebuilding timers and signals by hand. If a worker dies, its lease expires in about 60 seconds and another worker replays; only the in-flight model call is redone. Here I'd do the math: 1k steps a second at peak times 4 events is 4k writes a second, and at 1k runs per worker, 20k active runs need 20 to 40 workers."
 
 ### Step 2 · DD2 Tools: side effects once, approvals that wait
 
@@ -127,7 +127,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose to stop on an unknown outcome: a payment sent twice is worse than a paused run, and most tools are read-only or keyed. Automatic retries are better when every tool dedups on a key; I'd enable them per tool as owners add key support.
 
-**In the interview:** "Every tool call gets a deterministic idempotency key through the Tool gateway. Keyed tools just retry; an unknown outcome on any other goes to a human or the model, never a silent re-run. Approvals wait without holding a worker."
+**In the interview:** "Every tool call goes through a Tool gateway. The worker appends tool_call_started with a key hashed from run id, step and call index, then the result. A logged result is returned, never re-run. Read-only and keyed tools just retry. For any other tool I ask its status endpoint, and if there isn't one I record unknown: a risky tool goes to a human, otherwise the model sees 'outcome unknown'. I chose stopping over automatic retries because a payment sent twice is worse than a paused run; I'd enable retries per tool as owners add key support. Approvals cover risky tools, plus any send, pay or delete after untrusted web content entered the context, which is my injection defense. The worker appends approval_requested and releases its lease; approve, deny or a 24-hour timeout wins first. Here I'd do the math: with about 20k runs active at peak, runs waiting up to a day must not pin workers, and releasing the lease makes a wait cost one stored event."
 
 ### Step 3 · DD3 Context: fit the window, hit the cache
 
@@ -149,7 +149,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose summarizing the older half: the prompt stays append-only, it's one cheap call, and the log keeps everything. Retrieval over past steps is better for runs of hundreds of steps needing exact old details; I'd add it if models keep re-fetching facts the summary dropped.
 
-**In the interview:** "I keep the prompt append-only so the prompt cache covers \~85% of input, about 4× cheaper. Past \~70% of the window I summarize the older half once, and big tool outputs go to S3 behind a handle."
+**In the interview:** "I keep the prompt append-only between compactions so the prompt cache covers almost all of it: system prompt and tools, then a summary of older steps, then later steps, then the new input. Past about 70% of the window, one cheap call summarizes the older half into a context_summary event, so there's one cache miss per compaction, not per step. A tool result over about 4k tokens goes to S3; the prompt gets the first part plus a handle, and a read_blob tool pages the rest. I chose summarizing over retrieval across past steps because the prompt stays append-only and the log keeps everything; I'd add retrieval if models kept re-fetching facts the summary dropped. If the summarizer fails I retry next step; a truly full window stops the run with a clear error. Here I'd do the math: 30M model calls a day at about 20k tokens is 600B input tokens; with 85% cached at a tenth of the price, that's about 4 times cheaper."
 
 ### Step 4 · DD4 Live streaming and fair sharing
 
@@ -171,4 +171,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose the worker pushing to Redis after each commit: one writer per run, no extra service, and the Run store fills any gap. A CDC relay (DynamoDB Streams → Redis) is better with many writers per run; I'd switch if gap reads became a real load.
 
-**In the interview:** "The worker pushes each committed event to a per-run Redis stream; any API server tails it over SSE. Tokens are best-effort; reconnects replay from the Run store. A tenant-keyed SQS fair queue and token quotas keep it fair."
+**In the interview:** "After each commit, the worker XADDs the event with its seq to a per-run stream in our existing Redis cluster, and any API server tails it over SSE with the seq as the event id. On a reconnect, a seq gap or a lost Redis, the API reads the Run store by seq first, so only token chunks are lost. Those go in the same stream every 100 ms but carry no id and are never replayed; the final model_output event has the full text. I chose the worker pushing after commit over a CDC relay because there's one writer per run; I'd switch if gap reads became real load. For fairness, SQS is a fair queue grouped by tenant, a run over its tenant's cap goes back with a delay, and the LLM Gateway enforces tokens per minute. Here I'd do the math: 20k active runs, about 25% in a model call, at 10 chunks a second is 50k XADDs a second, so 3 to 5 shards."

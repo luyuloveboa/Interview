@@ -111,7 +111,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose the Lua claim plus one active_game row because the guard sits where it must be right and Redis loss only means re-queueing. Claiming players in a DB transaction per pairing is stricter but costs a round trip per attempt; I'd switch if failovers caused many re-queues.
 
-**In the interview:** "A Redis sorted set per time control, paired every 100 ms with a widening window; a repeat join returns the same ticket, a Lua script claims both players, and an active_game row in the DB is the real guard."
+**In the interview:** "I keep one Redis sorted set per time control, scored by rating. One matchmaker per time control sweeps every 100 ms and pairs neighbors, same region first, within plus or minus 50, widening to 100 after 10 seconds and 200 after 30. A Lua script claims both only if both are still queued, and an active_game row per player in the DB is the real guard; if one exists, the other is re-queued. A no-show is aborted after about 20 seconds and the other player goes back in at their original enqueued_at. I chose this over a DB transaction per pairing, which is stricter but costs a round trip per attempt; I'd switch if Redis failovers caused many re-queues. Here I'd do the math: 800 games a second is 1,600 joins; half are blitz, so with a 2 second mean wait about 1.6k blitz players are queued, roughly 3 per rating point near the middle, so plus or minus 50 holds about 300 and most match on the first sweep."
 
 ### Step 2 · DD2 One server per game: add etcd, connect clients straight to it
 
@@ -136,7 +136,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose direct WebSockets because \~10k sockets per server is easy, it removes a hop and a tier, and one lookup handles failover. A WebSocket gateway tier is better when deploys must not drop sockets or spectators far outnumber players; I'd add one if either became real.
 
-**In the interview:** "Each game lives on one server, chosen by shard ownership in etcd; matchmaking hands both clients that server's address, and after a crash they look up the new owner and reconnect."
+**In the interview:** "Each live game lives in memory on exactly one game server, so every move is validated and ordered in one place. The game id hashes into about 4k shards, and etcd maps each shard to a server and epoch, with a lease per server. Both clients get the owner's address from matchmaking and connect straight to it. If a server dies, a controller moves its shards, and clients look up the new owner and reconnect. If etcd is down, servers can't renew leases, so after the TTL they stop accepting moves and games pause: consistency over availability. I chose direct WebSockets over a gateway tier because it removes a hop; I'd add a gateway if deploys must not drop sockets or spectators far outnumber players. Here I'd do the math: 1M connections over about 100 servers is 10k sockets each, so a crash pauses about 1% of games; a move is about 30 ms in, 1 to validate, 30 out, about 65 ms, well under 200."
 
 ### Step 3 · DD3 Fair clocks and move order
 
@@ -159,7 +159,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose server-only clocks with a ping-based lag credit capped at \~0.5 s because one authority can't be tampered with and the cap limits abuse. Trusting client-reported think time within a per-game lag quota also works and is fairer on jittery mobile links; I'd switch if mobile players' time-loss complaints grew.
 
-**In the interview:** "The server owns both clocks and accepts a move only if its ply is the next one, so duplicates and reordering can't change the game; I credit measured lag back, capped at half a second."
+**In the interview:** "The server owns both clocks, and every move carries its ply number. A move is accepted only if its ply is the next one; a repeat is acked again, anything else makes the client resync, so a delayed or duplicated message can't change the game. When a move arrives, the server charges the mover for the time since the opponent's move was sent and starts the other clock; running out of time is decided by a server timer, never a client. For slow connections I measure each player's delay with pings and credit it back, capped at about half a second to limit abuse. I chose this over trusting client-reported think time within a lag quota, which is fairer on jittery mobile links; I'd switch if mobile time-loss complaints grew. Here I'd do the math: one-way delay is about 30 ms in region, so the half-second cap is far above normal lag, and 500k games over 100 servers is about 5k flag timers each."
 
 ### Step 4 · DD4 Crashes and reconnects: add DynamoDB game store
 
@@ -181,7 +181,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose DynamoDB with a conditional write per move because 65k writes/s partition cleanly by game_id and one condition gives ordering and fencing. Postgres sharded by game_id also works and is better if the team needs SQL over games; I'd switch if per-write cost dominated the bill.
 
-**In the interview:** "Every move is a conditional write keyed by game and ply, checked against the owner's epoch, before I ack it; after a crash the new owner bumps the epoch, replays the moves and resumes with clocks paused."
+**In the interview:** "Every move is one DynamoDB TransactWriteItems before I ack it: check that the header's epoch is mine, and put the game and ply item only if that ply doesn't exist. Only then is it acked and broadcast. If a game server dies, its shards move in about 5 seconds and both clocks pause; the new owner first bumps each game's epoch with a conditional write, then reads the moves and resumes, so a late write from the old server fails the epoch check. If a player's network drops, their clock keeps running, and after about 60 seconds the opponent can claim the win. A slow write shows the move as pending, and retrying the same ply is safe. I chose DynamoDB over sharded Postgres because one condition gives ordering and fencing; I'd switch if per-write cost dominated the bill. Here I'd do the math: 65k moves a second at about 250 bytes is about 1.4 TB a day at peak, so finished games move to S3 after 30 days."
 
 ### Step 5 · DD5 Leaderboard: sorted sets in the existing Redis, retried rating call
 
@@ -206,4 +206,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a direct call with retries plus a sweeper because it is one RPC per game (\~800/s), needs no new infrastructure, and bounds a lost call to about a minute. A game_ended event in Kafka also works and is better when several consumers (stats, anti-cheat, history) need game ends; I'd switch when the second consumer appears.
 
-**In the interview:** "When a game ends the server calls Rating service, which commits both ratings with a processed_game row so retries are safe; a sweeper catches missed games, and ranks live in sorted sets in our existing Redis."
+**In the interview:** "When a game ends, the game server calls Rating service with retries. It computes Glicko-2 and commits both ratings plus a processed_game row in one transaction, so a retry sees that row and skips the math; then it writes both players to the leaderboard sorted set in our existing Redis. A sweeper every minute lists games finished in the last hour and rates any without a processed_game row, so a lost call costs about a minute. My rank is ZREVRANK, the top 100 is ZREVRANGE cached about 5 seconds. If Redis is lost, I rebuild the leaderboard from Rating DB in a few minutes. I chose a direct call over a game_ended event in Kafka because it's one RPC per game and no new infrastructure; I'd switch when a second consumer needs game ends. Here I'd do the math: about 800 game ends a second is 800 RPCs, and 10M players at about 100 bytes is about 1 GB per time control, which fits in Redis."

@@ -92,6 +92,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 - PSP timeout or a crash after `pending` → the attempt stays `pending` / `unknown`; never a new key (step 5)
 - Primary DB down → 503 during failover; the client retries with the same key
 
+**In the interview:** "I split a payment into an intent, which is the order, and attempts, one per PSP call, and make every write idempotent. The first confirm inserts an idempotency record keyed by merchant and Idempotency-Key, with a body hash and a 60-second lease, and picks the attempt_id. A compare-and-set moves the intent to processing and records that attempt, so a second confirm, even with a new key, can't start another charge. The attempt is written as pending before the PSP call, and its id is the PSP's idempotency key. The same key returns the stored response; a different body gets 422. If we crash mid-request, the lease runs out and the retry takes over with the same attempt_id; a pending or unknown attempt may have charged, so it never gets a new key. Here I'd do the math: 10M payments a day is about 120 a second, 1.5k at peak, which one Aurora cluster could take, so splitting Transaction from Payment is for blast radius, not load."
+
 ### Step 2 · DD2 Card security: add the PCI zone
 
 ![Step 2 · DD2 Card security: add the PCI zone](diagrams/step-2.png)
@@ -115,6 +117,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 
 **When things fail:** Vault and proxy run in multiple AZs and health checks remove bad nodes; attempts not yet sent to the PSP are safe to retry
 
+**In the interview:** "I keep card data in an isolated PCI zone. The card form is an iframe on the zone's domain that encrypts the card with the zone's public key, so no proxy or CDN in between can read it. Tokenization checks the pk_ key and returns a single-use token bound to that merchant. At confirm, Payment swaps it for a payment_method bound to the intent, idempotent, so a retried confirm gets the same pm_id. Our services only pass tokens; the PCI proxy swaps in the card inside the zone and forwards it to the PSP. I chose vault-and-forward because PCI scope shrinks to the zone and the Edge instead of every service. The CVC is deleted once authorization is known, or after 15 minutes at most. Vault and proxy run in several AZs, and an attempt not yet sent is safe to retry. Here I'd do the math: every confirm goes through the proxy once, so the zone carries at least the 1.5k payments a second at peak."
+
 ### Step 3 · DD3 Fraud: add Edge and Risk
 
 ![Step 3 · DD3 Fraud: add Edge and Risk](diagrams/step-3.png)
@@ -137,6 +141,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 **Why Cloudflare:** a global edge blocks bad traffic early and its bot detection is mature; Risk keeps velocity counters in Redis for millisecond reads and writes
 
 **When things fail:** Risk times out → fall back to rules (3DS above a small amount, tighter velocity limits); never block payments entirely
+
+**In the interview:** "I stop fraud in two layers. Cloudflare fronts all public traffic with a WAF, bot detection and rate limits per IP and device, so card-testing bots are dropped at a global edge before they reach us. Limits per BIN and card fingerprint run inside Tokenization, the only place that can read the card. Then Payment asks Risk for a score: allow, 3DS or block. For 3DS, confirm returns a redirect and the result comes back by PSP webhook; after it, fraud chargeback liability shifts to the issuer. If a challenge isn't finished in 15 minutes, a sweep asks the PSP to cancel and marks the attempt failed only once the PSP confirms. If Risk times out, I fall back to rules, 3DS above a small amount and tighter limits, and never block all payments. Here I'd do the math: at 1.5k payments a second at peak, every confirm reads and bumps velocity counters, so Risk keeps them in Redis for millisecond reads and writes."
 
 ### Step 4 · DD4 Events: add Kafka, History, Webhook
 
@@ -167,6 +173,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 - Consumer crashes → re-read from the last committed offset, dedupe by event_id
 - Poison message → after a few retries, move it to a retry topic / DLQ so the partition isn't blocked
 
+**In the interview:** "Intents and attempts live in two databases with no distributed transaction, so I use an outbox. Confirm stays synchronous: Payment calls Transaction and updates the intent before replying, so a GET right after sees the status. Transaction writes the state and an outbox row in one local transaction, and Debezium reads the WAL into Kafka, partitioned by intent_id so each payment stays in order. I picked Kafka over RabbitMQ because several consumer groups read the same events and can replay them; RabbitMQ deletes a message once consumed. Events carry the attempt's version, so Payment ignores older ones, and consumers dedupe by event_id after a crash. If Kafka is down, events wait in the outbox and Debezium resumes from its slot; I alert on slot lag, since a stuck slot fills the disk. Here I'd do the math: 1.5k payments a second at peak is small for Kafka; the History read model in DynamoDB must serve pages under 1 second, and a big merchant gets 16 shards read in parallel."
+
 ### Step 5 · DD5 Async results & timeouts: add Recovery, SQS, 2nd PSP
 
 ![Step 5 · DD5 Async results & timeouts: add Recovery, SQS, 2nd PSP](diagrams/step-5.png)
@@ -194,6 +202,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 - Merchant endpoint keeps failing → DLQ + alert; replay by hand
 - Never retry an `unknown` attempt on another PSP — it could charge twice
 
+**In the interview:** "Recovery worker takes PSP webhooks, verified and deduped by PSP event_id, and polls. A timeout returns no psp_ref, so attempt_id goes as both the PSP idempotency key and the merchant reference. On a timeout Transaction puts the attempt on SQS, and for 15 minutes Recovery has it resend the identical request with the same key, so the PSP returns the original result or charges once. After that the CVC is gone, so it only looks up status; if still unclear, the attempt stays unknown and blocks new attempts, and a 5-minute sweep catches stuck ones. I use SQS because its visibility timeout hands a crashed worker's message to another. The second PSP sits behind circuit breakers, but only requests definitely never sent fail over; an unknown attempt never goes to another PSP, since it could charge twice. Here I'd do the math: SQS delays cap at 15 minutes but merchant webhook retries run up to 3 days, so after the first hour they become webhook_delivery rows."
+
 ### Step 6 · DD6 Reconciliation & cold data: add Recon, S3
 
 ![Step 6 · DD6 Reconciliation & cold data: add Recon, S3](diagrams/step-6.png)
@@ -216,6 +226,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 
 - Reconciliation job fails → rerun safely; it overwrites its date partition
 - Archiving writes to S3 first, verifies, then deletes from the DB, so a failure halfway loses nothing
+
+**In the interview:** "Every day I reconcile three ways: attempts, ledger and PSP settlement files. The ledger is double-entry and append-only, written in the same Transaction DB transaction that marks an attempt succeeded, so attempts and ledger never disagree. Spark reads a nightly export in S3, never live Aurora, so reconciliation can't load the money path. Settlement files arrive T+1 to T+3 with fees, so I match by attempt_id over a rolling 3 to 5 day window, and anything still unmatched goes to an exception queue for manual review. I chose Spark and S3 because Spark joins large datasets in batch and S3 is cheap and durable. A failed job just reruns, since it overwrites its date partition. Archiving writes Parquet to S3 and verifies before deleting from Aurora, so a failure halfway loses nothing. Here I'd do the math: 10M payments a day for 18 months is about 5.5 billion payments in Aurora before archiving, then 7 years in S3 for compliance."
 
 ### Step 7 · DD7 Auth & keys: add Key service, Secrets Manager
 
@@ -247,3 +259,5 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 - Key service down → the gateway keeps checking keys from its cache; new keys and revocations just take effect later
 - Secrets Manager down → services keep the secrets they loaded and refresh every few minutes; during rotation the old and new DB passwords both work for a while, so a late refresh doesn't break connections
 - Key leaked → GitHub secret scanning reports it; we revoke it at once (no grace period) and notify the merchant
+
+**In the interview:** "The merchant backend uses a secret key with full access; the browser uses a publishable key that can only tokenize and confirm, plus a client_secret that works for one payment. I store only a SHA-256 hash of each key, so a stolen database yields nothing usable; bcrypt isn't needed because keys are high-entropy random strings. The gateway passes merchant_id and every query filters by it, so one merchant can't read another's intent. Rotation keeps the old key working for a grace period of up to 7 days with a warning header, and idempotency keys belong to the merchant, so a retry with the new key still dedupes. A leaked key found by secret scanning is revoked at once with no grace. If Key service is down, the gateway keeps checking from its cache; new keys and revocations land later. Here I'd do the math: every API call checks a key, and payments alone peak at 1.5k a second, so the gateway caches key hashes and Key service pushes revocations."

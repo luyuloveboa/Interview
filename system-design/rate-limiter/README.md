@@ -101,7 +101,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a slow Redis call → time out after \~5 ms and apply the rule's failure mode (DD3)
 
-**In the interview:** "I keep a token bucket per rule and client in Redis, hash-tagged by client so one atomic Lua script checks all of a client's rules on one shard, using Redis time to avoid clock skew."
+**In the interview:** "I keep a token bucket per rule and client key in Redis: capacity is the rule's burst, refilled at limit over window, so a client gets at most burst plus limit in any window instead of the 2x edge burst of fixed windows. Keys are hash-tagged by client, so all of one client's buckets sit on one shard, and one Lua script refills them by elapsed time and takes a token from each only if all allow. That's atomic, so two gateways can't both take the last token. The script uses Redis time, so gateway clock skew doesn't matter. If Redis is slow, I time out at about 5 ms and apply the rule's failure mode. I chose it because it's two numbers per key; for a contract that says never more than 100 in any 60 seconds, I'd use a sliding window log for just those rules. Here I'd do the math: about 300M active keys times 200 bytes is about 60 GB."
 
 ### Step 2 · DD2 1M requests/s: shard Redis, deny cache
 
@@ -123,7 +123,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** one shard overloaded → only its keys slow down; the deny cache sheds abusive load first
 
-**In the interview:** "Two million checks a second is about 60 Redis Cluster shards, keyed by client. After a 429 the gateway caches the block until Retry-After, so the noisiest clients stop hitting Redis at all."
+**In the interview:** "I run Redis Cluster sharded by the client hash tag, with one parallel call per shard, under 1 ms in region. The key piece is a deny cache: after a 429 the gateway caches 'blocked until Retry-After' for that rule and client and rejects locally, so abusers, who are exactly the hot keys, stop hitting Redis. A busy partner key costs its shard at most its own limit per second, because above it the deny cache answers locally; only a key whose limit is above about 10k a second could crowd a shard, and then I'd add hot-key batching. If one shard is overloaded, only its keys slow down. Each region has its own cluster, and users and API keys have a home region. Here I'd do the math: 1M requests a second times about 2 shards is 2M scripted calls a second; one node does about 50k, so I run about 60 primaries at 35k each, about 65% load, for headroom."
 
 ### Step 3 · DD3 High availability: replicas, fail open or closed
 
@@ -146,7 +146,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a whole region's Redis down → that region runs on local buckets (closed for sensitive endpoints) until it recovers, with an alert
 
-**In the interview:** "Each shard has a replica with auto failover. If Redis times out at 5 ms, the gateway falls back to a local half-limit bucket; the LB pins each client to a gateway pair, so it stays near its limit. Login fails closed."
+**In the interview:** "Each primary has a replica in another zone, promoted in 10 to 20 seconds, losing a few seconds of counts at most. For the gap, each rule has a failure mode. Most fail open: if Redis doesn't answer in 5 ms, the gateway uses a local bucket at half the rule and bumps a fail-open metric that alerts. The load balancer hashes each client key to a preferred pair of gateways, so two half buckets keep the client near its limit. Login and password reset fail closed with 503, because brute force costs more than a short outage. A circuit breaker stops timeouts piling up on a dead shard. I chose this over plain allow-all because it keeps limits with no new store; allow-all is fine only if backends absorb unlimited traffic. Here I'd do the math: about 100 gateways make 50 pairs, so a user stays near 1x, but an IP rule behind an office NAT can reach up to 50x, which I accept for a short outage."
 
 ### Step 4 · DD4 Change rules without a redeploy
 
@@ -168,4 +168,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** Redis unreachable → gateways keep the last rules they loaded; only changes wait
 
-**In the interview:** "Rules are one versioned blob in the Redis we already have. Ops publish with a CLI from git, gateways re-read the version every 30 seconds and keep the rules in memory."
+**In the interview:** "Rules are one versioned blob in the Redis we already have. The admin CLI validates rule files from git, writes the whole set as rules:v{n}, then sets rules:current to n. Every gateway reads rules:current about every 30 seconds, loads the blob when it changes, and keeps the rules in memory. All matching rules apply with their own buckets, so a 10 posts a minute endpoint rule stacks with the 100 requests a minute user rule. A changed rule keeps existing buckets, clamped to the new capacity, and rollback is setting rules:current back. If Redis is unreachable, gateways keep the last rules they loaded; only changes wait. I chose a polled blob because rules are small and change a few times a day; I'd add a Rules service with push when many teams need a UI with audit and approvals. Here I'd do the math: polling is a few thousand tiny reads a minute against about 2M scripted calls a second, so it costs nothing."

@@ -101,7 +101,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose hash-range shards with a map in etcd because we never scan, hashing avoids hot ranges, and a shard is a simple unit to split and move. Range shards on raw keys are better when range scans are needed; I'd switch if scans became a requirement.
 
-**In the interview:** "I hash each key into one of \~10k shards of \~10 GB, kept in a map in etcd and cached by the client. Adding a node moves whole shards, so only \~1% of the data moves."
+**In the interview:** "I hash each key into fixed-size hash-range shards of about 10 GB. The shard map lives in etcd; the client library caches it and calls nodes directly, with no proxy hop. Adding a node moves whole shards, so it takes about 1% of the data, not almost every key like hash mod N. A shard over 20 GB, or too hot, splits at its midpoint, which is only a map change. Entries carry an epoch, so a node rejects a stale one with WRONG_SHARD and the client refetches. If etcd is down, clients use their cached map; only splits and moves pause. I chose hash ranges over raw key ranges because we never scan; I'd switch if scans became a requirement. Here I'd do the math: 100 TB over 10 GB is 10k shards, times 3 replicas is 30k, about 300 on each of 100 nodes, and moving one at 100 MB a second takes about 100 seconds."
 
 ### Step 2 · DD2 Replication: one Raft group per shard
 
@@ -124,7 +124,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose Raft per shard because it gives linearizable gets with no conflict resolution: no vector clocks, siblings or read repair. Leaderless quorums (N=3, R=W=2) are better when writes must stay available through partitions or multi-region; I'd switch if a 1–2 s per-shard failover pause broke an SLA.
 
-**In the interview:** "Each shard is a 3-replica Raft group, one per AZ. Writes commit on 2 of 3, and the leader serves reads under a lease, so gets are linearizable in one hop and an AZ loss loses no acked write."
+**In the interview:** "Every shard is a Raft group of 3 replicas, one per AZ. A put goes to the leader and commits once 2 of 3 have it on disk; a delete is a tombstone write. The leader serves gets under a 0.9 second lease from its last acked heartbeat, shorter than the minimum 1 second election timeout, so a read is one hop and never stale. The version is the Raft log index, so conditional puts check it and versions never go back. A slow follower doesn't block commits. I chose Raft over leaderless quorums because it's linearizable with no vector clocks or read repair; I'd switch if a 1 to 2 second failover pause per shard broke an SLA. Here I'd do the math: a write is about 1 ms cross-AZ plus 1 ms fsync, 2 to 5 ms p99, under our 10 ms target; 200k writes a second times 3 over 100 nodes is about 6k writes per node."
 
 ### Step 3 · DD3 Storage engine: an LSM tree per node
 
@@ -148,7 +148,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose an LSM because writes become sequential, compression cuts space, and bloom filters keep gets to about one disk read. A B-tree (InnoDB-style) is better for read-mostly data needing very steady latency; I'd switch if compaction stalls showed up in p99.
 
-**In the interview:** "Each node runs one RocksDB-style LSM: writes go to the Raft log and a memtable, flush to sorted SSTables, and compaction merges them. Bloom filters in RAM keep a get to about one disk read."
+**In the interview:** "Each node runs one RocksDB-style LSM. The Raft log is the write-ahead log; writes go to a memtable that flushes to sorted SSTables, and rate-limited leveled compaction merges them. A get checks the memtable, then files newest first, and a bloom filter per file skips files without the key, so most gets read one data block. Keys are prefixed by their hash, so a shard is one contiguous range that splits or drops cheaply; the cost is no ordered scans, which are out of scope. On a crash I replay the Raft log after the last flush. I chose an LSM over a B-tree because writes become sequential; I'd switch if compaction stalls showed in p99. Here I'd do the math: 3B keys per node is about 4 GB of blooms plus 8 GB of index, versus 100 GB in Step 0, and 6k writes a second at 15 times write amplification is about 90 MB a second."
 
 ### Step 4 · DD4 Failures: re-election, re-replication, scrub
 
@@ -171,4 +171,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose Raft re-election plus re-replication from the Metadata service because the Raft log already handles catch-up and repair. Gossip failure detection (Cassandra) is better without a central service; I'd switch if heartbeats from thousands of nodes overloaded etcd.
 
-**In the interview:** "A dead leader is replaced by Raft election in 1–2 seconds. A node silent five minutes is declared dead and its shards re-replicated in the same AZ; a returning node just catches up from the log."
+**In the interview:** "Raft handles a dead leader: after a randomized 1 to 2 second timeout a follower is elected. The old leader's 0.9 second lease ends first, and the new leader serves reads only after committing a no-op in its term, so there's no stale read; clients get NOT_LEADER with a hint and retry. The Metadata service handles a dead node: a node silent over 5 minutes, longer than a restart, is declared down, and each of its shards gets a new replica in the same AZ. A restarted node just catches up from the log. If a whole AZ goes down, every shard still has 2 of 3, so we keep serving and wait. I chose this over gossip because Raft already does catch-up; I'd switch if heartbeats from thousands of nodes overloaded etcd. Here I'd do the math: a dead node holds about 3 TB; about 30 nodes pulling at 100 MB a second each restore it in about 17 minutes."

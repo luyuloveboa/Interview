@@ -97,7 +97,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** an instance crashes holding unused ids → those ids are never used; gaps are fine. A promoted replica continues the sequence; the primary key catches any id reissued
 
-**In the interview:** "Each server takes a block of 1,000 ids from a Postgres sequence, scrambles the id with a small Feistel cipher, and base62-encodes it to 7 characters. The primary key is the final collision guard."
+**In the interview:** "I make codes from a counter: a Postgres sequence with increment by 1000, so one nextval reserves a block of 1,000 ids that a server hands out from memory. Sequential codes are guessable, so the id goes through a small Feistel cipher first, still one code per id, then base62, 7 characters. I chose a counter over hashing or random codes because it's unique by construction, and a Postgres sequence because it's durable, fails over with the database and adds no component; I'd switch to Snowflake-style ids if we sharded writes. The insert is conditional on the primary key, the final guard: if a custom alias already took that code, I use the next id, and a custom alias that exists gets a 409. A crashed server just leaves a gap. Here I'd do the math: 62 to the 7th is about 3.5 trillion codes for 1B links, and 1M creates a day is about 12 a second, so one sequence call per 1,000 creates is nothing."
 
 ### Step 2 · DD2 Fast redirects: cache, CDN, separate services
 
@@ -121,7 +121,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a Redis node is lost → its keys miss and fall back to URL DB; the CDN is down → traffic goes straight to the Redirect service, which is sized for full load
 
-**In the interview:** "Redirects are a thousand times hotter than creates, so I split them into a stateless Redirect service with cache-aside Redis and a CDN caching 302s for a few minutes. I use 302, not 301, to keep control."
+**In the interview:** "Redirects are about a thousand times more frequent than creates, so I split them into a stateless Redirect service. It does cache-aside on Redis: look up the code, and on a miss read the database and fill with SET NX, for 24 hours or until expiry. A CDN caches 302s for popular codes for at most 5 minutes, never past expiry. I use 302, not 301, because browsers keep a 301 forever and we could never expire the link. Unknown codes are cached as not found for 10 seconds and 404s are rate-limited per IP, so guessing can't hammer the database. I chose cache-aside over writing every new link into the cache because traffic is skewed; I'd switch if fresh links got heavy traffic before their first miss. A lost Redis node falls back to the database. Here I'd do the math: 1B links at 500 bytes is 500 GB; the hot 20% is about 100 GB, which fits one Redis cluster, for 100k redirects a second at peak."
 
 ### Step 3 · DD3 Scale and availability: replicas, regions
 
@@ -146,7 +146,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Primary down → the standby is promoted in \~30 s; creates fail briefly, redirects continue from replicas and caches
 - A whole region down → DNS sends redirects to the next region. If it's the primary's region, a remote replica is promoted: the last seconds of creates may be lost, and the sequence is bumped (+1M) so no code is reused
 
-**In the interview:** "One Postgres primary is enough at 500 GB and 12 writes/s. I add an in-region sync standby and an async replica plus cache per region; a fresh link that misses locally is read from the primary."
+**In the interview:** "Here I'd do the math first: 1B links at 500 bytes is about 500 GB and writes are about 12 a second, so one Postgres primary is enough. For availability it gets an in-region synchronous standby, so a failover loses no confirmed link, and every region gets an async read replica, Redirect instances and Redis, so redirects stay local. A fresh link may not have reached the local replica, so if cache and replica both miss, the Redirect service reads the primary before answering 404. I chose async regional replicas over a second sync standby in another region because creates are rare and redirects tolerate a second of lag; I'd add one if losing a region had to lose zero links. If the primary dies, the standby is promoted in about 30 seconds; only creates fail briefly. If the primary's whole region goes, a remote replica is promoted, the last seconds of creates may be lost, and the sequence is bumped by 1M so no code is reused."
 
 ### Step 4 · DD4 Expiration, custom aliases, abuse
 
@@ -168,4 +168,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** Safe Browsing unreachable → creates are allowed and re-checked by a later batch; a region's cache write on takedown fails → retried, CDN purge still applies
 
-**In the interview:** "Expiry needs no job: every redirect checks expires_at and status and answers 410, and cached 302s never outlive the expiry. Takedown flips status, overwrites each region's cache and purges the CDN."
+**In the interview:** "Expiry needs no job: every redirect checks expires_at and status, and an expired link gets a 410. Cached 302s never outlive expires_at, and the 410 itself is cached long. Rows are never deleted, so a code is never handed out again. I chose that over a cleanup job because storage is small and a job can fall behind; I'd add one past several TB, keeping a tombstone. Custom aliases are 3 to 30 characters from a fixed set, with reserved words like admin blocked. On create, the long URL is checked against a malicious-URL list like Safe Browsing and the gateway rate-limits per IP; if Safe Browsing is down, creates go through and a later batch re-checks them. Takedown sets status disabled on the primary, writes the disabled entry into every region's cache, so a lagging replica can't bring the old URL back, and purges the CDN. Here I'd do the math: 1B rows at 500 bytes is about 500 GB, so keeping expired rows forever is cheap."

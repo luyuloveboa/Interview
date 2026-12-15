@@ -106,7 +106,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Indexer down → search goes stale; on restart it resumes from its last timestamp
 - An ES node or zone lost → replicas elsewhere keep serving; the whole cluster down → search fails fast, pages and reviews keep working
 
-**In the interview:** "Elasticsearch handles text, geo and category in one query. With only \~12 changes/s, a cron re-indexes rows by updated_at every \~30 s, which meets the one-minute requirement without Kafka or CDC."
+**In the interview:** "I put search in Elasticsearch, one document per business with name, category, geo point, average rating and review count. One query does a typo-tolerant match on name and category, a category filter and a geo distance filter, ranked by relevance, distance and a smoothed rating. An Indexer cron runs every 30 seconds, reads businesses with updated_at newer than its last run minus a few seconds, so slow commits aren't missed, and upserts their docs. A review bumps updated_at, so new averages show within a minute. I chose polling over CDC with Kafka because it needs no new infrastructure; I'd switch at thousands of changes a second or seconds-level freshness. If the Indexer is down, search goes stale and it resumes from its timestamp. Here I'd do the math: 1M reviews a day is about 12 changes a second, tiny; 10M docs at 1 KB is 10 GB, one shard, and 15 to 20 replicas cover 20k queries a second."
 
 ### Step 2 · DD2 Reviews: stored rating, one per user
 
@@ -128,7 +128,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** the transaction fails → neither the review nor the rating changes; the client retries
 
-**In the interview:** "One transaction inserts the review and adds its rating to the business row's sum and count, so the average is always exact. UNIQUE (business_id, user_id) enforces one review per user; a duplicate gets a 409."
+**In the interview:** "I keep rating_sum and review_count on the business row. One transaction inserts the review, adds its rating to the sum, and bumps the count and updated_at, so the average is sum over count, always exact. For one review per user, a UNIQUE constraint on business and user does the enforcing, because a check-then-insert in code would race across two devices; a second insert gets a 409 saying edit instead. For retries, the idempotency key is stored with the review; on a unique violation the server re-reads the row and returns it if the key matches. I chose a stored sum in the same transaction over a periodic batch recompute because it's exact with one short row lock; I'd switch, or split the counter, if one business took hundreds of writes a second. Here I'd do the math: 1M reviews a day is about 12 a second, a few a minute even on popular businesses, so contention is nothing."
 
 ### Step 3 · DD3 Fast business pages: cache, cursors
 
@@ -153,7 +153,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Redis down → reads go to replicas: slower, still correct
 - The delete fails → the page is stale for at most one TTL (\~1 min)
 
-**In the interview:** "A business page is the same for everyone, so I cache it in Redis with a one-minute TTL and the review write deletes the key. The author sees their review from the POST response; everyone else within a minute."
+**In the interview:** "A business page is the same for everyone, so the Business service caches the details plus the first page of reviews in Redis with a one-minute TTL. On a miss, a short SET NX lock lets one request rebuild from a read replica while the others wait briefly. After a review commits, the Review service deletes the page key once; if a lagging replica refills the old page, the TTL fixes it within a minute. Reviews are paged newest first by a created_at and review_id cursor, never OFFSET, so tens of thousands of reviews stay fast. I chose delete-on-write plus a TTL over CDC-driven invalidation because it's one line in the write path and pages may lag a minute anyway; I'd switch if writes started bypassing the Review service. Here I'd do the math: I'd estimate views a second on the hottest pages; with a one-minute TTL each hot page costs one rebuild a minute, whatever its traffic."
 
 ### Step 4 · DD4 Search by place names
 
@@ -175,4 +175,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** places index unavailable → fall back to lat/long + radius
 
-**In the interview:** "A separate 'Near' box resolves the place name in a places index. The Indexer tags each business with the ids of the places containing it, so searching a neighborhood is just a term filter on place_id."
+**In the interview:** "People search near a named area, so I add a places index in Elasticsearch with cities and neighborhoods and their boundary polygons, from a public dataset. When the Indexer indexes a business, it looks up the places containing its location and stores their ids on the doc. The user types the place in a separate Near box; the Search service resolves it in the places index and filters by that place_id instead of a radius. An ambiguous name returns the top matches to pick from; no match, or the places index being down, falls back to lat, long and radius. I chose precomputed place ids over filtering each search by the polygon because the check runs once per business, not on every search; I'd switch if boundaries changed daily or users drew their own areas. Here I'd do the math: tagging is one polygon lookup per business, 10M done once, versus a polygon check on each of 20k searches a second."

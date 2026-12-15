@@ -102,7 +102,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a job table in our existing Postgres: \~100 jobs/s is trivial and jobs, versions and ACLs commit together. Kafka suits 10k+ events/s or many replaying consumers; I'd switch if job churn hurt Postgres.
 
-**In the interview:** "Connectors insert job rows into Postgres and workers claim them with SKIP LOCKED; versioned chunk ids make retries idempotent, and live_version flips only after the index acknowledges, so queries never see half a document."
+**In the interview:** "Ingestion runs off a job table in the Postgres Document store. Uploads and connectors insert a job row with doc id, version and op; workers claim with SKIP LOCKED and a 10-minute lease, parse, chunk, embed and upsert. Chunk ids include the version, so a retry rewrites the same rows, and a job older than the live version is dropped. Live_version flips with a compare only after the index acks the write, then old chunks are deleted, so queries never see half a document. Deletes are tombstones, filtered at once. A crashed worker's lease expires and another claims the job; after about 5 tries it's failed. I chose Postgres over Kafka because jobs, versions and ACLs commit together; I'd switch at 10k events a second or many replaying consumers. Here I'd do the math: 10% of 100M docs changing a day is about 100 jobs a second, times 10 chunks of 500 tokens is 500k tokens a second, about 10 GPUs at 50k each."
 
 ### Step 2 · DD2 Retrieval quality: hybrid search, rerank, citations
 
@@ -123,7 +123,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose hybrid search, a reranker and a mechanical citation check because they're standard parts and keep retrieval \~210 ms. An entailment model per sentence catches claims a real citation doesn't support, better when wrong answers are costly; I'd add it if audits found such citations.
 
-**In the interview:** "I run vector and BM25 search in parallel, fuse the results, rerank \~100 candidates down to 8, and check that every [n] exists and quoted spans match; entailment checking is an optional extension."
+**In the interview:** "I run two searches in parallel: HNSW on embeddings and BM25 for exact terms, about 50 candidates each, merged with reciprocal rank fusion. A cross-encoder reranker scores the 100 against the question and keeps the top 8, dropping near-duplicates. The prompt numbers those passages and tells the model to answer only from them, cite by number, treat their text as data, and say when the answer isn't there. After generation, every citation must point at a passage we gave, and a quoted span must actually appear in it; failures are flagged in the UI. If the reranker is slow or down, I use the top 8 of the fused list, still answering. I chose these standard parts over a per-sentence entailment model because they keep retrieval fast; I'd add entailment if audits found citations that don't support their claims. Here I'd do the math: rerank is about 50 ms on GPU inside a retrieval total of about 210 ms, well under the 500 ms target."
 
 ### Step 3 · DD3 Permissions: filter in the index, check again
 
@@ -147,7 +147,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose computing readable sets per query because it's one indexed query with no fan-out on changes. Per-user bitmaps cached on each shard are better when users read tens of thousands of sets; I'd switch if that lookup passed \~30 ms p95.
 
-**In the interview:** "Each chunk carries an ACL-set id; per question I compute the user's readable sets from Postgres and pass them as the index filter, then re-check candidates against Postgres so a lagging index can't leak."
+**In the interview:** "Each chunk carries its document's ACL-set id, so a folder change updates one set, not millions of chunks. Per question, I expand the user into user plus groups and one query returns the readable set ids, passed to the index as a filter, so restricted chunks can't crowd out allowed ones. If the user reads under 2% of the org, an exact scan replaces filtered HNSW. A final batched check then drops any candidate whose version isn't live or whose set changed or isn't readable, so a lagging index can't leak. Permission changes are high-priority jobs, so revocation lands within about a minute, and even with stale directory sync the final check catches a revoked set. I chose computing sets per query over per-user bitmaps on each shard because there's no fan-out on changes; I'd switch if that lookup passed 30 ms p95. Here I'd do the math: a few hundred to a few thousand set ids per user is one indexed query, about 10 ms."
 
 ### Step 4 · DD4 Scale: 1B chunks, sharded by org
 
@@ -171,4 +171,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose sharding by org: queries never cross orgs and an org's load stays on its shards. Sharding by chunk hash spreads load but every query fans out; I'd switch if a handful of orgs held most data. A per-shard Kafka log each replica applies at its own pace (flip on applied offsets) avoids slow-replica write stalls; I'd add it if index write p99 passed \~5 s.
 
-**In the interview:** "I shard the index by org, splitting only big orgs by doc hash, keep 8-bit vectors in memory with full ones on disk for re-scoring, and give the biggest firms their own replicas so one burst can't slow others."
+**In the interview:** "Here I'd do the math: 1B chunks at 1024 float32 dims is about 4 TB; at 8 bits plus HNSW links and ids it's about 1.3 KB a chunk, 1.3 TB, so 16 shards of 80 GB, two replicas each, 32 nodes, and 1k questions a second is about 60 per shard. I shard by org: a shard holds many small orgs, so a query touches one shard, and big orgs are split by doc hash and queried in parallel. The biggest firms get their own replicas and every org has a query quota, so one burst can't slow others. I chose org over chunk hash because hash sharding makes every query fan out; I'd switch if a handful of orgs held most data. A write is acked only when every in-rotation replica has it; a replica stalled over a minute leaves rotation until it catches up. If a whole shard is down, its orgs get a clear error and others are fine."

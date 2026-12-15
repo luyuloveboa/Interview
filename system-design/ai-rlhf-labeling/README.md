@@ -110,7 +110,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose SKIP LOCKED in our existing Postgres because claims are \~10/s and the no-repeat rule is just a unique key. A Redis sorted set per (language, skill) also works and is better at 1k+ claims/s; I'd switch if claim latency passed \~50 ms.
 
-**In the interview:** "A labeler claims a task with SKIP LOCKED, filtered by skill and language, and gets a 30-minute lease; a unique (labeler, item) key guarantees no repeats and makes overlap tasks go to three different people."
+**In the interview:** "When a labeler asks for work, one transaction in our Postgres picks the highest-priority task with open slots that matches their language, skill and clearance and whose item they haven't seen, with SKIP LOCKED so claims never wait on each other. It inserts an assignment row, unique on labeler and item, with a 30-minute lease, and decrements open_slots. That unique key means nobody sees an item twice, and it sends the 10% overlap tasks to three different people. Submit needs the lease, else 409. If a browser dies, a cron expires the lease within a minute of its end and gives the slot back; the UI claims only after submit, so a labeler holds at most one lease. I chose Postgres over a Redis sorted set because no-repeat is just a unique key; past 1k claims a second I'd switch. Here I'd do the math: 1M labels a week peaks around 10 claims a second, and a partial index keeps each claim about 5 ms."
 
 ### Step 2 · DD2 Quality: gold questions, agreement, trust scores
 
@@ -133,7 +133,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose gold items plus a simple Beta score because they are explainable to labelers and vendors and need no model. Dawid–Skene (learns each labeler's error pattern from overlap alone) is better when most items have several labels; I'd switch if gold became too costly to write.
 
-**In the interview:** "About 5% of claims are hidden gold items; a cron turns gold accuracy and agreement on overlap tasks into a trust score per labeler and skill, and labels from paused labelers are excluded, not deleted."
+**In the interview:** "About 5% of claims return a hidden gold item with an expert answer; new labelers get 20% gold and only overlap tasks. On overlap tasks, items where labelers split go to expert review as ambiguous, not as errors. A cron every 10 minutes turns gold accuracy, as a Beta estimate, plus peer agreement into a trust score per labeler and skill, and flags anyone far faster than others or always picking the same position. Below the threshold they're paused, their recent labels are marked excluded, never deleted, and those slots reopen. Gold that over half of labelers miss is pulled for review. I chose gold plus a Beta score because labelers and vendors can understand it; Dawid-Skene is better when most items have several labels. Here I'd do the math: 200 labels a week at 5% is 10 gold a week, so gold takes 1 to 2 weeks, while speed and position flags catch spammers within a day."
 
 ### Step 3 · DD3 Datasets: immutable snapshots with lineage
 
@@ -156,7 +156,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose Postgres plus Parquet manifests because data is \~150 GB/year of Parquet and one job writes it. Iceberg or Delta (time travel) is better when many teams query labels ad hoc; I'd switch past tens of TB or many writers.
 
-**In the interview:** "Every response stores its checkpoint, sampling settings and prompt version; labels are append-only, and an export job writes an immutable Parquet snapshot plus manifest as of time T, so training cites name@version."
+**In the interview:** "I keep lineage and never edit labels. Each response stores its checkpoint hash, sampling settings and seed, and system prompt version; each label its rubric version. Labels are append-only: a correction is a new row and an exclusion is a timestamped flag, so the state as of time T is queryable. The export job runs one query as of T, applies the filter policy, and writes Parquet to S3, plus a manifest with T, the policy and a content hash. Training cites name at version. If the export crashes, there's no manifest, so a half export is invisible, and rerunning as of T gives the same files. I chose Postgres plus Parquet manifests over Iceberg or Delta because one job writes about 150 GB a year; at tens of terabytes or many writers I'd switch. Here I'd do the math: 1M labels a week at 10 KB is 10 GB raw, about 3 GB of Parquet, and 6 months hot in Postgres is about 250 GB."
 
 ### Step 4 · DD4 Sensitive content and labeler wellbeing
 
@@ -180,4 +180,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose one pool with clearance filters because it reuses the claim query and keeps one QC system. A fully separate pool and tool is better when legal or a vendor contract requires physical isolation; I'd switch if a campaign demanded that.
 
-**In the interview:** "A safety classifier tags every task with a category and severity; the claim filters by each labeler's clearance and opt-ins with a daily exposure cap, sensitive content is blurred, and tasks are visible only under a lease."
+**In the interview:** "Harmful content hurts labelers to see and users if it leaks. A safety classifier tags every prompt and response with a category and severity, and the task keeps the highest; illegal material never becomes a task. The claim query then adds filters: severity within the labeler's clearance, a category they opted into, and their daily exposure row under its cap, which also forces breaks. Skipping as distressing never hurts trust. Sensitive content is blurred until clicked, a task is visible only under a live lease, and every view is audited. If the classifier is down, new tasks get the highest severity, so it fails closed. I chose one pool with clearance filters because it reuses the claim query and one quality system; a physically separate pool is better when legal or a vendor contract demands it. Here I'd do the math: about 10% sensitive is 100k tasks a week, 20k a workday; at a cap of 50 a day that needs at least 400 cleared labelers online."

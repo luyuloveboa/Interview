@@ -101,7 +101,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose multi-LoRA batching (built into vLLM) because 100k adapters then cost storage, not GPUs, for \~10–20% overhead. A merged deployment per adapter is better when one adapter has steady traffic filling whole replicas and needs base-model latency; I'd do that for adapters above \~1 replica of sustained load.
 
-**In the interview:** "One base copy per replica serves \~100 adapters batched together with a multi-LoRA kernel, as in vLLM: \~10–20% overhead instead of a GPU per adapter. Prefix cache keys include adapter and tenant."
+**In the interview:** "Each replica holds one base model copy and serves many adapters batched together with a multi-LoRA kernel, as vLLM does. Adapters are never merged into the base, so the shared base matmuls run together and one SGMV launch applies each request's own adapter, for about 10 to 20% overhead instead of a GPU per adapter. I'd use a merged deployment only for an adapter with a full replica of steady load that needs base-model latency. Adapters share one paged GPU pool with the KV cache, and the prefix cache key includes adapter and tenant, so tenants never share entries. If a replica dies, its adapters reload elsewhere from S3, so nothing is lost. Here I'd do the math: an 8B base takes 16 of 80 GB, and about 5 GB holds 60 to 100 adapters. The 90% of 5k requests a second on 8B, at about 10 per replica, needs about 450 GPUs; plus about 400 for 70B, about 1k GPUs."
 
 ### Step 2 · DD2 Routing and cold adapters
 
@@ -123,7 +123,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose 2 hashed replicas + spill: the Router stays stateless, adapters stay warm, and spill absorbs a hot adapter. Load-aware placement that widens a hot adapter's set (or dedicated replicas) is better when a few adapters carry a large share of traffic; I'd add it if spill makes replicas thrash their GPU slots.
 
-**In the interview:** "Each adapter hashes to two replicas; the Router picks the less-loaded one and spills anywhere only when both are full. Replicas keep \~100 adapters on GPU and \~1k in RAM, so a cold load from S3 is about a second."
+**In the interview:** "Consistent hashing gives each adapter two replicas of its base; the Router picks the less-loaded one and spills anywhere only when both are saturated. Each replica caches about 100 adapters on GPU and about 1k in host RAM, LRU at each, with S3 behind. A miss loads from S3 to RAM in half a second to a second, then to GPU in about 10 ms, and only that request waits; the batch keeps running. I chose two hashed replicas plus spill because the Router stays stateless and spill absorbs a hot adapter; I'd add load-aware placement if spill made replicas thrash their GPU slots. If a replica dies, the other copy keeps serving warm, the next replica on the ring loads it on first use. Here I'd do the math: about 4.5k 8B adapters called per hour, times 2, over 450 replicas is about 20 each, well inside 100 GPU slots, so most calls are warm."
 
 ### Step 3 · DD3 A shared, preemptible training pool
 
@@ -144,7 +144,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose Kueue on our Kubernetes because it already does gang admission, quotas, fair share and preemption, so there is no scheduler to build. A custom scheduler is better at thousands of GPUs, when many base models no longer fit on every node's disk, or jobs need tight topology-aware packing; I'd build one if Kueue leaves over \~20% of GPUs idle.
 
-**In the interview:** "Training runs on one shared Kubernetes pool with Kueue for priority, fair share, gang admission and preemption. Jobs checkpoint every \~10 minutes, so a preemption or a lost node costs minutes, not the job."
+**In the interview:** "Training runs on one shared Kubernetes pool with Kueue, which admits jobs by priority and per-tenant fair share, each as a whole gang or not at all. I chose Kueue because it already does gang admission, quotas and preemption, so there's no scheduler to build; I'd build one at thousands of GPUs, or if Kueue left over 20% idle. Small jobs share a node, with base weights on local disk, so a job loads them in seconds. Jobs checkpoint adapter and optimizer state to S3 every 10 minutes, preemptions first, so a lost node costs at most 10 minutes. Three failures on its own code or data mark a job failed; preemptions don't count. Here I'd do the math: LoRA is about 4 times params times tokens, so 8B times 30M tokens is about 10 to the 18 FLOPs, about 40 GPU-minutes at 40% of H100 peak. 2k jobs a day, 10% on 70B, keeps about 100 GPUs busy, so about 250 for a 2x peak."
 
 ### Step 4 · DD4 Data checks and tenant isolation
 
@@ -165,4 +165,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose validation as an async step in the Fine-tune API: at \~2k jobs/day the checks are cheap CPU work with the same data access. A separate validator service is better when scans get heavy (large files, GPU safety classifiers) and need their own scaling; I'd split it out if validation starts slowing the API.
 
-**In the interview:** "Validation runs as an async step in the Fine-tune API before a job is queued, so bad data fails in minutes with row errors, not after GPU hours. Isolation is per-tenant KMS keys plus owner checks at Router and replica."
+**In the interview:** "Validation is an async step in the Fine-tune API: schema, duplicates and a PII and safety scan on upload; token counts and a cost estimate on job creation. Failures come back as row-level errors, so bad data fails in minutes, not after GPU hours. A crashed validation task is retried, idempotent by file_id, so nothing skips the checks. I kept it in the API because the checks are cheap CPU work with the same data access; I'd split out a validator service if scans got heavy enough to slow the API. For isolation, each tenant's data and adapters use that tenant's KMS key, the Router checks the caller owns the model, and the replica checks the tenant tag again. Deleting a tenant evicts its models and keys from every replica, then destroys the key. Here I'd do the math: 2k jobs a day is about one every 40 seconds, so validation fits inside the API."
