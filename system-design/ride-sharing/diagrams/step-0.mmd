@@ -1,0 +1,11 @@
+flowchart LR
+RA[Rider app: estimate · request, track driver] -- "estimate · request" --> RS[Ride service: rides · status]
+RA -- "poll driver position" --> LS[Location service: driver WebSockets, latest position]
+RS --> RDB[(Ride DB: Postgres, rides · drivers)]
+RS -- "quote · match" --> DS[Dispatch service: quote · match, offers]
+DS -- "route · ETA" --> MAPS[Maps API: route · ETA]
+DS -- "nearby · offer" --> LS
+LS -- "UPDATE · box query" --> LDB[(Location DB: Postgres, driver → lat, lng)]
+DA[Driver app: GPS every 4 s, accept · trip steps] -- "GPS · offers · steps" --> LS
+classDef ext fill:#fff,stroke:#8c8c8c
+class RA,DA,MAPS ext

@@ -1,0 +1,13 @@
+flowchart LR
+RA[Rider app: estimate · request, track driver] -- "estimate · request" --> RS[Ride service: conditional offer · accept]
+RA -- "poll driver position" --> LS[Location service: driver WebSockets, demand counts]
+RS -- "conditional UPDATE" --> RDB[(Ride DB: Postgres, offer on driver row · ride lease)]
+RS -- "signed quote · match" --> DS[Dispatch service: surge every 30 s, hot-cell batches]
+DS -- "route · ETA" --> MAPS[Maps API: route · ETA]
+DS -- "nearby · offer · demand" --> LS
+LS -- "HSET · ZADD · INCR demand" --> LST[(Location store: Redis, cells · demand · surge)]
+DA[Driver app: GPS every 4 s, accept · trip steps] -- "GPS · offers · steps" --> LS
+classDef new stroke:#f60,stroke-width:3px
+class DS,LS,LST new
+classDef ext fill:#fff,stroke:#8c8c8c
+class RA,DA,MAPS ext
