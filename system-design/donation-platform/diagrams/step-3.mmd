@@ -1,20 +1,16 @@
 flowchart LR
 D[Donor page: key per form load] -- "static page" --> CDN[CDN: page and total, 2 s TTL]
-D -- "POST, 202 at once" --> API[API servers: insert row + enqueue; webhook endpoint]
+D -- "POST, 202 at once" --> API[API servers: insert row only; webhook endpoint]
 API -- "insert, state received" --> DB[(SQL DB x4 shards: + append-only ledger)]
-API -- "donation_id" --> Q[(Donation queue: delayed retries)]
 PSP -- "signed webhook: conditional update" --> API
-Q --> W[Charge workers x50: 2k/s cap, breaker; resolver, total, receipt crons]
-W -- "charge, key = donation_id; look up unknown" --> PSP[Payment processor]
-W -- "retryable: backoff + jitter; replay" --> Q
-W -- "result + ledger entry" --> DB
+W[Charge workers x50: 2k/s cap, breaker; resolver, total, receipt, reconcile, payout crons] -- "charge, key = donation_id; look up unknown" --> PSP[Payment processor]
 TV[Site and TV total] -- "poll every 5 s" --> CDN
 CDN -- "origin read" --> API
-PSP -- "daily settlement report" --> SJ[Settlement job: reconcile daily, pay out day 14]
-SJ -- "join per shard, source keys, balances" --> DB
-SJ -- "exceptions, batch total" --> FIN[Finance: review, approve batch]
-SJ -- "refund late charges; transfer, key = payout_id" --> PSP
+PSP -- "daily settlement report" --> W
+W -- "claim rows; result + ledger entry; reconcile per shard, source keys" --> DB
+W -- "exceptions, batch total" --> FIN[Finance: review, approve batch]
+W -- "refund late charges; day 14 transfer, key = payout_id" --> PSP
 classDef new stroke:#f60,stroke-width:3px
-class DB,W,SJ,FIN new
+class DB,W,FIN new
 classDef ext fill:#fff,stroke:#8c8c8c
 class D,PSP,TV,CDN,FIN ext

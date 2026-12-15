@@ -1,0 +1,10 @@
+flowchart LR
+CL[Clients: client_msg_id · resend, dedup by seq] -- "WebSocket" --> GW[WebSocket gateway: ~200k sockets each, registers routes]
+GW -- "register route" --> RD[(Redis: routes, device → gateway)]
+GW -- "send · deliver" --> CH[Chat service: conditional write, seq · dedup]
+CH -- "routes" --> RD
+CH -- "conditional write" --> MS[(Message store: by conversation, seq, head + dedup rows)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext
+classDef new stroke:#f60,stroke-width:3px
+class CL,CH,MS new

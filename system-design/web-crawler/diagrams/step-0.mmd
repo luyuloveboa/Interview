@@ -1,0 +1,7 @@
+flowchart LR
+SEED[Seed URLs: starting list] -- "seed" --> F[URL frontier: queue of URLs]
+F -- "URL · links" --> CW[Crawler workers: fetch · parse · store]
+CW -- "GET" --> WEB[Websites: pages · robots.txt]
+CW -- "text" --> TS[(Text store: S3, text per page)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class SEED,WEB ext

@@ -1,0 +1,12 @@
+flowchart LR
+CL[Clients: SDK · apps] -- "files · batches" --> API[Batch API: + validate, split into shards]
+API -- "files" --> FS[(Files: S3 · inputs, results)]
+API -- "batches" --> DB[(Batch DB: claim GSI by, earliest deadline)]
+DB -- "claim · commit" --> BW[Batch workers: + earliest deadline, prefix grouping]
+BW -- "inputs · chunks" --> FS
+BW -- "batch · 429s" --> INF[Inference fleet: online first · batch, token budget · preempted · 429]
+ON[Online API: interactive traffic] -- "priority" --> INF
+classDef new stroke:#f60,stroke-width:3px
+class DB,BW new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,ON ext

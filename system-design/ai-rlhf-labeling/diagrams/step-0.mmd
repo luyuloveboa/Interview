@@ -1,0 +1,9 @@
+flowchart LR
+LAB[Labelers: about 5k · web UI] -- "next · submit" --> LS[Labeling service: next task · submit, job: generate tasks]
+RES[Researchers: campaigns · exports] -- "campaign" --> LS
+LS -- "sample" --> ME[Model endpoints: policy checkpoints]
+LS -- "read · write · insert tasks" --> DB[(Labeling DB: Postgres, tasks · labels)]
+DB -- "dump" --> S3[(S3: JSONL dumps)]
+S3 -- "read v" --> RM[Reward-model training]
+classDef ext fill:#fff,stroke:#8c8c8c
+class LAB,RES,ME,RM ext

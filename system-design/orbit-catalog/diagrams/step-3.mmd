@@ -3,16 +3,14 @@ SEN[Sensors at sites: GPS-disciplined clocks] -- "measurements, time quality" --
 GW -- "batches; fetch plan" --> API[API, stateless: ingest, plan fetch, reads, ephemeris cache]
 API -- "acked ids; plan if changed" --> GW
 GW -- "tasks: object orbits" --> SEN
-API -- "state new; replica reads" --> PG[(Postgres + replicas: tracklets, objects, plans, history)]
-PL[Planner worker: calibration, snapshot every 10 min, tasker every 15 min] -- "degraded sensors; plan per sensor, plan_version" --> PG
-PG -- "repeatable read" --> PL
-PL -- "catalog-seq + delta; latest snapshot" --> OS[(Object store: snapshots + deltas)]
-PG -- "change feed by catalog_seq" --> AW[Association workers: catalog in memory, sieve, gate]
-AW -- "claim new; match + dirty row" --> PG
-FW[Orbit fitters: re-fit from stored set; leased linker job] -- "claim dirty; orbit, version check; new objects" --> PG
+API -- "state new; replica reads" --> PG[(Postgres + replicas: tracklets, objects, plans, history, job leases)]
+PG -- "change feed by catalog_seq; repeatable read" --> OW[Orbit workers: associate, fit · leased linker, calibration, snapshot every 10 min, tasker every 15 min]
+OW -- "matches, orbits, new objects; plan per sensor, plan_version" --> PG
+OW -- "catalog-seq + delta" --> OS[(Object store: snapshots + deltas)]
+OS -- "latest snapshot for tasker" --> OW
 USR[Operators, screening] -- "pin snapshot + changes" --> OS
 USR -- "objects, as_of, ephemeris, changes" --> API
 classDef new stroke:#f60,stroke-width:3px
-class GW,API,PG,PL,OS new
+class GW,API,PG,OW,OS new
 classDef ext fill:#fff,stroke:#8c8c8c
 class SEN,USR ext

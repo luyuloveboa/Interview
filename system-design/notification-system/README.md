@@ -53,7 +53,7 @@ Auth: mTLS between services; each sending service has a quota
 **Used by the deep dives**
 
 - **send claim** (DD1, Redis): id:channel → sending / sent
-- **scheduled** (Notification DB): (minute bucket, shard) → notification ids, used by send_at, quiet hours, digests (DD3)
+- **scheduled** (Notification DB): (minute bucket, shard) → notification ids, used by send_at and quiet hours (DD3)
 - **campaign + chunk** (DD4): campaign_id, status, chunk_n → offset range in the segment export, cursor (last offset produced), claim_owner + claim_until (taken by a conditional write, renewed while working), done
 
 ## Part 2 · Design, step by step
@@ -144,8 +144,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Category decides the rules: security and OTP bypass quiet hours and limits; transactional respects opt-outs; marketing also needs explicit opt-in (email unsubscribe, SMS consent)
 - Preferences come from Notification DB with a 1-min local cache; an opt-out applies within a minute
 - Quiet hours (user's time zone): non-urgent → a row in the scheduled table for when they end; the minute poller re-runs it through the same checks
-- Per-user limits: INCR user:channel:hour and user:marketing:day in Redis (e.g. ≤ 5 pushes/hour, ≤ 3 marketing/day); over the limit → suppressed, or folded into a digest
-- Digest: low-value events (likes) append to the user's digest list; the first one schedules one send in 1 h that renders "12 new likes"
+- Per-user limits: INCR user:channel:hour and user:marketing:day in Redis (e.g. ≤ 5 pushes/hour, ≤ 3 marketing/day); over the limit → suppressed
 
 **Size:** 500M preference rows × \~200 B ≈ 100 GB; counters \~60k INCR/s at peak, trivial for Redis
 
@@ -153,7 +152,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose checking once at accept time plus a re-check when scheduled rows fire because it keeps workers simple and the window is about a minute. Checking in the worker right before sending is better when queues back up for hours; I'd add it if lag regularly passed minutes.
 
-**In the interview:** "Before enqueue, the Notification service applies the category's rules. Security and OTP bypass quiet hours and limits; transactional respects opt-outs; marketing also needs explicit opt-in. During quiet hours in the user's time zone, a non-urgent send becomes a row in the scheduled table, and the minute poller re-runs it through the same checks. Per-user limits are Redis counters per channel per hour and marketing per day; over the limit it's suppressed or folded into a digest, so twelve likes become one push. If Redis is down, limits fail open for transactional and closed for marketing; if preferences are unreadable, only security goes and the rest waits. I chose checking at accept time, plus a re-check when scheduled rows fire, over checking in the worker right before sending, because workers stay simple; I'd add the worker check if lag regularly passed minutes. Here I'd do the math: 500M preference rows at about 200 bytes is 100 GB, and about 60k counter increments a second is trivial for Redis."
+**In the interview:** "Before enqueue, the Notification service applies the category's rules. Security and OTP bypass quiet hours and limits; transactional respects opt-outs; marketing also needs explicit opt-in. During quiet hours in the user's time zone, a non-urgent send becomes a row in the scheduled table, and the minute poller re-runs it through the same checks. Per-user limits are Redis counters per channel per hour and marketing per day; over the limit it's suppressed. If Redis is down, limits fail open for transactional and closed for marketing; if preferences are unreadable, only security goes and the rest waits. I chose checking at accept time, plus a re-check when scheduled rows fire, over checking in the worker right before sending, because workers stay simple; I'd add the worker check if lag regularly passed minutes. Here I'd do the math: 500M preference rows at about 200 bytes is 100 GB, and about 60k counter increments a second is trivial for Redis."
 
 ### Step 4 · DD4 100M-user campaigns in their own lane
 

@@ -1,0 +1,6 @@
+flowchart LR
+CS[Calling services: auth · orders · social, marketing console] -- "POST /notifications" --> NS[Notification service: prefs · render · send, poll send_at]
+NS -- "rows · prefs" --> DB[(Notification DB: Cassandra · rows, prefs · devices)]
+NS -- "send, sync" --> PR[Providers: APNs · FCM, SMS · email vendors]
+classDef ext fill:#fff,stroke:#8c8c8c
+class CS,PR ext

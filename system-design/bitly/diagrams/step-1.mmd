@@ -1,0 +1,8 @@
+flowchart LR
+C[Client: browser · app, create · open links] -- "create · redirect" --> GW[API gateway: rate limit per IP]
+GW --> US[URL service: base62 of scrambled id]
+US -- "id block · insert · lookup" --> DB[(URL DB: Postgres, + id sequence)]
+classDef new stroke:#f60,stroke-width:3px
+class US,DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class C ext

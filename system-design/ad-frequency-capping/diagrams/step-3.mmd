@@ -10,8 +10,8 @@ BC -- "append, ack once on 3 replicas" --> LOG[(Impression log: partitioned by v
 LOG -- "one partition, in order" --> UP[Counter updaters: one writer, dedup by id]
 UP -- "CAS write: counts + ids" --> CS
 CS -- "hourly snapshot" --> OS
-LOG --> REP[Billing and reporting]
+LOG --> REP[Billing and reporting: Ad Click Aggregator pipeline, below the line]
 classDef new stroke:#f60,stroke-width:3px
 class DB,SB,OS,AS new
 classDef ext fill:#fff,stroke:#8c8c8c
-class ADV,PL ext
+class ADV,PL,REP ext

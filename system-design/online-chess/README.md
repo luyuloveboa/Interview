@@ -50,9 +50,9 @@ Auth: user session for HTTP; the WebSocket uses the short-lived game_token
 
 **Core**
 
-- **player**: player_id PK, username, region
-- **rating**: (player_id, time_control) PK, rating, deviation (Glicko-2), games_played
-- **game**: game_id PK, white_id FK, black_id FK, time_control, status (active / finished / aborted), result, owner_epoch, started_at, ended_at, ended_bucket (GSI key ended_hour#(hash(game_id) mod 10), DD4) (from DD3: a header item next to its moves)
+- **player**: player_id PK, username, region (from DD3: an item in the Game store)
+- **rating**: (player_id, time_control) PK, rating, deviation (Glicko-2), games_played (from DD3: an item in the Game store)
+- **game**: game_id PK, white_id FK, black_id FK, time_control, status (active / finished / aborted), result, owner_epoch, started_at, ended_at, ended_bucket (sparse GSI key hash(game_id) mod 10, sorted by ended_at; removed once rated, DD4) (from DD3: a header item next to its moves)
 - **move**: (game_id, ply) PK, uci, white_ms_left, black_ms_left
 
 **Used by the deep dives**
@@ -61,7 +61,7 @@ Auth: user session for HTTP; the WebSocket uses the short-lived game_token
 - **active_game** (Game DB): player_id PK → game_id, so nobody is in two games
 - **shard_owner** (etcd): shard (= hash(game_id) mod \~4k) → game server, epoch
 - **leaderboard** (same Redis as the queue): sorted set per time control + rating hash {rating, deviation}
-- **processed_game** (Rating DB): game_id PK, so a game's rating update is applied once
+- **processed_game** (Game store): game_id PK, so a game's rating update is applied once
 
 ## Part 2 · Design, step by step
 
@@ -77,7 +77,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 2 · play:** both clients open a WebSocket to any Game service instance. Each move is validated, saved to Game DB and sent to the opponent
 
-**Core 3 · leaderboard:** Rating service runs ORDER BY rating on Rating DB. When a game ends, Game service calls Rating service to update both ratings
+**Core 3 · leaderboard:** Rating service runs ORDER BY rating on Game DB, which also holds players and ratings. When a game ends, Game service calls Rating service to update both ratings
 
 **Why start here:** the shortest path that covers all three core requirements; make it clear first, then fix problems one at a time
 
@@ -146,7 +146,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** a game server can crash mid-game and players' networks drop; the NFR says pause rather than let boards diverge
 
-**Added:** Game store in DynamoDB, written before every ack; resume from the last ply
+**Added:** Game store in DynamoDB, written before every ack; resume from the last ply. It replaces Game DB, so player and rating items move there too (DD4 takes the leaderboard off the database)
 
 - Each game has a header item (game_id, ply 0) holding owner_epoch, players and status; matchmaking creates it with both players' active_game items in one TransactWriteItems; the transaction that writes the result or abort deletes both
 - Each move is one TransactWriteItems: check header epoch = mine, and put (game_id, ply) only if that ply doesn't exist. Only then is it acked and broadcast. Clocks are saved with each move
@@ -156,7 +156,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a slow write means no ack yet; the client shows the move as pending and retrying the same ply is safe
 
-**Trade-off:** I chose DynamoDB with a conditional write per move because 65k writes/s partition cleanly by game_id and one condition gives ordering and fencing. Postgres sharded by game_id also works and is better if the team needs SQL over games; I'd switch if per-write cost dominated the bill.
+**Trade-off:** I chose DynamoDB with a conditional write per move because 65k writes/s partition cleanly by game_id and one condition gives ordering and fencing. Postgres sharded by game_id also works and is better if the team needs SQL over games or players; I'd switch if per-write cost dominated the bill.
 
 **In the interview:** "Every move is one DynamoDB TransactWriteItems before I ack it: check that the header's epoch is mine, and put the game and ply item only if that ply doesn't exist. Only then is it acked and broadcast. If a game server dies, its shards move in about 5 seconds and both clocks pause; the new owner first bumps each game's epoch with a conditional write, then reads the moves and resumes, so a late write from the old server fails the epoch check. If a player's network drops, their clock keeps running, and after about 60 seconds the opponent can claim the win. A slow write shows the move as pending, and retrying the same ply is safe. I chose DynamoDB over sharded Postgres because one condition gives ordering and fencing; I'd switch if per-write cost dominated the bill. Here I'd do the math: 65k moves a second at about 250 bytes is about 1.4 TB a day at peak, so finished games move to S3 after 30 days."
 
@@ -170,12 +170,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** leaderboard sorted sets in the existing match-queue Redis; a retried, idempotent rating call
 
-- On game end the game server calls Rating service, retrying with backoff. Rating service computes Glicko-2 and commits both rating rows with a processed_game row in one transaction, so a retry skips the math; then it writes both players to Redis: ZADD leaderboard:{time_control} and the rating hash that matchmaking reads. A sweeper every minute rates any game finished in the last hour with no processed_game row. It queries the Game store GSI on ended_bucket, ended_hour plus a suffix 0 to 9, so \~800 game ends/s spread over 10 partition keys (\~80/s each) instead of hitting one near DynamoDB's \~1,000 writes/s per key; the sweeper queries all 10 keys for each hour it covers
+- On game end the game server's result transaction (not an abort) also sets ended_bucket on the header; then it calls Rating service, retrying with backoff. Rating service computes Glicko-2 and commits both rating items and a processed_game item in one TransactWriteItems in the Game store (processed_game put only if absent; each rating put only if games_played is still the value it read, else reread and retry), so a retry skips the math. Then it writes both players to Redis (ZADD leaderboard:{time_control} and the rating hash that matchmaking reads) and finally removes ended_bucket from the header (idempotent). So the ended_bucket GSI is sparse: it holds only games not yet rated. A sweeper every minute queries its 10 keys for games that ended over a minute ago and rates each one (if processed_game exists, it only redoes the Redis write and the remove); a game stays there until it is rated, however long Rating service is down. The 10 keys spread \~800 sets plus \~800 removes a second to \~160 GSI writes/s per key, under DynamoDB's \~1,000 writes/s per key
 - My rank: ZREVRANK in O(log n); top 100: ZREVRANGE, cached \~5 s; players around me: ZREVRANGE rank − 5 … rank + 5
 - Size: \~800 game ends/s; 10M × \~100 B ≈ 1 GB per time control; read replicas serve ranks
 
-**When things fail:** Redis lost → clients re-join the queue and the leaderboard is rebuilt from Rating DB in a few minutes; Rating service down → retries and the sweeper catch up
+**When things fail:** Redis lost → clients re-join the queue and the leaderboard is rebuilt by scanning the rating items in a few minutes; Rating service down → retries and the sweeper catch up
 
 **Trade-off:** I chose a direct call with retries because it is one RPC per game (\~800/s) and needs no new infrastructure. A game_ended event in Kafka is better when several consumers (stats, anti-cheat, history) need game ends; I'd switch when the second consumer appears.
 
-**In the interview:** "When a game ends, the game server calls Rating service with retries. It computes Glicko-2 and commits both ratings plus a processed_game row in one transaction, so a retry sees that row and skips the math; then it writes both players to the sorted set in our existing Redis. A sweeper every minute lists games finished in the last hour, from a GSI keyed by hour plus a 0 to 9 suffix so ends don't pile onto one key, and rates any without a processed_game row, so a lost call costs about a minute. If Redis is lost, I rebuild the board from Rating DB in minutes. I chose a direct call over a game_ended event in Kafka because it's one RPC per game and no new infrastructure; I'd switch when a second consumer needs game ends. Here I'd do the math: about 800 game ends a second is 800 RPCs, and 10M players at about 100 bytes is about 1 GB per time control, which fits in Redis."
+**In the interview:** "When a game ends, the game server sets ended_bucket on the header and calls Rating service with retries. It computes Glicko-2 and writes both ratings plus a processed_game item in one DynamoDB transaction, so a retry sees that item and skips the math, and each rating write is conditional on games_played, so two updates can't overwrite each other. Then it updates the sorted set in our existing Redis and removes ended_bucket. That makes the GSI sparse: a sweeper every minute lists games not yet rated, so a lost call costs about a minute, however long the outage. If Redis is lost, I rebuild it by scanning the rating items. I chose a direct call over a game_ended event in Kafka because it's one RPC per game and no new infrastructure; I'd switch when a second consumer needs game ends. Here I'd do the math: about 800 game ends a second is 800 RPCs, and 10M players at about 100 bytes is about 1 GB per time control, which fits."

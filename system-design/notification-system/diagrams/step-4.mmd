@@ -1,0 +1,13 @@
+flowchart LR
+CS[Calling services: auth · orders · social, marketing console] -- "POST /notifications" --> NS[Notification service: + campaign fan-out, chunks · cursors]
+NS -- "rows · prefs" --> DB[(Notification DB: + campaigns · chunks, cursors)]
+NS -- "counters" --> R[(Redis: claims · buckets, counters, cancelled set)]
+NS -- "produce" --> K[Kafka: channel × lane, critical · normal, bulk · retry · DLQ]
+K -- "consume · retry" --> W[Channel workers: a pool per lane, bulk ≤ 50% quota]
+W -- "status" --> DB
+W -- "claim" --> R
+W -- "send" --> PR[Providers: APNs · FCM, 2 SMS · 2 email vendors]
+classDef new stroke:#f60,stroke-width:3px
+class NS,DB,R,K,W new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CS,PR ext

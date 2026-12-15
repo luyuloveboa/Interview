@@ -1,0 +1,13 @@
+flowchart LR
+CS[Calling services: auth · orders · social, marketing console] -- "POST /notifications" --> NS[Notification service: prefs · quiet hours, per-user limits]
+NS -- "rows · prefs" --> DB[(Notification DB: + scheduled table, quiet hours)]
+NS -- "counters" --> R[(Redis: claims · buckets, per-user counters)]
+NS -- "produce" --> K[Kafka: per channel, + retry topics · DLQ]
+K -- "consume · retry" --> W[Channel workers: backoff · breakers, provider failover]
+W -- "status" --> DB
+W -- "claim" --> R
+W -- "send" --> PR[Providers: APNs · FCM, 2 SMS · 2 email vendors]
+classDef new stroke:#f60,stroke-width:3px
+class NS,DB,R new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CS,PR ext

@@ -3,22 +3,18 @@ DV[Devices: newest version wins, own limits, override expiry] -- "MQTT telemetry
 BR -- "push whole desired state" --> DV
 BR -- "by device_id" --> KF[(Kafka: telemetry, reported)]
 KF --> SP[Stream processor: rollups, cut vs frozen baseline]
-SP -- "latest values, 15-min averages" --> RD[(Redis: values, conn registry, pending set)]
+SP -- "latest values, 15-min averages, measured cut every 10 s" --> RD[(Redis: values, conn registry, pending set, leases)]
 SP -- "history, late 1-min rollups" --> TS[(Time-series DB: rollups)]
+SP -- "read frozen baselines" --> SH
 KF -- "raw Parquet, 30 days" --> OB[(Object store: raw Parquet)]
-US[Homeowner / operator] --> API[API servers: desired writes, reconciler loop, grid events]
-API -- "live view, registry, pending set" --> RD
+US[Homeowner / operator] --> API[API servers: desired writes, reconciler loop, grid-event planner on a lease]
+API -- "live view, registry, pending set, 15-min averages, measured cut" --> RD
 API -- "history" --> TS
 API -- "WebSocket live usage" --> US
-API -- "settings, reported, create grid event" --> SH[(Cassandra: devices, shadows, grid events, event_device)]
-API -- "publish desired, resend after 30 s" --> BR
+API -- "settings, reported, grid events, expiring overrides, baselines" --> SH[(Cassandra: devices, shadows, grid events, event_device)]
+API -- "publish desired, resend after 30 s, one batch per broker" --> BR
 KF -- "reported" --> API
-PL[Planner + standby: pick, fan out, loop] -- "override_version, expiring overrides, baselines" --> SH
-PL -- "15-min averages, brokers" --> RD
-PL -- "one batch per broker" --> BR
-SP -- "measured cut every 10 s" --> PL
-SP -- "read frozen baselines" --> SH
 classDef new stroke:#f60,stroke-width:3px
-class DV,BR,SP,API,SH,PL new
+class DV,BR,SP,API,SH,RD new
 classDef ext fill:#fff,stroke:#8c8c8c
 class DV,US ext

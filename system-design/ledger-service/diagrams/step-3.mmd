@@ -1,7 +1,6 @@
 flowchart LR
 C[Callers: outbox, same key, batch posts] -- "POST /transactions, idempotency key" --> API[Ledger API: as-of reads, reversals]
-API -- "owner to shard, cached" --> DIR[(Directory: merchant to shard)]
-API -- "locked check or unrolled append" --> PG[(Postgres x32 shards: insert-only, snapshots, recon_item on shard 0)]
+API -- "locked check or unrolled append; directory cached" --> PG[(Postgres x32 shards: insert-only, snapshots, directory + recon_item on shard 0)]
 PG -- "replica replayed past safe_time" --> SW[Shard worker: leg 2, roller, hour close, daily recon]
 SW -- "snapshots, open items" --> PG
 SW -- "export + chained digest" --> OBJ[(Object store: write-once, 7 years)]

@@ -9,7 +9,7 @@ Q -- "last 2 h" --> TS
 Q -- "blocks, rollups" --> S3
 API -- "save rule" --> RDB[(Rule DB: Postgres, alert_state = outbox)]
 AE[Alert evaluators x50 shards: leader + standby, watermark, notify loop] -- "rule queries every 10 s" --> Q
-AE -- "CAS on lease epoch; claim, mark" --> RDB
+AE -- "CAS on lease epoch · mark sent" --> RDB
 AE -- "consumer lag watermark" --> K
 AE -- "send with dedup key" --> PR[Providers: email, Slack, PagerDuty]
 classDef new stroke:#f60,stroke-width:3px

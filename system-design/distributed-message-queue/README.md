@@ -32,7 +32,7 @@ Out of scope: exactly-once transactions across partitions, cross-region replicat
 
 - Produce(topic, partition, record batch, acks, producer_id, epoch, base_seq) → base offset
 - Fetch(topic, partition, offset, max_bytes) → record batches up to the high-watermark
-- JoinGroup / Heartbeat (group_id) → assigned partitions · CommitOffset(group, topic, partition, offset) · FetchOffset
+- JoinGroup / Heartbeat (group_id) → assigned partitions, generation · CommitOffset(group, generation, topic, partition, offset) · FetchOffset
 - Metadata(topics) → partition → leader broker (any broker answers)
 
 **Below the line**
@@ -95,6 +95,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Producers wait ≤ 5 ms, put the batches for all partitions led by one broker into one request, and compress (lz4 / zstd); the broker appends the batch as is: the same bytes on disk, on the wire and to consumers
 - Writes go to the page cache, with no fsync per message; durability comes from replicas (DD2)
 - Consumers read from an offset; tail reads hit the page cache and go out with sendfile (zero-copy disk → socket)
+- Hot key: one key stays on one partition to keep its order, so it is capped at one leader's throughput (far above the average partition's 10 GB/s ÷ 20k = 0.5 MB/s). More partitions don't help one key and salting it breaks its order, so a hot producer picks a finer key or is rate-limited
 
 **Size:** \~200 brokers (12 × 16 TB HDD each) for 18 PB; 30 GB/s of writes incl. replicas ÷ 200 ≈ 150 MB/s sequential per broker (\~1.2 Gbps in, \~2 Gbps out: 25 GbE is plenty); \~200 GB page cache per broker ≈ the last \~22 min of its writes (200 GB ÷ 150 MB/s incl. follower copies)
 
@@ -120,7 +121,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Controller: 3 nodes run Raft over a metadata log (topics, replicas, leader, ISR, leader epoch; consumer offsets until DD3); brokers heartbeat and fetch its changes
 - Leader lost → the controller picks a new leader from the ISR and bumps the leader epoch; replicas truncate to the new leader's log at that epoch. If every ISR replica is lost, the partition waits offline (no unclean election)
 
-**Size:** replication adds 20 GB/s; \~20k partitions × 3 = 60k replicas ≈ 300 per broker; leaders spread evenly
+**Size:** replication adds 10 GB/s × 2 followers = 20 GB/s; \~20k partitions × 3 = 60k replicas ÷ 200 brokers ≈ 300 per broker; leaders spread evenly
 
 **When things fail:** a broker dies → after \~10 s without heartbeats its partitions get new leaders; producers retry (no duplicates, DD4). A zone is lost → \~10 s later the ISR shrinks to 2, writes continue. Controller leader dies → Raft elects another in seconds
 
@@ -134,23 +135,24 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD3 · Share partitions, resume after crashes
 
-**Problem:** consumers must split partitions, survive crashes and resume; tens of thousands of offset commits a second would swamp the controller
+**Problem:** consumers must split partitions, survive crashes and resume; \~12k offset commits a second would load the controller's single Raft log
 
 **Changed:** a broker coordinates each group; offsets go to a compacted internal topic
 
 - A group's coordinator is the leader of partition hash(group_id) mod 50 of the __consumer_offsets topic (replicated like any other)
 - Members join and heartbeat; the coordinator assigns each partition to exactly one member, so order per partition holds within the group
+- Each rebalance bumps the group's generation; commits carry it and the coordinator rejects a commit from an old generation, so a consumer that paused past the session timeout can't overwrite the new owner's offset
 - Rebalances are incremental: only partitions that move are paused; a restarting member keeps its partitions if it rejoins within the session timeout (static membership)
 - A consumer commits (group, topic, partition) → next offset after processing, every \~5 s: at-least-once; the coordinator keeps the latest in memory
 - Lag = high-watermark − committed offset, per partition; alert on it
 
-**Size:** \~100k (group, partition) pairs committed every 5 s ≈ 20k tiny writes/s, spread over 50 partition leaders
+**Size:** \~3 groups (consumers read \~3× ingress, assumed one full read each) × 20k partitions ≈ 60k pairs, committed every 5 s ≈ 12k tiny writes/s ÷ 50 partition leaders ≈ 240/s each
 
 **When things fail:** a consumer dies → after the \~45 s session timeout its partitions move and the new owner resumes from the last commit (up to \~5 s re-processed). A coordinator dies → the offsets partition's new leader replays it into memory
 
 **Trade-off:** I chose a compacted offsets topic because it reuses the log, replication and elections we already have. Storing offsets in the consumer's own database is better when results go there: one transaction makes them effectively exactly-once; I'd do that for consumers writing to a DB.
 
-**In the interview:** "A broker coordinates each group: the leader of one partition of the internal offsets topic, picked by hashing the group id mod 50. The coordinator gives each partition to exactly one member, so order holds. Rebalances are incremental, so only moved partitions pause. Consumers commit the next offset after processing, every 5 seconds, so delivery is at least once. Offsets go to a compacted, replicated topic because it reuses the log, replication and elections we already have; I'd keep offsets in the consumer's own database when results go there, since one transaction makes them effectively exactly once. If a consumer dies, after the 45-second session timeout its partitions move and the new owner resumes from the last commit, reprocessing up to 5 seconds of messages. Here I'd do the math: about 100k group-partition pairs committing every 5 seconds is 20k tiny writes a second, too many for the controller but easy across 50 log leaders."
+**In the interview:** "A broker coordinates each group: the leader of the offsets topic partition picked by hashing the group id mod 50. The coordinator gives each partition to exactly one member, so order holds. Rebalances are incremental, so only moved partitions pause, and each bumps a generation; a commit from an old generation is rejected, so a paused consumer can't overwrite the new owner's offset. Consumers commit the next offset after processing, every 5 seconds, so delivery is at least once. Offsets go to a compacted topic because it reuses the log, replication and elections; I'd keep offsets in the consumer's own database when results go there, for effectively exactly once. If a consumer dies, after the 45-second session timeout its partitions move and the new owner resumes from the last commit, reprocessing up to 5 seconds of messages. Here I'd do the math: about 3 groups times 20k partitions is 60k pairs; committing every 5 seconds is 12k tiny writes a second, about 240 each across 50 log leaders."
 
 ### Step 4 · DD4 Idempotent producers, retention, compaction
 
@@ -168,7 +170,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Retention: segments roll at 1 GB or 1 h, whichever comes first; a segment is deleted (unlink, cheap) once its newest message is > 7 days old; the size cap is only a safety valve, set above 7 days of data (\~90 TB/broker of 192 TB). Hitting it pages on-call
 - Compaction (keyed topics): a background cleaner rewrites old segments keeping the latest value per key; offsets are kept; a null value deletes the key after \~1 day
 
-**Size:** each broker writes \~150 MB/s ≈ 13 TB/day incl. replicas, so it holds \~90 TB (7 days) and deletes \~540 GB of expired segments an hour
+**Size:** each broker writes \~150 MB/s × 86,400 s ≈ 13 TB/day incl. replicas, × 7 days ≈ 90 TB held; 13 TB ÷ 24 h ≈ 540 GB of expired segments deleted an hour
 
 **When things fail:** a producer restarts → new producer_id, so a resend after restart can duplicate (at-least-once); consumers that can't tolerate that dedup by business key. Disk filling → size cap (safety valve) deletes oldest first and pages on-call
 

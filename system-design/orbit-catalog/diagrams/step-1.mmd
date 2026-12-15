@@ -2,12 +2,12 @@ flowchart LR
 SEN[Sensors at sites: GPS-disciplined clocks] -- "measurements, time quality" --> GW[Site gateway: random ids, 14-day journal]
 GW -- "batches over mTLS, newest first" --> API[API: insert if absent, ack after commit; reads]
 API -- "acked ids" --> GW
-API -- "one txn per batch" --> PG[(Postgres + sync standby: tracklets, sensors, catalog)]
-PL[Planner worker: daily calibration cron] -- "degraded sensors, dirty objects" --> PG
+API -- "one txn per batch" --> PG[(Postgres + sync standby: tracklets, sensors, catalog, job leases)]
+OW[Orbit workers: leased daily calibration job] -- "degraded sensors, dirty objects" --> PG
 PROC[Processor: nearest predicted object, update orbit] --> PG
 TSK[Tasker: daily plan] -- "plans" --> SEN
 USR[Operators, screening] -- "GET objects" --> API
 classDef new stroke:#f60,stroke-width:3px
-class SEN,GW,API,PG,PL new
+class SEN,GW,API,PG,OW new
 classDef ext fill:#fff,stroke:#8c8c8c
 class SEN,USR ext

@@ -1,0 +1,11 @@
+flowchart LR
+C[Client: browser · app, create · open links] -- "GET /{code}" --> CDN[CDN: caches 302s briefly, 404 rate limit]
+C -- "create" --> GW[API gateway: POST /urls only, rate limit per IP]
+CDN -- "miss" --> US[URL service: code to 302, base62 of scrambled id]
+GW --> US
+US -- "lookup" --> R[(URL cache: Redis, code to URL · expiry)]
+US -- "miss · id block · insert" --> DB[(URL DB: Postgres, + id sequence)]
+classDef new stroke:#f60,stroke-width:3px
+class CDN,GW,US,R new
+classDef ext fill:#fff,stroke:#8c8c8c
+class C ext

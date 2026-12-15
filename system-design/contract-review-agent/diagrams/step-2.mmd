@@ -2,11 +2,10 @@ flowchart LR
 LW[Lawyer UI] -- "upload, start review" --> API[API servers: parse, decide with overlap check, export tracked changes]
 API -- "files, exports" --> OS[(Object store: files, prompts, outputs, exports)]
 API -- "clauses, 50 rule tasks" --> DB[(Relational DB: clauses, findings, anchored edits, audit events)]
-API -- "embed each clause once" --> GW[Model gateway: per-firm token quota]
+API -- "embed each clause once" --> LLM[Model provider: large, small, embedding models]
 W[Rule workers: leased task, validate quotes, re-check edit] -- "lease task, anchored findings + audit" --> DB
-W -- "JSON verdict, quotes, edits; re-check" --> GW
+W -- "JSON verdict, quotes, edits · re-check" --> LLM
 W -- "full prompts, outputs" --> OS
-GW -- "large model; small for missing check; embeddings" --> LLM[Model provider: large, small, embedding models]
 LW -- "accept, reject or modify each edit" --> API
 classDef new stroke:#f60,stroke-width:3px
 class API,OS,DB,W new

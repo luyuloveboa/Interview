@@ -48,7 +48,7 @@ Auth: user JWT on every call; the stream uses its short-lived stream token
 
 **Core**
 
-- **conversation**: partition user_id, clustered by conversation_id (ULID, newest first, so it is also the chat list); title, last_activity_at, deleted_at
+- **conversation**: partition user_id, clustered by conversation_id (ULID, newest first, so it is also the chat list); title, deleted_at
 - **message**: partition (conversation_id, bucket), message_id (ULID); parent_id, role (user / assistant), content, generation_id (replies only), tokens; a reply has no state of its own: its generation's state is the one source
 
 **Used by the deep dives**
@@ -137,7 +137,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Why vLLM:** continuous batching and paged KV cache keep GPUs busy; Kubernetes manages the nodes. The scheduler starts from an open-source router (llm-d, KServe, Ray Serve) with our tier rules on top. It only places requests, so it isn't on the per-token path
 
-**Size:** \~30k messages/s at peak → one reserve and one settle each, a Lua call under 1 ms. Replicas = 300k concurrent streams at peak ÷ what one replica holds
+**Size:** \~30k messages/s at peak → one reserve and one settle each, a Lua call under 1 ms. Replicas = 300k concurrent streams ÷ streams per replica. Assume one 8-GPU replica of a 70B model: about 500 GB left for KV cache, about 320 KB per token, so a 4k-token context is about 1.3 GB and a replica holds about 300 to 400 streams → 300k ÷ about 300 ≈ 1,000 replicas ≈ 8k GPUs at peak
 
 **When things fail:**
 
@@ -147,7 +147,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose to admit by token cost and free KV-cache memory over a fixed number of requests per replica, because one long prompt can take many times the memory of a short one; counting requests is fine when prompts are short and uniform. Limits live in the Redis we already run, not a separate rate limiter service; a dedicated service is better once many products share the same limits.
 
-**In the interview:** "A GPU scheduler sits in front of a large-model pool and a small-model pool, with queues by model and priority, paid ahead of free. I admit by cost, not request count: prompt tokens plus max_tokens, and a request only goes to a replica with enough free KV-cache memory, because that's the real limit; counting requests only works when prompts are uniform. Limits are two checks: the gateway counts requests per minute, and Chat reserves tokens in a Redis bucket keyed by generation_id, so a retry can't reserve twice, then settles once with the real count. If the worker crashes, the reservation's 10-minute TTL gives the tokens back. When the queue is full I return 429 with Retry-After; under overload free traffic falls back to the small model, and long free generations can be preempted. Here I'd do the math: 30k messages a second at peak is 30k reserves and 30k settles, each under 1 ms, and 300k concurrent streams divided by what one replica holds gives the replica count."
+**In the interview:** "A GPU scheduler sits in front of a large-model pool and a small-model pool, with queues by model and priority, paid ahead of free. I admit by cost, not request count: prompt tokens plus max_tokens, and a request only goes to a replica with enough free KV-cache memory, the real limit; counting requests only fits uniform prompts. The gateway counts requests per minute, and Chat reserves tokens in a Redis bucket keyed by generation_id, so a retry can't reserve twice, then settles once with the real count; a 10-minute TTL returns a crashed worker's tokens. When the queue is full I return 429 with Retry-After; under overload free traffic falls back to the small model. Here I'd do the math: 30k messages a second is 30k reserves and 30k settles, each under 1 ms. Assuming a 70B model on 8 GPUs, about 500 GB of KV cache at about 1.3 GB per 4k-token stream holds about 300 streams, so 300k streams need about 1,000 replicas, about 8k GPUs."
 
 ### Step 3 · DD3 Reliability: idempotent send, fenced failover
 
@@ -160,10 +160,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** Chat service (idempotent send flow); GPU scheduler (worker heartbeats, epochs). All control state lives in Conversation DB and changes by LWT
 
 - Send flow: (1) dedupe row (conversation_id, client_message_id) IF NOT EXISTS, holding the message_id and generation_id chosen now; (2) reserve tokens; (3) input check; (4) save the user message and an empty reply holding the generation_id, using the message's ULID time as the write timestamp, so a repeat of this write can never overwrite newer text; (5) create the generation row IF NOT EXISTS, state `queued`, and hand it to the scheduler
-- A retry finds the dedupe row and reuses its ids. No generation row yet → re-run steps 2 to 5, all idempotent. Generation `queued` → queue it again; `rejected` → reserve again (step 2), then move it back to `queued` by LWT and queue it. `running` on a worker that stopped heartbeating → ask the scheduler for a takeover. Otherwise return the ids and open the stream
+- A retry finds the dedupe row and reuses its ids. No generation row yet → re-run steps 2 to 5, all idempotent. Generation `queued` → queue it again; `rejected` → reserve again (step 2), then move it back to `queued` by LWT and queue it. Otherwise (`running` or `done`) return the ids and open the stream; a dead worker's generation is taken over by the scheduler
 - A worker starts a generation with an LWT (`queued` → `running`, worker_id = me), so a duplicate queue entry never runs twice. A 429 from the scheduler marks the generation `rejected` and releases the reservation; a release never sets the settled marker, so a retry can reserve again
 - Failover: each GPU worker heartbeats the scheduler every \~5 s. When a worker misses heartbeats, the scheduler bumps the epoch of each generation it ran and moves it to another worker in the same LWT (epoch = E + 1, worker_id = new, if epoch = E)
-- Fencing: every buffer write goes through a Lua script that checks a per-stream epoch key in the same hash slot ({message_id}), so a paused worker's writes are rejected. The new worker sets that key to its epoch, then continues from the stream's tail (text users may already see); if the tail was lost, from the checkpoint with reset(offset). Checkpoints and the final reply are rows keyed (message_id, epoch, offset), safe to repeat. One LWT (epoch = mine → `done`, winning_epoch = mine) commits, and readers use the winning epoch's rows. Usage settles once per generation_id
+- Fencing: every buffer write goes through a Lua script that checks a per-stream epoch key in the same hash slot ({message_id}), so a paused worker's writes are rejected. The new worker raises that key to its epoch (the script only ever raises it, so a late worker can't lower it), then continues from the stream's tail (text users may already see); if the tail was lost, from the checkpoint with reset(offset). Checkpoints and the final reply are rows keyed (message_id, epoch, offset), safe to repeat. The final reply is one row holding the full text (the prefix read from the stream tail or checkpoint plus the new tokens). One LWT (epoch = mine → `done`, winning_epoch = mine) commits, and readers use the winning epoch's final row. Usage settles once per generation_id
 
 **Why LWT is affordable:** an LWT costs a few round trips, so we use it only at four points per send (dedupe, create, start, commit), never per token or per checkpoint. Heartbeats are per worker, not per stream
 
@@ -172,7 +172,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **When things fail:**
 
 - Worker paused, not dead → it comes back with an old epoch; its buffer writes and its commit are rejected, so it stops
-- Redis loses queued entries → the stream gets no tokens; the client retries with the same client_message_id, which finds the generation `queued` and queues it again
+- Redis loses queued entries → the stream gets no tokens; if it sends nothing for \~15 s, the client re-POSTs with the same client_message_id, which finds the generation `queued` and queues it again
 - Commit fails midway → it is retried until it succeeds; the LWT makes a repeat harmless
 
 **Trade-off:** I chose LWT in the Conversation DB over a separate lease store like DynamoDB, because with one store dedupe, state and epochs never disagree and a failure needs no cross-store compensation. A dedicated store is better if LWT load slows the send path; then I'd move only the generation rows there.

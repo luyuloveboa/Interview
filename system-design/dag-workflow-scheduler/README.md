@@ -24,7 +24,7 @@ Out of scope: what task code does in external systems (we hand each task a stabl
 
 ### Non-functional requirements
 
-- **Exactly-once runs:** a run is created at most once per occurrence
+- **One run per occurrence:** a run is created at most once per occurrence; occurrences missed during downtime follow `catchup` (DD1)
 - **At-least-once tasks:** a task runs **at least once**, so tasks must be idempotent (we hand them a stable key, `run_id:task_id`)
 - **Start-time precision:** a few seconds normally, up to about 10 seconds in the top-of-hour burst
 - **Calendar-correct:** cron runs in the workflow's time zone; a skipped DST hour fires once at the next valid time, a repeated hour fires once
@@ -51,7 +51,7 @@ All in one Postgres; the SQL in the deep dives leaves `run_day` out for readabil
 
 **Core**
 
-- **workflow**: `workflows(id, tenant, current_version, overlap_policy, max_queued, catchup)`, where `max_queued` only applies to the queue policy
+- **workflow**: `workflows(id, current_version, overlap_policy, max_queued, catchup)`, where `max_queued` only applies to the queue policy
 - **task definition**: `task_defs(workflow_id, version, task_id, task_type, params, max_attempts, lease_secs)` and `task_edges(workflow_id, version, parent, child)`: immutable once a version is saved
 - **schedule**: `schedules(id, workflow_id, spec, tz, next_fire_at)`, indexed on `next_fire_at`
 - **run**: `runs(run_day, id, workflow_id, scheduled_for, version, state, priority, is_backfill, unfinished_tasks)` with key `(run_day, id)` and a unique key on the occurrence (DD1); state is `QUEUED`, `RUNNING`, `SUCCEEDED`, `FAILED`, `SKIPPED` or `CANCELLED`
@@ -131,7 +131,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Claiming:** a worker asks only for as many tasks as it has free slots: one `UPDATE ... SET state = 'LEASED', lease_until = now() + lease_secs, attempt_no = attempt_no + 1` over `SELECT ... WHERE state = 'READY' AND ready_at <= now() AND task_type = :type ORDER BY priority, ready_at LIMIT :free_slots FOR UPDATE SKIP LOCKED`
 - **Leases and heartbeats:** short tasks have a 30-second lease and beat every 10 s; long tasks have a 5-minute lease and beat every 60 s. A heartbeat extends `lease_until` only `WHERE attempt_no = :mine AND state = 'LEASED'`; zero rows means stop. Heartbeats are batched per worker process, and lease times use the database clock
-- **A worker that comes back late:** completion is `UPDATE ... SET state = 'SUCCEEDED' WHERE ... AND attempt_no = :mine AND state = 'LEASED'`, so attempt 3 updates zero rows once attempt 4 owns the task. A lost reply is retried and sees "already SUCCEEDED with my attempt". A worker also stops itself when no heartbeat has succeeded for about a lease, and the key `run_id:task_id` absorbs any overlap in external systems
+- **A worker that comes back late:** completion is `UPDATE ... SET state = 'SUCCEEDED' WHERE ... AND attempt_no = :mine AND state = 'LEASED'`, so attempt 3 updates zero rows once attempt 4 owns the task. A lost reply is retried and sees "already SUCCEEDED with my attempt". A worker also stops itself when no heartbeat has succeeded for two-thirds of its lease, counted from when it sent the last one that succeeded, so it stops before the reaper can re-queue the task, and the key `run_id:task_id` absorbs any overlap in external systems
 - **Retries:** a failure is one conditional update: back to `READY` with `ready_at = now() + min(base x 2^attempt, cap)` plus jitter, or `FAILED` after `max_attempts` or on a permanent error (DD3 handles descendants)
 - **Reaper:** inside each scheduler instance. It finds expired leases through the `lease_until` partial index and applies the failure rule `WHERE state = 'LEASED' AND attempt_no = :seen AND lease_until < now()`, so a completion or heartbeat that lands first wins and two reapers never act twice
 - **Seconds and hours together:** worker pools per task type, each with its own lease length and concurrency, so 10-hour jobs never take quick tasks' slots; long tasks checkpoint so a retry resumes
@@ -158,8 +158,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** two counters changed in the same transaction as each result; one lock order; a per-workflow overlap policy; a sweeper in each scheduler instance
 
 - **One lock order:** schedule, workflow, run, then task rows in key order. Every transaction that changes a run's tasks first locks the run row; with about 10 tasks per run that is cheap and removes deadlocks
-- **Readiness:** only when the success update changed exactly one row, the same transaction runs `UPDATE task_runs SET remaining_deps = remaining_deps - 1 WHERE task_id IN (:children)`, and a child that reaches 0 while `PENDING` becomes `READY` with `ready_at = now()`. Each success is recorded once and the decrement is atomic, so fan-in is exact; the `PENDING` check keeps a failed or cancelled child asleep
-- **Failures and run completion:** a final failure marks `PENDING` descendants `UPSTREAM_FAILED` (the guard stops a diamond counting a child twice). Every move to a final state also runs `UPDATE runs SET unfinished_tasks = unfinished_tasks - :n RETURNING unfinished_tasks`, where `:n` is the rows actually changed. The run lock orders two last tasks, so exactly one sees zero and closes the run
+- **Readiness:** only when the success update changed exactly one row, the same transaction runs `UPDATE task_runs SET remaining_deps = remaining_deps - 1 WHERE run_id = :run AND task_id IN (:children)`, and a child that reaches 0 while `PENDING` becomes `READY` with `ready_at = now()`. Each success is recorded once and the decrement is atomic, so fan-in is exact; the `PENDING` check keeps a failed or cancelled child asleep
+- **Failures and run completion:** a final failure marks `PENDING` descendants `UPSTREAM_FAILED` (the guard stops a diamond counting a child twice). Every move to a final state also runs `UPDATE runs SET unfinished_tasks = unfinished_tasks - :n WHERE id = :run RETURNING unfinished_tasks`, where `:n` is the rows actually changed. The run lock orders two last tasks, so exactly one sees zero and closes the run
 - **Overlap and promotion:** the policy is applied under the workflow lock when a live run is created. **skip** (default) records the new run `SKIPPED` if a live run is active (backfill runs have their own limit and don't count); **queue** creates it `QUEUED`, at most `max_queued` (default 1, a newer one replaces it). Right after a run closes, a short transaction takes the workflow lock and starts the oldest queued run of that class (live or backfill) if it is under its limit
 - **Cancel:** one transaction sets the run and its unfinished tasks `CANCELLED` and decrements `unfinished_tasks`, so a worker's next heartbeat matches zero rows and it stops (promotion re-checks `QUEUED` under the run lock, so a cancelled queued run never starts)
 - **Backfill 30 days:** the API creates the range's occurrences before `next_fire_at` as low-priority `QUEUED` runs with `is_backfill` (the unique key skips existing ones); under the workflow lock it starts the first 3, and promotion keeps at most 3 active per workflow

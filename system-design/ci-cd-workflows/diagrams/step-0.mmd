@@ -1,7 +1,7 @@
 flowchart LR
 CH[Code host: repos, PRs] -- "webhook: push, PR" --> API[API servers: plan run, move DAG]
 API -- "read YAML at sha" --> CH
-API --> PG[(Postgres: runs, jobs, secrets)]
+API --> PG[(Postgres: runs, jobs)]
 API -- "ready jobs" --> Q[(One FIFO queue)]
 Q --> RN[Runner machines: containers, long-lived]
 RN -- "logs at end, artifacts" --> OBJ[(Object store)]

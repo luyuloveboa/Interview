@@ -15,7 +15,7 @@ Core requirements:
 1. Customers should be able to query availability of items, deliverable in 1 hour, by location (the effective availability is the union of all inventory in nearby distribution centers, DCs)
 2. Customers should be able to order multiple items at the same time
 
-Out of scope: payments, driver routing and deliveries, search and catalog APIs, cancellations and returns
+Out of scope: payments, driver routing and deliveries, search and catalog APIs, cancellations and returns, restock and stock-count feeds from DCs (they apply quantity += n on the primary)
 
 ### Non-functional requirements
 
@@ -48,7 +48,7 @@ Auth: customer session
 
 **Used by the deep dives**
 
-- **reachability** (S3 snapshot, not in the order DB): cell_id → up to \~10 (dc_id, drive-time band), nearest first (cell = \~1 km² geohash cell)
+- **reachability** (S3 snapshot, not in the order DB): cell_id → every (dc_id, drive-time band) that reaches it, nearest first (\~10 on average, capped at the nearest \~20) (cell = \~1 km² geohash cell)
 
 ## Part 2 · Design, step by step
 
@@ -81,7 +81,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD1 · Fast availability queries
 
-**Problem:** \~20k availability queries/s at peak, each summing 20–50 items over the nearest \~10 DCs (DD2), must answer in < 100 ms without slowing orders down
+**Problem:** \~20k availability queries/s at peak, each summing 20–50 items over the \~10 reachable DCs on average (DD2), must answer in < 100 ms without slowing orders down
 
 **Added:** read replicas; a short in-process cache; the gateway routes by coarse location
 
@@ -109,7 +109,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - The map is divided into \~1 km² cells (geohash). Drive budget = 60 min − \~15 min picking = 45 min
 - Every \~15 min, the job asks a routing engine (e.g. Valhalla, with traffic) for each DC's isochrones at 15 / 30 / 45 min: \~10k routing calls per refresh, not one per query; busy metros refresh more often
-- For each cell it keeps the nearest \~10 DCs that reach it, with their drive-time band, and writes a new versioned snapshot to S3, never to the order database
+- For each cell it keeps every DC that reaches it (\~10 on average; capped at the nearest \~20 in the densest cells, a stated simplification that bounds the query), with their drive-time band, and writes a new versioned snapshot to S3, never to the order database
 - Availability and Order services load the newest snapshot into memory (\~30M (cell, DC) pairs, \~0.5 GB) and poll for new versions: location → cell → DCs is a local lookup in microseconds
 
 **When things fail:**
@@ -120,7 +120,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose loading the 0.5 GB snapshot into each Availability and Order instance because the lookup is local, with no extra hop or service to run. A separate Nearby DC service is better when the table grows past a few GB or many services need it; I'd split it out then.
 
-**In the interview:** "One hour depends on drive time plus picking, not straight-line distance, so I precompute reachability. Every 15 minutes a job asks the routing engine for each DC's 15, 30 and 45 minute isochrones; 45 because about 15 minutes go to picking. For each 1 km cell it keeps the nearest 10 reachable DCs and writes a versioned snapshot to S3, never to the order database. The Availability and Order services load it into memory and poll for new versions, so location to cell to DCs is a local lookup. I chose a snapshot in each instance over a separate Nearby DC service because there's no extra hop; I'd split it out past a few GB or if many services needed it. If the job or routing engine is down, we serve the last snapshot. A cell with no DC means nothing is deliverable. Here I'd do the math: 10k DCs is 10k routing calls per refresh, and about 30M cell and DC pairs is half a gigabyte in memory."
+**In the interview:** "One hour depends on drive time plus picking, not straight-line distance, so I precompute reachability. Every 15 minutes a job asks the routing engine for each DC's 15, 30 and 45 minute isochrones; 45 because about 15 minutes go to picking. For each 1 km cell it keeps every reachable DC, about 10 on average, capped at the nearest 20, and writes a versioned snapshot to S3. The Availability and Order services load it into memory and poll for new versions, so location to cell to DCs is a local lookup. I chose a snapshot in each instance over a separate Nearby DC service because there's no extra hop; I'd split it out past a few GB or if many services needed it. If the routing engine is down, we serve the last snapshot. A cell with no DC means nothing is deliverable. Here I'd do the math: 10k DCs is 10k routing calls per refresh, and about 30M cell and DC pairs is half a gigabyte in memory."
 
 ### Step 3 · DD3 No overselling: one transaction per order
 

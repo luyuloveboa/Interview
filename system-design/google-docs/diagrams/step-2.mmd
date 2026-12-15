@@ -1,11 +1,11 @@
 flowchart LR
 CL[Client: one op in flight, transforms incoming ops] -- "HTTP: create, open" --> DS[Document service: create, open, ACL check]
-DS --> DDB[(Document DB: Postgres, docs + ACLs)]
+DS --> DDB[(Document DB: DynamoDB, docs + ACLs + op log)]
 CL -- "WebSocket" --> WSG[WebSocket gateway: routes to the doc's owner]
 WSG -- "watch shard map" --> ETCD[(Shard map: etcd, shard to server + epoch)]
 WSG -- "to the doc's owner" --> COL[Collaboration service: one owner per doc, OT, cursors]
-COL -- "put rev only if absent, takeover record fences" --> OPLOG[(Op log: every edit, in order)]
+COL -- "put rev only if absent, takeover record fences" --> DDB
 classDef new stroke:#f60,stroke-width:3px
-class WSG,ETCD,COL,OPLOG new
+class WSG,ETCD,COL,DDB new
 classDef ext fill:#fff,stroke:#8c8c8c
 class CL ext

@@ -6,8 +6,9 @@ PSP -- "webhook: paid" --> API
 API -- "paid: fulfil + grant, one txn" --> PG[(Postgres by user shard: orders, entitlements, builds)]
 API -- "reconciler job, every minute: orders stuck in created" --> PSP
 DEV[Developer build upload] --> BLD[Build pipeline: chunk, compress, encrypt]
-BLD -- "new chunks by hash" --> S3[(Object store: encrypted chunks)]
-BLD -- "manifest" --> PG
+BLD -- "new chunks by hash, manifest" --> S3[(Object store: encrypted chunks, manifests)]
+BLD -- "build row, current build_id" --> PG
+API -- "read manifest, cached" --> S3
 CL -- "GET chunk by hash, 8-16 at once" --> CDN[CDNs + ISP caches: origin shield]
 CDN -- "miss: one origin read" --> S3
 classDef new stroke:#f60,stroke-width:3px

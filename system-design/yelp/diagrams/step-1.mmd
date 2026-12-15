@@ -1,0 +1,11 @@
+flowchart LR
+C[Client web · app: search · view · review] --> GW[API gateway: auth · rate limit]
+GW -- "search" --> SS[Search service: one ES query, re-index cron every 30 s]
+GW -- "view · review" --> BS[Business service: business + reviews, AVG on every read, inserts reviews]
+SS -- "query · index" --> ES[(Elasticsearch: geo · text · filters)]
+SS -- "updated_at > last, advisory lock" --> DB[(Business DB: Postgres, businesses · reviews)]
+BS -- "read · insert" --> DB
+classDef new stroke:#f60,stroke-width:3px
+class SS,ES new
+classDef ext fill:#fff,stroke:#8c8c8c
+class C ext

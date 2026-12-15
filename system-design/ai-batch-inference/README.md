@@ -47,13 +47,12 @@ Auth: tenant API keys; files and batches belong to one tenant
 **Core**
 
 - **batch**: batch_id, tenant_id, input file, model, deadline (created_at + 24 h), status, request total, counts (pending, succeeded, failed, expired, cancelled; while in progress GET sums the shards' succeeded / failed counters and pending = total minus both; the finalizer writes the final counts), output and error file ids
-- **request**: (batch_id, custom_id) → shard, status (pending → succeeded / failed / expired / cancelled; the in-flight state is the shard's lease), attempts, result chunk, tokens billed
+- **request**: (batch_id, custom_id) → shard, status (pending → succeeded / failed / expired / cancelled; the in-flight state is the shard's lease), attempts, result chunk, tokens billed (set once, in the commit that moves it to succeeded, DD4)
 
 **Used by the deep dives**
 
 - **shard** (DD1): PK batch_id, SK shard_id; LSI (batch_id, status); claim index GSI (status, deadline), so workers claim earliest deadline first (DD1, DD3); up to \~1k requests of one batch, the unit a worker leases; status (open / leased / done / cancelled / expired), deadline, lease (worker, epoch, expires_at), result chunks written, succeeded / failed counters
 - **tenant counter** (DD3): tenant_id → leased shards, changed in the claim and close transactions
-- **ledger entry** (DD4): (batch_id, custom_id) → tokens charged, written once
 
 ## Part 2 · Design, step by step
 
@@ -92,7 +91,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Validate, then split (async): check every line and the tenant's token cap, reject a bad file with line numbers, then write request rows and shards of up to \~1k requests (most batches fit one shard)
 - Claim: workers Query a GSI on (status, deadline) for open shards (or leased ones whose lease expired) and take one with a conditional write (epoch + 1, \~2 min lease, renewed); a worker that loses the race tries the next
-- Commit: every \~100 requests the worker writes an immutable chunk to S3, then one transaction per \~30 requests: shard epoch still mine (+ its counters), each request → succeeded / failed pointing at the chunk, and its ledger entry (DD4). A lost lease can't commit
+- Commit: every \~100 requests the worker writes an immutable chunk to S3, then one transaction per \~30 requests: shard epoch still mine (+ its counters), each request → succeeded / failed pointing at the chunk, with its tokens billed (DD4). A lost lease can't commit
 - Retries: timeouts and 5xx up to \~5 attempts (preemption doesn't count)
 - Size: \~20M requests/day ≈ 230/s, \~100k shards/day, so only a few claims per second; request rows (\~200 B) ≈ 4 GB/day, kept 30 days
 
@@ -100,7 +99,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose claiming straight from DynamoDB: at a few claims per second one conditional write is the whole protocol, and the shard row is the only state. A queue (SQS) in front is better at thousands of claims/s with many pollers; I'd add one if claim contention or a hot index partition shows up.
 
-**In the interview:** "I split each batch into shards of up to about 1k requests in DynamoDB, and stateless workers claim them. A worker queries the status and deadline index for open shards, or expired leases, and takes one with a conditional write that bumps the epoch and sets a 2 minute lease. Every 100 requests it writes an immutable chunk to S3, then commits in transactions that check the epoch is still its own and write each request's status and ledger entry, so a worker that lost its lease can't commit. If a worker dies, the next claim redoes only unfinished requests, at most about 100, never charged twice. I chose claiming straight from DynamoDB over SQS because at a few claims a second one conditional write is the whole protocol; I'd add a queue at thousands of claims a second. Here I'd do the math: 20M requests a day is about 230 a second and about 100k shards a day, so a few claims a second."
+**In the interview:** "I split each batch into shards of up to about 1k requests in DynamoDB, and stateless workers claim them. A worker queries the status and deadline index for open shards, or expired leases, and takes one with a conditional write that bumps the epoch and sets a 2 minute lease. Every 100 requests it writes an immutable chunk to S3, then commits in transactions that check the epoch is still its own and write each request's status and tokens billed, so a worker that lost its lease can't commit. If a worker dies, the next claim redoes only unfinished requests, at most about 100, never charged twice. I chose claiming straight from DynamoDB over SQS because at a few claims a second one conditional write is the whole protocol; I'd add a queue at thousands of claims a second. Here I'd do the math: 20M requests a day is about 230 a second and about 100k shards a day, so a few claims a second."
 
 ### Step 2 · DD2 Spare capacity without hurting online
 
@@ -112,15 +111,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** batch requests run on the same inference fleet at low priority; each worker adapts its own concurrency
 
-- Two classes in the engine: each replica's continuous-batching scheduler admits online requests first and fills spare slots with batch requests, capped at \~50% of the KV cache. When online load rises, batch sequences are preempted at once (KV evicted, recomputed later); when batch slots are full the replica answers 429
+- Two classes in the engine: each replica's continuous-batching scheduler admits online requests first and fills spare slots with batch requests, capped at \~50% of the KV cache and by a per-step batch token budget that keeps online time per output token and time to first token at their SLO (batch prefill is chunked). When online load rises, batch sequences are preempted at once (KV evicted, recomputed later); when batch slots are full the replica answers 429
 - AIMD per worker: +1 in-flight batch request every few seconds of success, halve on a 429 or rising queue depth (as in TCP), so batch traffic grows at night and shrinks at peak with no central controller
 - Size: \~115k output + \~460k prefill tokens/s on average. A 70B-class 8-GPU replica at large batch does \~10k output and \~25k prefill tokens/s, so \~30 replicas (prefill + decode share replicas), fewer with prefix reuse: a small slice of the idle half of an online fleet of a few hundred replicas
 
-**When things fail:** an online burst → batch sequences are preempted instantly and workers back off within seconds; a misbehaving worker can't hurt online, since the engine admits online first
+**When things fail:** an online burst → batch sequences are preempted instantly and workers back off within seconds; a misbehaving worker can only fill the batch budget, since the engine admits online first and caps batch tokens per step
 
 **Trade-off:** I chose engine priority + per-worker AIMD: the engine already knows its spare capacity, and backoff needs no extra service. A central Capacity controller handing out a batch budget is better when many batch products must split capacity by policy; I'd add one if workers' backoff oscillates or starves one product.
 
-**In the interview:** "Batch runs on the online fleet at low priority. Each replica's scheduler admits online requests first and fills spare slots with batch work, capped at about 50% of the KV cache; when online load rises, batch sequences are preempted at once, and a full replica answers 429. Each worker runs AIMD like TCP: add one in-flight request every few seconds of success, halve on a 429 or rising queue depth, so batch grows at night and shrinks at peak with no controller. A misbehaving worker can't hurt online, because the engine admits online first. I chose engine priority plus AIMD over a central capacity controller because the engine already knows its spare capacity; I'd add one if many batch products must split capacity by policy. Here I'd do the math: about 115k output and 460k prefill tokens a second, at about 10k and 25k per 8 GPU replica, is about 30 replicas, a small slice of the idle half of a few hundred."
+**In the interview:** "Batch runs on the online fleet at low priority. Each replica's scheduler admits online requests first and fills spare slots with batch work, capped at about 50% of the KV cache and by a per-step batch token budget, so online token latency stays at its SLO; when online load rises, batch sequences are preempted at once, and a full replica answers 429. Workers run AIMD: add one in-flight request every few seconds of success, halve on a 429 or rising queue depth, so batch grows at night and shrinks at peak. A misbehaving worker can only fill that budget. I chose engine priority plus AIMD over a central capacity controller because the engine already knows its spare capacity; I'd add one if many batch products must split capacity by policy. Here I'd do the math: about 115k output and 460k prefill tokens a second, at about 10k and 25k per 8 GPU replica, is about 30 replicas, a small slice of the idle half of a few hundred."
 
 ### Step 3 · DD3 Meet every 24 h deadline
 
@@ -153,14 +152,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** results and billing are committed once per request (DD1); a finalizer builds the output from the chunks
 
-- Exactly once: a request becomes succeeded only in the transaction that checks the shard lease and writes its ledger entry, so it is charged once; failed, expired and cancelled requests are not charged
-- Output: the finalizer streams the request rows, reads each line from its chunk, and writes results.jsonl and errors.jsonl by S3 multipart upload (seconds for 50k); partial results are built the same way
+- Exactly once: a request is charged only in the transaction that checks the shard lease and moves it to succeeded with its tokens billed, so it is charged once; failed, expired and cancelled requests are not charged
+- Output: the finalizer streams the request rows, reads each line from its chunk, and writes results.jsonl and errors.jsonl by S3 multipart upload (seconds for 50k); partial results are built the same way on GET of a provisional file id, from the rows that have succeeded so far
 - Completion: after a shard closes (done, cancelled or expired), the worker queries its batch's shards (same partition key batch_id) via the (batch_id, status) LSI, strongly consistent; if no shard is open or leased, it moves the batch to finalizing with a conditional write, so the finalizer runs once. A sweep over in_progress batches every \~5 min covers a crash in between and starts expiry for batches past their deadline
 - Cancel and expiry: bump each shard's epoch (late commits fail), close the shards, mark pending rows cancelled or expired (uncharged), then finalize as usual
-- Retention: files, chunks and request rows 30 days; ledger rolled up per batch and exported for finance
+- Retention: files, chunks and request rows 30 days; succeeded rows' tokens billed rolled up per batch at finalize and exported for finance
 
 **When things fail:** finalization fails → it is retried from the chunks; nothing is recomputed
 
 **Trade-off:** I chose a consistent query of the shard index over an unfinished-shard counter: no extra state to keep in sync, and it runs once per shard (\~100k/day). A counter decremented in the commit transaction is better for batches with tens of thousands of shards; I'd switch if completion queries became costly.
 
-**In the interview:** "A request becomes succeeded only in the transaction that checks the shard lease and writes its ledger entry, so it's charged exactly once; failed, expired and cancelled requests aren't charged. When a shard closes, the worker does a strongly consistent query of its batch's shards; if none is open or leased, a conditional write moves the batch to finalizing, so the finalizer runs once, and a 5 minute sweep covers a crash and expires batches at 24 hours. The finalizer reads each line from its S3 chunk and writes the results and errors files by multipart upload; if it fails, it retries from the chunks with nothing recomputed. Cancel and expiry bump each shard's epoch so late commits fail. I chose the consistent query over an unfinished-shard counter because there's no extra state to keep in sync; I'd switch for batches with tens of thousands of shards. Here I'd do the math: about 100k shards a day means about 100k completion queries a day, about one a second."
+**In the interview:** "A request is charged only in the transaction that checks the shard lease and moves it to succeeded with its tokens billed, so it's charged exactly once; failed, expired and cancelled ones aren't. When a shard closes, the worker does a strongly consistent query of its batch's shards; if none is open or leased, a conditional write moves the batch to finalizing, so the finalizer runs once, and a 5 minute sweep covers a crash and expires batches at 24 hours. The finalizer builds the results and errors files from the S3 chunks by multipart upload, and partial files the same way on GET; if it fails, it retries from the chunks with nothing recomputed. Cancel and expiry bump the shard epoch, so late commits fail. I chose that query over an unfinished-shard counter because there's no extra state to sync; I'd switch for batches of tens of thousands of shards. Here I'd do the math: 100k shards a day is 100k completion queries a day, about one a second."

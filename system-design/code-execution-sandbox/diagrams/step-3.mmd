@@ -2,7 +2,7 @@ flowchart LR
 U[User / AI agent: code, files, exec_id] -- "exec, files" --> API[Execution API: placement, cached routes, tenant quotas]
 API -- "sessions, quotas" --> SS[(Session store: Postgres, sessions, hosts, tenant quotas)]
 API -- "run in session" --> W[Worker hosts: guest keeps exec_id results]
-W -- "heartbeat, CPU usage" --> SS
+W -- "heartbeat with live sessions, CPU usage" --> SS
 IMG[(Images: rootfs + memory snapshots, S3 + host NVMe)] -- "snapshots" --> W
 W -- "opt-in egress, tap device" --> EP[Egress proxy: allowlist, bandwidth caps, logged]
 EP --> NET[Internet: allowlisted hosts]

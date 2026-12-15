@@ -71,9 +71,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### Step 0: works, but has problems
 
-**Core 1 · create:** client → Document service (auth, rate limit) creates the doc in Document DB
+**Core 1 · create:** client → Document service (auth, rate limit) creates the doc in Document DB (DynamoDB: document, doc_acl and the op log are tables in this one store, all key lookups)
 
-**Core 2–4 · edit together:** each client opens a WebSocket to the Collaboration service. Every keystroke is sent as an operation (insert / delete at a position); the server applies it to its copy, appends it to the Op log and sends it to everyone else in the doc. Cursor moves are sent the same way
+**Core 2–4 · edit together:** each client opens a WebSocket to the Collaboration service. Every keystroke is sent as an operation (insert / delete at a position); the server applies it to its copy, appends it to the op log table and sends it to everyone else in the doc. Cursor moves are sent the same way
 
 **Why start here:** the shortest path that covers all four core requirements; make it clear first, then fix problems one at a time
 
@@ -140,13 +140,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** \~5M ops/s must be stored in order without loss; replaying a doc's whole history on open is too slow; a dropped connection must not lose an edit or apply it twice
 
-**Added:** Op log in DynamoDB; Snapshot store (S3), written by the doc's owner; dedupe by (client_id, seq)
+**Added:** the op log table keyed (doc_id, rev) with a put-if-absent; Snapshot store (S3), written by the doc's owner; dedupe by (client_id, seq)
 
 - Every op: apply in memory, write to the op log, only then ack and broadcast, so nobody sees an unstored op. The write is one single-item DynamoDB put of (doc_id, last rev + 1), only if absent: that orders the ops, and with DD2's takeover record it also fences. No head row is updated per op
 - A doc has one write in flight; ops that queue behind it (a hot doc) go into the next item as a rev range, which keeps a 100-editor doc under the \~1k writes/s per partition. Most docs see \~1 op/s, so this saves little; the cost lever is the single-item put
 - Every \~1,000 ops or on idle, the owner writes the full doc from memory (with its client_id → last seq map) to S3 and adds a snapshot row. Opening = newest snapshot + later ops
 - Reconnect: the client sends its last rev and gets the ops it missed (GET /ops?since=rev), transforms its pending ops against them and resends them with the same (client_id, seq). If the gap is over \~1,000 ops it loads the latest snapshot instead and resends its pending ops with their old base_rev; the owner composes the missed ops into one op off the sequencer and transforms them once. The owner keeps the last applied seq per client (after a failover, rebuilt from the snapshot's map plus later ops), so a repeat is acked again, not applied; a missed op with the client's own seq counts as its ack
-- Size: \~1.5M ops/s average × \~300 B ≈ 40 TB/day; DynamoDB keeps \~3 days (every idle doc has a newer snapshot); S3 keeps each doc's latest few snapshots plus one a day (version history). Snapshots: \~5 to 8k PUTs/s at peak, ≤ \~$3.5k/day. Cost, the biggest bill: a two-item transaction per op (op + head row) is 4 write units, ≈ 20M/s ≈ $1.08M/day on demand at peak; one put per op is 1 unit, ≈ 5M/s ≈ $270k/day at peak, and at the \~1.5M ops/s average ≈ $81k/day
+- Size: \~1.5M ops/s average × \~300 B ≈ 40 TB/day; DynamoDB keeps \~3 days (every idle doc has a newer snapshot); S3 keeps each doc's latest few snapshots plus one a day (version history). \~1.5M ops/s is an assumed average (about 30% of the 5M peak). Snapshots: 5M ops/s ÷ 1,000 ≈ 5k PUTs/s at peak, up to \~8k with idle-doc snapshots (assumed); even 8k/s all day ≈ 690M PUTs × $0.005 per 1k ≈ $3.5k/day. Cost, the biggest bill: a two-item transaction per op (op + head row) is 4 write units, ≈ 20M/s ≈ $1.08M/day on demand at peak; one put per op is 1 unit, ≈ 5M/s ≈ $270k/day at peak, and at the \~1.5M ops/s average ≈ $81k/day
 
 **When things fail:** op-log write fails → nothing was acked; the owner reloads from the log and the client resends the same (client_id, seq). The rev already exists → another owner took the doc; this server drops it and its clients reconnect to the new owner. Owner dies before a snapshot → the new owner replays ≤ \~1,000 ops
 
@@ -166,7 +166,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Opening a doc checks the ACL in Document service and returns a short-lived doc token with the user's role and the doc's home region; the WebSocket gateway verifies it without calling anything. The owner rejects viewer ops; when access is removed, Document service finds the owner (shard map) and tells it to close that connection
 - Offline: the client saves pending ops in IndexedDB, each with (client_id, seq), and resends them on reconnect as in DD3, while the op log still holds the missed ops (\~3 days). Offline longer: the client's version is saved as a copy of the doc; the UI warns when edits haven't synced for a while
-- Multi-region: each doc's owner runs in its home region (in the token; etcd per region), remote users' nearest gateway forwards there, and the op log and snapshots replicate async to a second region while clients keep acked ops in IndexedDB for about a minute
+- Multi-region: each doc's owner runs in its home region (in the token; etcd per region), remote users' nearest gateway forwards there, and Document DB (docs, ACLs, op log) and snapshots replicate async to a second region while clients keep acked ops in IndexedDB for about a minute, far above the few seconds of replication lag the NFR allows (lag is alarmed above \~10 s)
 - Size: the offline limit is the op log's \~3 days, \~120 TB at \~40 TB/day (DD3); remote editors see others' edits \~100 to 200 ms later, their own instantly
 
 **When things fail:** region loss → failover is an explicit operator decision, so a lost link or a failed second region never stops editing in a healthy home region. It first fences the old region where it can (stops its gateways, so its owners get no ops), then DNS moves clients to the second region; a new owner loads the latest replicated snapshot + ops and writes its takeover record. Clients reload, and any of their acked ops past the owner's last seq for them (the lost few seconds) is kept as a local copy to re-apply. Risk: if the old region is alive but can't be reached to fence it, its owners may accept ops the new region never sees; that small window is the accepted cost of async replication. Browser data cleared before syncing → those edits are lost

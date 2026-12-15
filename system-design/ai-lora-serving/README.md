@@ -22,7 +22,7 @@ Below the line: full-parameter fine-tuning, RLHF / DPO, managed evaluation suite
 
 - **Isolated:** a tenant's data and adapters are never visible to, or used for, another tenant
 - **Fast to serve:** calling an adapter costs about the same as the base model (latency within \~10–20%); a cold adapter's first token in < \~2 s
-- **Cheap:** idle adapters cost storage, not GPUs; training GPUs stay busy
+- **Cheap:** idle adapters cost storage, not GPUs; small training jobs share nodes instead of holding one each
 - **Training turnaround:** a job starts within minutes and finishes in under an hour for typical datasets
 - **Scale (assumed):** mostly 8B base models (1 GPU per replica) plus some 70B (8 GPUs); \~100k adapters stored, \~5k called in any hour; \~5k inference req/s at peak; \~2k training jobs/day, \~10M tokens × 3 epochs each
 
@@ -64,7 +64,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### Step 0: works, but has problems
 
-**Core 1 · train:** the Fine-tune API stores the dataset in S3 and a job row in the Job DB, then launches one GPU node per job (Kubernetes); the trainer loads the base model, trains a LoRA adapter (base weights frozen, only small low-rank matrices learned) and writes it to the Adapter store (S3)
+**Core 1 · train:** the Fine-tune API stores the dataset in S3 (one bucket, a prefix per tenant for its datasets and adapters) and a job row in the Job DB, then launches one GPU node per job (Kubernetes); the trainer loads the base model, trains a LoRA adapter (base weights frozen, only small low-rank matrices learned) and writes it to S3 under the tenant's prefix
 
 **Core 2 + 3 · serve:** deploying an adapter starts its own inference deployment (base model + that adapter merged); the Inference gateway maps the model name to it
 
@@ -133,10 +133,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** one shared training pool on Kubernetes with Kueue (queueing, gang admission, fair share, preemption); jobs checkpoint
 
-- Queueing: Kueue admits jobs by priority and per-tenant fair share, each as a whole gang (1 GPU for 8B, 8 for 70B) or not at all; without Kueue, a priority + fair-share query on the Job DB picks the next job
+- Queueing: Kueue admits jobs by priority and per-tenant fair share, each as a whole gang (1 GPU for 8B, 8 for 70B) or not at all
 - Packing: small jobs share a node, each on its own GPU(s); base weights sit read-only on each node's local disk, so a job loads them in seconds; each job is a fresh process and its GPU is reset between tenants
 - Compute: LoRA ≈ 4 × params × tokens FLOPs → 8B × 30M tokens ≈ 1e18 ≈ \~40 GPU-min at \~40% of H100 peak; 70B ≈ \~350 GPU-min. \~2k jobs/day, \~10% on 70B → \~100 GPUs busy on average; \~250 GPUs (\~30 nodes) for a \~2× peak
-- Checkpoints: every \~10 min, adapter + optimizer state to S3 (\~300 MB for 8B, \~2 GB for 70B), so a node failure loses ≤ 10 min; a preemption checkpoints first
+- Checkpoints: every \~10 min, adapter + optimizer state to S3 (\~400 MB for 8B, \~2 GB for 70B), so a node failure loses ≤ 10 min; a preemption checkpoints first
 
 **When things fail:** a node dies → the job is rescheduled and resumes from its last checkpoint; a job that fails 3 times on its own code or data is marked failed (preemptions don't count)
 

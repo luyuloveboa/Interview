@@ -1,0 +1,6 @@
+flowchart LR
+C[Client: App · API key · IP] -- "request · 429" --> LB[L7 load balancer: spreads requests]
+LB -- "any gateway" --> GW[API gateway ×N: in-memory counters, fixed 1-min windows]
+GW -- "allowed" --> BE[Backend services: posts · feeds · media]
+classDef ext fill:#fff,stroke:#8c8c8c
+class C,LB ext

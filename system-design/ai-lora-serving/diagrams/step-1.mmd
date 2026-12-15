@@ -1,0 +1,14 @@
+flowchart LR
+CL[Clients: tenant apps · SDK] -- "upload · train · deploy" --> API[Fine-tune API: upload · jobs, deploy]
+API -- "datasets" --> S3[(S3: one bucket, per-tenant prefixes, datasets · adapters)]
+API -- "jobs" --> JDB[(Job DB: Postgres, jobs · adapters · owners)]
+JDB -- "launch · status" --> TR[Training: one GPU node per job]
+TR -- "data · adapters" --> S3
+CL -- "inference" --> GW[Inference gateway: model → deployment]
+GW -- "model → deployment" --> JDB
+GW -- "requests" --> INF[Inference replicas: base + about 100 LoRAs, batched together]
+S3 -- "load adapter" --> INF
+classDef new stroke:#f60,stroke-width:3px
+class INF new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

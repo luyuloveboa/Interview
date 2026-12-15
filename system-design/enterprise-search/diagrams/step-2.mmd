@@ -1,15 +1,14 @@
 flowchart LR
 ADM[Tenant admin] -- "connect app" --> API[API + query service: principal filter, final check]
 APPS[Source apps] -- "webhook hints" --> CONN[Connector workers: webhooks, 2-min polls, delta pulls, normalize, chunk, embed]
-CONN -- "dirty flags, fetch queue; take tokens per tenant + app" --> KV[(KV store: dirty tenant + app, pending body fetches, rate budgets at 80% of limit)]
 CONN -- "delta pages, body fetches, users, groups" --> APPS
-CONN -- "items, containers, ACLs, principals" --> ITEM[(Item store: items, containers, ACLs, principals)]
+CONN -- "items, ACLs, principals; dirty flags, body_fetch rows, tokens per tenant + app" --> ITEM[(Item store, relational: items, containers, ACLs, principals, connection rows with rate budgets at 80% of limit)]
 CONN -- "chunks + allow principals" --> IDX[(Search index: BM25 + vectors, allow field)]
 U[Employee] -- "search" --> API
 API -- "user to principals, cached 1 min" --> ITEM
 API -- "tenant + allow filter inside search" --> IDX
 API -- "final check on top 50" --> ITEM
 classDef new stroke:#f60,stroke-width:3px
-class CONN,KV,IDX new
+class CONN,ITEM,IDX new
 classDef ext fill:#fff,stroke:#8c8c8c
 class ADM,APPS,U ext

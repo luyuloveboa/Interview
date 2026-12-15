@@ -1,7 +1,7 @@
 flowchart LR
 CL[Client app] -- "write review, vote, list with cursor" --> API[API servers: + 1 s cache of first pages]
-API -- "vote row + delta, my votes" --> VS[(Postgres vote shards: by voter user_id)]
-API -- "write review, rebuild top 1,000" --> PG[(Postgres review shards: by restaurant, applied_seq)]
+API -- "vote row + delta, my votes" --> VS[(Postgres vote table: by voter user_id, same 16 instances)]
+API -- "write review, rebuild top 1,000" --> PG[(Postgres review table: by restaurant, applied_seq)]
 AGG[Count aggregator: per vote shard, 1 s batches] -- "sum deltas into batch_seq" --> VS
 AGG -- "batch per review shard, skip if applied" --> PG
 AGG -- "new counts, set-if-newer" --> RC[(Redis: review rows + ranked snapshots, 5 min)]

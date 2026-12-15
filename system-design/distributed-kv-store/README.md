@@ -91,17 +91,17 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** fixed-size hash-range shards and a Metadata service (etcd) holding the shard map
 
 - key → 64-bit hash → the shard whose range contains it; hashing spreads hot prefixes (user:1, user:2…) evenly
-- Start with \~10k shards of \~10 GB; a shard over \~20 GB (or too hot) splits at the midpoint of its range: only a map change, the data stays in place until moved
-- Rebalancing moves whole shards: copy a shard to the new node, switch the map entry, delete the old copy. A new node takes \~1% of the shards, not \~all keys
+- Start with \~10k shards of \~10 GB; a shard over \~20 GB (or too hot) splits at the midpoint of its range: a split entry in the shard's log (its Raft log from DD2) makes every replica split at that same index, then the map updates; no data moves
+- Rebalancing moves whole shards while writes go on: the new node loads a snapshot and catches up from the shard's log (from DD2: it joins the Raft group as a learner, and once caught up a membership change adds it and removes the old replica), then the map entry flips and the old copy is deleted. A new node takes \~1% of the shards, not \~all keys
 - The client library caches the map (\~1 MB) and calls nodes directly, no proxy hop. Each entry has an epoch; a node rejects a stale one with WRONG_SHARD and the client refetches
 
-**Size:** 100 TB / 10 GB = 10k shards; ×3 replicas (DD2) = 30k ≈ 300 per node; moving one at \~100 MB/s ≈ 100 s
+**Size:** 100 TB / 10 GB = 10k shards; ×3 replicas (DD2) = 30k ÷ \~100 nodes ≈ 300 per node; moving one: 10 GB ÷ \~100 MB/s ≈ 100 s
 
 **When things fail:** Metadata service down → clients use their cached map and reads and writes go on; only splits and moves pause
 
 **Trade-off:** I chose hash-range shards with a map in etcd because we never scan, hashing avoids hot ranges, and a shard is a simple unit to split and move. Range shards on raw keys are better when range scans are needed; I'd switch if scans became a requirement.
 
-**In the interview:** "I hash each key into fixed-size hash-range shards of about 10 GB. The shard map lives in etcd; the client library caches it and calls nodes directly, with no proxy hop. Adding a node moves whole shards, so it takes about 1% of the data, not almost every key like hash mod N. A shard over 20 GB, or too hot, splits at its midpoint, which is only a map change. Entries carry an epoch, so a node rejects a stale one with WRONG_SHARD and the client refetches. If etcd is down, clients use their cached map; only splits and moves pause. I chose hash ranges over raw key ranges because we never scan; I'd switch if scans became a requirement. Here I'd do the math: 100 TB over 10 GB is 10k shards, times 3 replicas is 30k, about 300 on each of 100 nodes, and moving one at 100 MB a second takes about 100 seconds."
+**In the interview:** "I hash each key into fixed-size hash-range shards of about 10 GB. The client library caches the shard map from etcd and calls nodes directly. Adding a node moves whole shards, about 1% of the data, not almost every key like hash mod N. A new copy catches up from the shard's log before the map flips, so no acked write is lost. A shard over 20 GB, or too hot, splits at its midpoint through a split entry in its log, so no data moves. A node rejects a stale map epoch with WRONG_SHARD and the client refetches. If etcd is down, clients use their cached map; only splits and moves pause. I chose hash ranges over raw key ranges because we never scan; I'd switch if scans became a requirement. Here I'd do the math: 100 TB over 10 GB is 10k shards, times 3 replicas is 30k, about 300 on each of 100 nodes, and moving one at 100 MB a second takes about 100 seconds."
 
 ### Step 2 · DD2 Replication: one Raft group per shard
 
@@ -115,16 +115,16 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - put / delete → the shard's leader appends it to its Raft log and sends it to both followers; committed once 2 of 3 have it on disk (fsync, batched), then applied and acked. A delete is a tombstone write
 - get → the leader answers from its own data while it holds a leader lease: 0.9 s from when its last acked heartbeat was sent, on a monotonic clock, shorter than the ≥1 s election timeout minus clock drift. A read costs no extra round trip and is never stale
-- version = the write's Raft log index; a conditional put checks the leader's latest log entry for the key, pending ones included; split children start at the parent's index, so versions never go back
-- The Metadata service spreads leaders evenly (each node leads \~1/3 of its shards); nodes coalesce Raft heartbeats per node pair, and all shards on a node share one batched WAL fsync
+- version = the write's Raft log index; a conditional put checks the leader's latest log entry for the key, pending ones included; split children start at the parent's index, so versions never go back. Retry after a lost ack: a plain put is safe to repeat; a conditional put that gets a version mismatch re-gets the key: if the value is its own write, it succeeded; otherwise the outcome is unknown (a later write may have replaced it), so it is not simply reported as failed
+- The Metadata service spreads leaders evenly (each node leads \~1/3 of its shards). One hot key can't be split: its shard's leader moves to a lightly loaded node; past one leader's capacity the application caches it. Nodes coalesce Raft heartbeats per node pair, and all shards on a node share one batched WAL fsync
 
-**Size:** write ≈ cross-AZ round trip \~1 ms + fsync \~1 ms ≈ 2–5 ms p99; \~1M ops/s / 100 nodes ≈ 10k client ops/s led per node; 200k writes/s × 3 / 100 ≈ 6k writes/s applied per node
+**Size:** write ≈ cross-AZ round trip \~1 ms + fsync \~1 ms ≈ 2 ms (\~5 ms p99 with batching); \~1M ops/s / 100 nodes ≈ 10k client ops/s led per node; 200k writes/s × 3 / 100 ≈ 6k writes/s applied per node
 
 **When things fail:** one follower down or slow → the other two still commit; leader down → DD4
 
 **Trade-off:** I chose Raft per shard because it gives linearizable gets with no conflict resolution: no vector clocks, siblings or read repair. Leaderless quorums (N=3, R=W=2) are better when writes must stay available through partitions or multi-region; I'd switch if a 1–2 s per-shard failover pause broke an SLA.
 
-**In the interview:** "Every shard is a Raft group of 3 replicas, one per AZ. A put goes to the leader and commits once 2 of 3 have it on disk; a delete is a tombstone write. The leader serves gets under a 0.9 second lease from its last acked heartbeat, shorter than the minimum 1 second election timeout, so a read is one hop and never stale. The version is the Raft log index, so conditional puts check it and versions never go back. A slow follower doesn't block commits. I chose Raft over leaderless quorums because it's linearizable with no vector clocks or read repair; I'd switch if a 1 to 2 second failover pause per shard broke an SLA. Here I'd do the math: a write is about 1 ms cross-AZ plus 1 ms fsync, 2 to 5 ms p99, under our 10 ms target; 200k writes a second times 3 over 100 nodes is about 6k writes per node."
+**In the interview:** "Every shard is a Raft group of 3 replicas, one per AZ. A put goes to the leader and commits once 2 of 3 have it on disk; a delete is a tombstone write. The leader serves gets under a 0.9 second lease from its last acked heartbeat, shorter than the minimum 1 second election timeout, so a read is one hop and never stale. The version is the Raft log index, so conditional puts check it and versions never go back. A slow follower doesn't block commits. I chose Raft over leaderless quorums because it's linearizable with no vector clocks or read repair; I'd switch if a 1 to 2 second failover pause per shard broke an SLA. Here I'd do the math: a write is about 1 ms cross-AZ plus 1 ms fsync, about 2 ms and 5 ms p99 with batching, under our 10 ms target; 200k writes a second times 3 over 100 nodes is about 6k writes per node."
 
 ### Step 3 · DD3 Storage engine: an LSM tree per node
 
@@ -142,7 +142,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Index blocks and bloom filters stay in RAM; a block cache keeps hot data
 - The hash prefix makes a shard (a hash range) one contiguous key range: a split is just a new boundary, a move streams its key range into new SSTables that the target ingests, a drop is one range delete. The cost: key order is lost, so the store serves point get / put / delete only, no ordered range scans by key (out of scope); a client needing them keeps its own index
 
-**Size:** RAM per node: blooms 3B keys × 10 bits ≈ 4 GB + index 3 TB / 16 KB blocks ≈ 190M entries ≈ 8 GB, vs \~100 GB per node in Step 0; writes 6k/s × 1 KB × \~15 write amp ≈ 90 MB/s of disk per node
+**Size:** RAM per node: blooms 3B keys × 10 bits ≈ 4 GB + index 3 TB / 16 KB blocks ≈ 190M entries × \~40 B (assumed per entry) ≈ 8 GB, vs \~100 GB per node in Step 0; writes 6k/s × 1 KB × \~15 write amp ≈ 90 MB/s of disk per node
 
 **When things fail:** crash → replay the Raft log after the last flushed index; a block fails its checksum → the replica is rebuilt from a peer (DD4)
 
@@ -165,7 +165,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - A restarted node needs no hinted handoff: a lagging replica catches up from the leader's log, or a snapshot if the log was truncated
 - Anti-entropy: Raft keeps replicas identical, so a weekly scrub only compares per-shard checksums at the same log index; a mismatch rebuilds that replica
 
-**Size:** a dead node holds \~3 TB; \~30 nodes in its AZ each pull shards from the surviving replicas in the other AZs at \~100 MB/s → \~17 min
+**Size:** a dead node holds \~3 TB; \~30 nodes in its AZ each pull shards from the surviving replicas in the other AZs at \~100 MB/s: 3 TB ÷ (30 × 100 MB/s = 3 GB/s) ≈ 1,000 s ≈ 17 min, after the 5 min wait
 
 **When things fail:** a whole AZ down → every shard still has 2 of 3, so reads and writes go on; we wait for the AZ rather than squeeze 3 copies into 2 AZs
 

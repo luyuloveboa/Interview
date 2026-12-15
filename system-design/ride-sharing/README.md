@@ -114,7 +114,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** two requests can pick the same nearest driver; offering several drivers lets two accept; a phone may never answer
 
-**Changed:** Dispatch offers one driver at a time; Ride service makes every offer and accept a conditional UPDATE in Ride DB
+**Changed:** Dispatch offers one driver at a time; Ride service makes every offer and accept a conditional UPDATE in Ride DB. Dispatch stays its own service so the matching and surge loops scale and deploy apart from trip state
 
 - Offer (same-city drivers only): UPDATE driver SET offered_ride_id = r, offer_until = now() + 10 s WHERE id = d AND current_ride_id IS NULL AND (offer_until IS NULL OR offer_until < now()); 0 rows → next driver. The offer lives only on the driver row
 - Accept, in one transaction: UPDATE ride SET status = accepted, driver_id = d WHERE id = r AND status = matching, and UPDATE driver SET current_ride_id = r WHERE id = d AND offered_ride_id = r AND offer_until > now(): both match → confirmed, either 0 rows → roll back, "offer expired"
@@ -141,7 +141,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Dispatch has Location service INCR demand:{H3 res 7}:{minute} once per new request (not per nearby lookup); supply = sum of ZCOUNT (last 10 s) over the \~7 res-8 sets inside the res-7 cell (free drivers only, DD1)
 - Every 30 s a loop in Dispatch (one owner per city, a lease in Redis) sets surge:{cell} = demand/supply mapped to 1.0–3.0×, smoothed, TTL 2 min
-- The quote is a signed token (price, surge, expires_at 2 min): the rider pays what they saw, with no lookup
+- The quote is a signed token (rider_id, pickup, destination, product, price, surge, expires_at 2 min): POST /rides checks the signature, the expiry and that rider_id is the caller, so the rider pays what they saw with no lookup, and a quote can't be replayed for another trip or account
 - Hot cells (demand > supply): requests are held \~1 s (first offer still < 2 s) and matched as a batch by ETA, so each driver is offered once; DD2's conditional UPDATEs still guard
 
 **Size:** a big city (\~1,000–1,300 km²) has \~200 res-7 cells (\~5 km² each) → \~200 cells / 30 s ≈ 7 surge writes/s and \~1,400 ZCOUNTs per 30 s; a stadium cell with 3k drivers is a 3k-entry set, easy for one shard
@@ -150,7 +150,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a 30 s loop and short batches only in hot cells because they reuse Dispatch and Redis and keep normal matching instant. A streaming job (Flink) is better when pricing uses many signals or ML forecasts; I'd switch if prices had to react in under 10 s.
 
-**In the interview:** "Each new request increments a demand counter for its resolution 7 cell, and supply is the count of free drivers seen in the last 10 seconds across its 7 smaller cells. Every 30 seconds one Dispatch loop per city, holding a Redis lease, maps demand over supply to a smoothed multiplier from 1.0 to 3.0 with a 2-minute TTL. The quote is a signed token, so the rider pays what they saw. In hot cells, requests are held about a second and matched as a batch by ETA, so 20 riders don't chase the same driver, and the first offer still goes out under 2 seconds. If the surge owner dies, its lease moves within 30 seconds, and multipliers expire to 1.0 after 2 minutes. A 30-second loop reuses Dispatch and Redis; I'd move to Flink if prices had to react in under 10 seconds. Here I'd do the math: a big city has about 200 res-7 cells, so about 7 surge writes a second."
+**In the interview:** "Each new request increments a demand counter for its resolution 7 cell, and supply is the count of free drivers seen in the last 10 seconds across its 7 smaller cells. Every 30 seconds one Dispatch loop per city, holding a Redis lease, maps demand over supply to a smoothed multiplier from 1.0 to 3.0 with a 2-minute TTL. The quote is a signed token bound to the rider and the trip, so the rider pays what they saw. In hot cells, requests are held about a second and matched as a batch by ETA, so 20 riders don't chase one driver. If the surge owner dies, its lease moves within 30 seconds, and multipliers expire to 1.0 after 2 minutes. A 30-second loop reuses Dispatch and Redis; I'd move to Flink if prices had to react in under 10 seconds. Here I'd do the math: a big city has about 200 res-7 cells, so about 7 surge writes a second."
 
 ### Step 4 · DD4 Trip durability, payments, recovery
 

@@ -43,9 +43,9 @@ Below the line: POST /v1/jobs/{job_id}/cancel
 ### Entities
 
 - **project** (SQL DB): project_id, customer_id, categories + version, classifier head version, prompt version, threshold, llm_budget
-- **job** (SQL DB): job_id, project_id, (customer_id, idempotency_key) unique, input uri, pinned versions, row_count, state (validating / running / done / failed / cancelled), rows_done, output uri
+- **job** (SQL DB): job_id, project_id, (customer_id, idempotency_key) unique, input uri, pinned versions, row_count, state (validating / running / done / failed), rows_done, output uri
 - **chunk** (SQL DB): (job_id, chunk_no) PK, byte range, state (pending / leased / done), epoch, lease_until, not_before, attempts, failures, result uri
-- **chunk result file** (object store): one row per input row: row_no, category, confidence, source, needs_review, error, optional embedding
+- **chunk result file** (object store): one row per input row: row_no, category, confidence, source, needs_review, error
 
 The LLM result cache and spend counters (key-value store) are internal to DD2.
 
@@ -113,7 +113,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Failover:** a circuit breaker per provider on error rate and p95 latency (open 30 s), as in LLM API Gateway; only 5xx, 429 and timeouts count as an outage. Real-time gives the LLM 2.5 s in total; past that it returns the classifier's answer flagged needs_review. Batch rows wait instead (DD3), because a job can afford minutes
 - **Cache and budget:** every validated answer is stored by (project, categories version, prompt version, head version, hash of row text) for 30 days, so duplicate rows and a redone chunk never pay twice. Each call's cost is added to the project's and job's spend counters as it returns; the router checks the project counter before every call, and past the budget hard rows get the classifier answer flagged needs_review. It is a soft cap: parallel workers can overshoot by the calls already in flight, which is call rate × call latency. Assuming a call takes up to \~2.5 s (the real-time LLM budget), even the whole batch rate in flight is 290 × 2.5 ≈ 725 calls × $0.00048 ≈ $0.35. The key-value store is replicated and acknowledges a write only once a replica has it, so a failover loses no spend
 
-**Size:** batch 500M × 5% = 25M LLM calls/day ≈ 290/s; real-time \~50/s average, 100/s at peak. A call is \~1,000 input tokens (800 shared prefix + 200 row) and \~50 output: about $0.00048 with the prefix cached. Batch: 25M × $0.00048 = $12k/day; every batch row through the LLM would be 500M × $0.00048 ≈ $240k/day
+**Size:** batch 500M × 5% = 25M LLM calls/day ≈ 290/s; real-time \~50/s average, 100/s at peak. A call is \~1,000 input tokens (800 shared prefix + 200 row) and \~50 output. At an assumed $1 per 1M input and $4 per 1M output tokens, with cached prefix tokens billed at 10%: (800 × 0.1 + 200) × $1/1M + 50 × $4/1M ≈ $0.00028 + $0.0002 = $0.00048 per call. Batch: 25M × $0.00048 = $12k/day; every batch row through the LLM would be 500M × $0.00048 ≈ $240k/day. One 1M-row job has 50k LLM calls; in its 1 h target that is \~14 calls/s, \~35 in flight at 2.5 s each, so a worker sends its chunk's \~50 hard rows in parallel and the LLM leg fits easily inside the provider quota already sized for 290/s
 
 **When things fail:** provider A down → breaker opens, B takes the traffic within seconds; both down → real-time returns classifier answers flagged needs_review, batch chunks back off and retry; a prompt change raises the invalid rate → alert, roll back the prompt version (it is pinned per job, so running jobs are unaffected)
 
@@ -137,7 +137,6 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Results:** GET /results pages through committed chunks in order and stops at the first uncommitted one
 - **Fair share:** the claim picks the customer holding the fewest leases, so a 10M-row job can't block a small one
 - **Output:** the commit that brings rows_done to row_count makes the assemble chunk claimable; a worker streams the committed files into one CSV
-- **Cancel (below the line):** sets the job to cancelled; workers check it at claim and renewal
 
 **Size:** 500M rows/day ÷ 1,000 = 500k chunks/day ≈ 6 claims/s, each a one-row update: one SQL primary handles it easily. A crash costs at most one chunk (\~1 GPU-second, LLM re-pay only for calls in flight). Result files: 500M × \~100 B ≈ 50 GB/day
 

@@ -5,8 +5,7 @@ READ[Internal readers: via shared repository read] -- "same overlay rule" --> DB
 CRON[Existing job runner: every few minutes] --> APP[Applier job: row lock, PENDING to APPLIED]
 APP -- "change + outbox row, one transaction" --> DB
 DB --> OUT[(Outbox table: retroactive flag, revision)]
-OUT --> RELAY[Relay: publishes outbox rows]
-RELAY --> BUS[Existing event bus]
+APP -- "publish unsent outbox rows, mark sent" --> BUS[Existing event bus]
 BUS --> PAY[Payroll: keeps highest date, revision]
 classDef new stroke:#f60,stroke-width:3px
 class API,OUT,PAY new

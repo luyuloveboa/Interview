@@ -1,0 +1,10 @@
+flowchart LR
+CL[Clients: phone · laptop · web, local message DB] -- "WebSocket" --> GW[WebSocket gateway: ~200k sockets each, registers routes]
+GW -- "register route" --> RD[(Redis: routes, device → gateway)]
+GW -- "send · deliver" --> CH[Chat service: stateless, store → route → send → ack]
+CH -- "routes" --> RD
+CH -- "write · read" --> DB[(Message DB: by conversation, sorted by time)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext
+classDef new stroke:#f60,stroke-width:3px
+class GW,RD,CH new

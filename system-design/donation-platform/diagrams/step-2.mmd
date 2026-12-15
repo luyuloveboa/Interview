@@ -1,17 +1,14 @@
 flowchart LR
 D[Donor page: key per form load] -- "static page" --> CDN[CDN: page and total, 2 s TTL]
-D -- "POST, 202 at once" --> API[API servers: insert row + enqueue; webhook endpoint]
-API -- "insert, state received" --> DB[(SQL DB x4 shards: + counter rows)]
-API -- "donation_id" --> Q[(Donation queue: delayed retries)]
+D -- "POST, 202 at once" --> API[API servers: insert row only; webhook endpoint]
+API -- "insert, state received" --> DB[(SQL DB x4 shards: rows are the work queue, + counter rows)]
 PSP -- "signed webhook: conditional update" --> API
-Q --> W[Charge workers x50: 2k/s cap, breaker; resolver, total, receipt crons]
-W -- "charge, key = donation_id; look up unknown" --> PSP[Payment processor]
-W -- "retryable: backoff + jitter; replay" --> Q
-W -- "result, unknown after 12 tries, counter sums" --> DB
+W[Charge workers x50: 2k/s cap, breaker; resolver, total, receipt crons] -- "charge, key = donation_id; look up unknown" --> PSP[Payment processor]
+W -- "claim SKIP LOCKED, 60 s lease; backoff in next_try_at; result, counter sums" --> DB
 TV[Site and TV total] -- "poll every 5 s" --> CDN
 CDN -- "origin read" --> API
 SCR[Payout script] -- "sum per charity, bank transfer" --> PSP
 classDef new stroke:#f60,stroke-width:3px
-class API,DB,Q,W,CDN new
+class API,DB,W,CDN new
 classDef ext fill:#fff,stroke:#8c8c8c
 class D,PSP,TV,CDN ext

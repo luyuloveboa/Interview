@@ -1,0 +1,10 @@
+flowchart LR
+C[Client: App · API key · IP] -- "request · 429" --> LB[L7 load balancer: spreads requests]
+LB -- "any gateway" --> GW[API gateway ×N: rules in memory, re-read every 30 s]
+GW -- "Lua check · rules" --> R[(Redis Cluster per region: buckets + rules:vN blob)]
+OPS[Ops · admin CLI: publish rules from git] -- "publish to every region" --> R
+GW -- "allowed" --> BE[Backend services: posts · feeds · media]
+classDef new stroke:#f60,stroke-width:3px
+class GW,R,OPS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class C,LB,OPS ext

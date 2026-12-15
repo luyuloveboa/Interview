@@ -91,37 +91,37 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Sequential codes are guessable, so the id first goes through a reversible scramble (Feistel cipher over 42 bits, cycle-walked below 62^7): still exactly one code per id
 - code = base62 of that value, left-padded to 7 characters
 - The insert is conditional on the code not existing (primary key), the final guard; if a custom alias already took that code, use the next id
-- Custom alias: insert with the alias as the code; if it exists → 409 "alias taken"
+- Custom alias: insert with the alias as the code; if it exists → 409 "alias taken", unless it already maps to the same long_url (a retry after a lost response) → return that link
 
 **Trade-off:** I chose a Postgres sequence because creates are \~12/s, the sequence is durable and fails over with the DB, and it adds no component. A Redis counter or Snowflake-style ids also work and are better when ids must come from many databases or regions; I'd switch if we sharded writes.
 
 **When things fail:** an instance crashes holding unused ids → those ids are never used; gaps are fine. A promoted replica continues the sequence; the primary key catches any id reissued
 
-**In the interview:** "I make codes from a counter: a Postgres sequence with increment by 1000, so one nextval reserves a block of 1,000 ids that a server hands out from memory. Sequential codes are guessable, so the id goes through a small Feistel cipher first, still one code per id, then base62, 7 characters. I chose a counter over hashing or random codes because it's unique by construction, and a Postgres sequence because it's durable, fails over with the database and adds no component; I'd switch to Snowflake-style ids if we sharded writes. The insert is conditional on the primary key, the final guard: if a custom alias already took that code, I use the next id, and a custom alias that exists gets a 409. A crashed server just leaves a gap. Here I'd do the math: 62 to the 7th is about 3.5 trillion codes for 1B links, and 1M creates a day is about 12 a second, so one sequence call per 1,000 creates is nothing."
+**In the interview:** "I make codes from a Postgres sequence with increment by 1000, so one nextval reserves 1,000 ids a server hands out from memory. Sequential codes are guessable, so the id goes through a small Feistel cipher first, still one code per id, then base62, 7 characters. I chose a counter over hashing or random codes because it's unique by construction, and a Postgres sequence because it fails over with the database and adds no component; I'd switch to Snowflake-style ids if we sharded writes. The primary key is the final guard: if a custom alias already took that code, I use the next id, and a custom alias that exists gets a 409 unless it maps to the same long URL, which is a retry. A crashed server just leaves a gap. Here I'd do the math: 62 to the 7th is about 3.5 trillion codes for 1B links, and 1M creates a day is about 12 a second, so the sequence is barely touched."
 
-### Step 2 · DD2 Fast redirects: cache, CDN, separate services
+### Step 2 · DD2 Fast redirects: cache, CDN
 
-![Step 2 · DD2 Fast redirects: cache, CDN, separate services](diagrams/step-2.png)
+![Step 2 · DD2 Fast redirects: cache, CDN](diagrams/step-2.png)
 
 #### DD2 · Fast redirects
 
 **Problem:** \~100k redirects/s at peak with p95 < 100 ms; popularity is very skewed (a few links get most clicks)
 
-**Added:** separate Redirect service, Redis cache, CDN
+**Added:** Redis cache, CDN
 
-- Reads and writes are split: the Redirect service is stateless and scales on its own; the Create service stays small
+- One stateless URL service still serves both paths: creates are only \~12/s, so they don't need to scale on their own; the service scales with redirects
 - Cache-aside: look the code up in Redis (code → long URL, expires_at, status); on a miss read the DB and fill with SET NX (TTL 24 h, or until expiry if sooner)
 - CDN in front: 302s for popular codes are cached at the edge with s-maxage ≤ 5 min (never past expires_at) and max-age=0, so browsers don't keep them
 - 302, not 301: browsers keep a 301 forever, so we could never expire or change the link
 - Unknown codes are cached as "not found" for \~10 s, and the CDN rate-limits 404s per IP, so guessing codes can't hammer the DB
 
-**Size:** 1B links × \~500 bytes ≈ 500 GB; the \~20% that get almost all clicks (\~100 GB) fit a Redis cluster
+**Size:** 1B links × \~500 bytes ≈ 500 GB; the \~20% that get almost all clicks (\~100 GB) fit a Redis cluster. At an assumed \~99% hit rate (CDN + Redis), 100k/s × 1% ≈ 1k DB reads/s at peak, easy for Postgres by primary key
 
 **Trade-off:** I chose cache-aside Redis plus a CDN because the hot set is \~100 GB and skewed, so hit rates are very high. Memcached works equally well; writing every new link into the cache is better only if fresh links get heavy traffic before their first miss.
 
-**When things fail:** a Redis node is lost → its keys miss and fall back to URL DB; the CDN is down → traffic goes straight to the Redirect service, which is sized for full load
+**When things fail:** a Redis node is lost → its keys miss and fall back to URL DB; the CDN is down → traffic goes straight to the URL service, which is sized for full load
 
-**In the interview:** "Redirects are about a thousand times more frequent than creates, so I split them into a stateless Redirect service. It does cache-aside on Redis: look up the code, and on a miss read the database and fill with SET NX, for 24 hours or until expiry. A CDN caches 302s for popular codes for at most 5 minutes, never past expiry. I use 302, not 301, because browsers keep a 301 forever and we could never expire the link. Unknown codes are cached as not found for 10 seconds and 404s are rate-limited per IP, so guessing can't hammer the database. I chose cache-aside over writing every new link into the cache because traffic is skewed; I'd switch if fresh links got heavy traffic before their first miss. A lost Redis node falls back to the database. Here I'd do the math: 1B links at 500 bytes is 500 GB; the hot 20% is about 100 GB, which fits one Redis cluster, for 100k redirects a second at peak."
+**In the interview:** "Creates are only 12 a second, so one stateless URL service serves both paths. It does cache-aside on Redis: on a miss read the database and fill with SET NX, for 24 hours or until expiry. A CDN caches 302s for popular codes for at most 5 minutes, never past expiry. I use 302, not 301, so we can still expire the link. Unknown codes are cached as not found for 10 seconds and 404s are rate-limited per IP, so guessing can't hammer the database. I chose cache-aside over writing every new link into the cache because traffic is skewed; I'd switch if fresh links got heavy traffic before their first miss. A lost Redis node falls back to the database. Here I'd do the math: 1B links at 500 bytes is 500 GB; the hot 20%, 100 GB, fits one Redis cluster, and at an assumed 99% hit rate, 100k redirects a second leave about 1k database reads a second."
 
 ### Step 3 · DD3 Scale and availability: replicas, regions
 
@@ -131,11 +131,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** 1B links, 99.99% redirect availability, users worldwide
 
-**Changed:** URL DB gets one in-region synchronous standby and an async read replica in every region; Redirect service and cache run in every region
+**Changed:** URL DB gets one in-region synchronous standby and an async read replica in every region; URL service and cache run in every region
 
 - Size: 1B links × \~500 bytes ≈ 500 GB fits one Postgres primary; writes are \~12/s (peaks of a few hundred)
-- Each region has Redirect instances, a Redis cache and a read replica; redirects stay in the region
-- A fresh link may not have reached a region's replica yet: if the cache and the replica both miss, the Redirect service reads the primary before answering 404 (rare: new links, guessed codes, rate-limited)
+- Each region has URL service instances, a Redis cache and a read replica; redirects stay in the region
+- A fresh link may not have reached a region's replica yet: if the cache and the replica both miss, the URL service reads the primary before answering 404 (rare: new links, guessed codes, rate-limited)
 - Creates go to the primary; the in-region synchronous standby has every confirmed link, so a failover loses nothing
 - If writes or size grow 10×, shard by hash of short_code or move to a key-value store (DynamoDB, Cassandra)
 
@@ -146,7 +146,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Primary down → the standby is promoted in \~30 s; creates fail briefly, redirects continue from replicas and caches
 - A whole region down → DNS sends redirects to the next region. If it's the primary's region, a remote replica is promoted: the last seconds of creates may be lost, and the sequence is bumped (+1M) so no code is reused
 
-**In the interview:** "Here I'd do the math first: 1B links at 500 bytes is about 500 GB and writes are about 12 a second, so one Postgres primary is enough. For availability it gets an in-region synchronous standby, so a failover loses no confirmed link, and every region gets an async read replica, Redirect instances and Redis, so redirects stay local. A fresh link may not have reached the local replica, so if cache and replica both miss, the Redirect service reads the primary before answering 404. I chose async regional replicas over a second sync standby in another region because creates are rare and redirects tolerate a second of lag; I'd add one if losing a region had to lose zero links. If the primary dies, the standby is promoted in about 30 seconds; only creates fail briefly. If the primary's whole region goes, a remote replica is promoted, the last seconds of creates may be lost, and the sequence is bumped by 1M so no code is reused."
+**In the interview:** "Here I'd do the math first: 1B links at 500 bytes is about 500 GB and writes are about 12 a second, so one Postgres primary is enough. For availability it gets an in-region synchronous standby, so a failover loses no confirmed link, and every region gets an async read replica, URL service instances and Redis, so redirects stay local. A fresh link may not have reached the local replica, so if cache and replica both miss, the URL service reads the primary before answering 404. I chose async regional replicas over a second sync standby in another region because creates are rare and redirects tolerate a second of lag; I'd add one if losing a region had to lose zero links. If the primary dies, the standby is promoted in about 30 seconds; only creates fail briefly. If the primary's whole region goes, a remote replica is promoted, the last seconds of creates may be lost, and the sequence is bumped by 1M so no code is reused."
 
 ### Step 4 · DD4 Expiration, custom aliases, abuse
 

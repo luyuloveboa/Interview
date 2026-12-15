@@ -1,0 +1,10 @@
+flowchart LR
+CL[Clients: SDK · apps] -- "files · batches" --> API[Batch API: upload · create, status · cancel]
+API -- "files" --> FS[(Files: S3 · inputs, results)]
+API -- "batches" --> DB[(Batch DB: Postgres, batches)]
+DB -- "state" --> BS[Batch service: loops over the file]
+BS -- "inputs · results" --> FS
+BS -- "batch requests" --> INF[Inference fleet: online path]
+ON[Online API: interactive traffic] -- "priority" --> INF
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,ON ext

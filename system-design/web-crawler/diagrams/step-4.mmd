@@ -1,0 +1,16 @@
+flowchart LR
+SEED[Seed URLs: inserted as URL rows] -- "seed (row first)" --> UDB[(URL DB: DynamoDB · sweeper, + unfinished index, + content table)]
+CW[Crawler workers: ~500 async fetches each, local DNS cache] -- "lease · ack (Lua)" --> R[(URL frontier: Redis, host queues · ready set · robots, + seen-URL Bloom)]
+CW -- "GET" --> WEB[Websites: pages · robots.txt]
+CW -- "raw HTML" --> BS[(Blob store: S3, raw/ · JSONL files)]
+CW -- "status" --> UDB
+BS -- "raw/ event" --> PQ[Parse queue: SQS, raw/ events]
+PQ --> PW[Parser workers: ~1,200 cores, 100 MB JSONL files]
+PW -- "read HTML · write text" --> BS
+PW -- "rows" --> UDB
+PW -- "seen?" --> R
+UDB -- "push · sweeper refill" --> R
+classDef new stroke:#f60,stroke-width:3px
+class CW,BS,PW new
+classDef ext fill:#fff,stroke:#8c8c8c
+class SEED,WEB ext

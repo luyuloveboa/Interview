@@ -93,7 +93,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Stage 2 is keyed by video_id over \~128 tasks: each video's count lives in exactly one task, so no locks and no shared row
 - Exactly once: every \~30 s Flink checkpoints all state together with the firehose offsets; after a crash it restores and replays from those offsets
 - Until DD2 counts go to Postgres via a two-phase-commit sink: exact, but \~1M upserts/s is still too many and queries still sort (fixed in DD2)
-- Size: 2M events/s × \~50 B ≈ 100 MB/s; stage 2 gets \~1M updates/s ; all-time state \~4B × \~16 B ≈ 64 GB, \~0.5 GB per task
+- Size: 2M events/s × \~50 B ≈ 100 MB/s; pre-aggregation merges repeat views (assumed \~50% per task-second) → stage 2 gets \~1M updates/s ÷ 128 ≈ 8k/s per task; all-time state \~4B × \~16 B ≈ 64 GB, \~0.5 GB per task
 
 **When things fail:** a worker dies → the job restores the last checkpoint (a few minutes, ≤ 30 s of views replayed); as_of shows the delay
 
@@ -109,10 +109,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** a query must not sort \~4B counts, and K is at most 1,000
 
-**Added:** a top-1,000 heap in every stage-2 task, a Top-K merger, a Top-K store (Redis)
+**Added:** a top-1,000 heap in every stage-2 task, a Top-K merger (the Flink job's last operator, parallelism 1, so it sees checkpoint completion and has checkpointed state), a Top-K store (Redis)
 
 - Each task keeps a min-heap of its 1,000 highest-count videos plus a video → heap-position map. Counts only grow, so per update: a video already in the heap is re-sifted; otherwise it replaces the minimum if it beats it. Exact, O(log K)
-- The global top 1,000 is inside the union of the task heaps (each video lives in one task). At each checkpoint barrier a task emits its heap (\~16 KB); the single merger waits for all 128 and picks the top 1,000 of 128k candidates in milliseconds (ties: lower video_id)
+- The global top 1,000 is inside the union of the task heaps (each video lives in one task). At each checkpoint barrier a task emits its heap (\~16 KB); the single merger waits for all 128 and picks the top 1,000 of 128k candidates in milliseconds (ties: lower video_id). It keeps each task's latest heap per window in its checkpointed state, so when any one task re-emits it replaces that heap and re-merges
 - A list is published only when its checkpoint completes: the merger SETs it with as_of to topk:all. It is the only writer and publishes in checkpoint order, so a newer list never loses to an older one. A heap from a checkpoint that never completes is discarded; after a restore, tasks re-emit at the next barrier
 - The Top-K service reads that one key and returns the first k (< 5 ms); a few Redis replicas serve tens of thousands of reads/s
 
@@ -120,7 +120,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose per-task heaps and one merger because at \~1M count changes/s the source of truth is Flink checkpointed state, not Postgres; a publish is one \~16 KB SET, a read one GET. Lower-rate alternative, the settled shape below \~5k views/s (\~20k count updates/s, DD1's switch point): Postgres holds counts as SoT, CDC streams each change into a per-window ZSET with version-guarded ZADD, a query is one ZREVRANGE.
 
-**In the interview:** "I never sort 4B counts. Each stage-2 task keeps a min-heap of its 1,000 highest-count videos plus a position map; counts only grow, so each update is exact in log K. Since each video lives in one task, the global top 1,000 must be inside the union of the task heaps. At each checkpoint barrier every task emits its heap, and one merger waits for all 128 and picks the top 1,000. It publishes only when the checkpoint completes, in checkpoint order, so a newer list never loses to an older one. If the merger is down, Redis keeps serving the last list and as_of shows its age. I chose this over Postgres with CDC into a Redis sorted set because Flink state is the source of truth; below about 5k views a second I'd use that. Here I'd do the math: each heap is about 16 KB, and 128 of them is 128k candidates, merged in milliseconds; a query is one GET."
+**In the interview:** "I never sort 4B counts. Each stage-2 task keeps a min-heap of its 1,000 highest-count videos plus a position map; counts only grow, so each update is exact in log K. Since each video lives in one task, the global top 1,000 must be inside the union of the task heaps. At each checkpoint barrier every task emits its heap, and one merger, the job's last operator, waits for all 128 and picks the top 1,000. It publishes only when the checkpoint completes, in checkpoint order, so a newer list never loses to an older one. If the merger is down, Redis keeps serving the last list and as_of shows its age. I chose this over Postgres with CDC into a Redis sorted set because Flink state is the source of truth; below about 5k views a second I'd use that. Here I'd do the math: each heap is about 16 KB, and 128 of them is 128k candidates, merged in milliseconds; a query is one GET."
 
 ### Step 3 · DD3 Tumbling windows: hour, day, month
 
@@ -153,13 +153,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** closed windows stay in state through a grace period; repair is restore and replay from Kafka
 
-- Allowed lateness: a closed window's counts and heaps stay in state for 24 h (hours) or 3 days (days and months). A late view updates them, its task re-emits that window's heap at the next barrier, and the merger SETs the window's key again (and the latest copy if it's the current one)
+- Allowed lateness: a closed window's counts and heaps stay in state for 24 h (hours) or 3 days (days and months). A late view updates them, its task re-emits that window's heap at the next barrier, the merger replaces that task's heap and re-merges with the other 127 it holds, and SETs the window's key again (and the latest copy if it's the current one)
 - When the grace timers fire, each task sends a final marker with its last heap and drops the window. When the checkpoint holding all 128 markers completes, the merger SETs final = true (same MULTI: :latest if it holds this window) and ignores later emits for it. A missing marker means the job is restoring and will resend. Later views count in all-time only (late share assumed ≪ 0.1%)
-- Extra state: 24 × \~5 GB + 3 × \~16 GB + last month's \~48 GB ≈ 220 GB; \~350 GB in RocksDB in all (\~3 GB per task)
+- Extra state: 24 × \~5 GB + 3 × \~16 GB + last month's \~48 GB ≈ 220 GB; \~350 GB in RocksDB in all (\~3 GB per task). Merger state: \~32 windows (all-time, 25 hours, 4 days, 2 months) × 128 heaps × 16 KB ≈ 65 MB
 - Repair: a counting bug → fix it, restart from a savepoint taken before the bug (daily, kept 7 days), replay Kafka (7-day retention); lists are republished from state, never patched by hand
 
 **When things fail:** Redis fails → its replica (AOF on) takes over; async replication can lose a final SET, so the merger keeps each window type's last final list in state and rewrites them all after a failover
 
 **Trade-off:** I chose keeping closed windows in state because a day of extra state is far cheaper than recounting per late view, and Kafka's 7 days cover repair. An S3 archive of raw views with a Spark recount also works and is better when history beyond 7 days or arbitrary ranges are needed; I'd add it if asked.
 
-**In the interview:** "Closed windows stay in state through a grace period, a day for hours, 3 days for days and months. A late view updates it and the list is republished. When the grace timers fire, each task sends a final marker and drops the window; once the checkpoint holding all 128 markers completes, the merger marks it final. Later views count only in all-time. A counting bug is repaired by restarting from a savepoint taken before the bug and replaying Kafka's 7 days. If Redis fails over, async replication can lose a final SET, so the merger keeps the last final lists in state and rewrites them. I chose state over an S3 archive with a Spark recount because extra state is far cheaper than recounting; I'd add the archive for history past 7 days or arbitrary ranges. Here I'd do the math: 24 hours at 5 GB, 3 days at 16 and last month's 48 is about 220 GB extra, 350 GB in all, about 3 GB per task."
+**In the interview:** "Closed windows stay in state through a grace period, a day for hours, 3 days for days and months. A late view updates it and its task re-emits its heap; the merger keeps every task's latest heap, so it swaps that one in and re-merges. When the grace timers fire, each task sends a final marker and drops the window; once the checkpoint holding all 128 markers completes, the merger marks it final, and later views count only in all-time. A counting bug is repaired by restoring a savepoint from before the bug and replaying Kafka's 7 days. If Redis fails over and loses a final SET, the merger rewrites the final lists from its state. I chose state over an S3 archive with a Spark recount because extra state is far cheaper; I'd add the archive for history past 7 days. Here I'd do the math: 24 hours at 5 GB, 3 days at 16 and last month's 48 is about 220 GB extra, about 3 GB per task."

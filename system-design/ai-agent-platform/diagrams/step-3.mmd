@@ -8,8 +8,7 @@ W -- "XADD committed events" --> RD[Redis, existing: per-run streams]
 RD -- "tail" --> API
 W -- "model calls" --> LLM[LLM Gateway: per-tenant token quotas, prompt cache]
 W -- "large outputs" --> BS[(Blob store: S3, large tool outputs)]
-W -- "tool calls" --> TG[Tool gateway: idempotency keys, perms, risk policy]
-TG -- "calls + key" --> TB[Tool backends: sandboxes, web, customer APIs]
+W -- "tool calls + key, via tool client" --> TB[Tool backends: sandboxes, web, customer APIs]
 classDef new stroke:#f60,stroke-width:3px
 class W,BS new
 classDef ext fill:#fff,stroke:#8c8c8c

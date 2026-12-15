@@ -1,0 +1,11 @@
+flowchart LR
+LAB[Labelers: about 5k · web UI] -- "next · submit" --> LS[Labeling service: claim SKIP LOCKED, leases · expiry cron, job: generate tasks · 10% overlap]
+RES[Researchers: campaigns · exports] -- "campaign" --> LS
+LS -- "sample" --> ME[Model endpoints: policy checkpoints]
+LS -- "claim · lease · insert tasks" --> DB[(Labeling DB: tasks · labels, assignments)]
+DB -- "dump" --> S3[(S3: JSONL dumps)]
+S3 -- "read v" --> RM[Reward-model training]
+classDef new stroke:#f60,stroke-width:3px
+class LS,DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class LAB,RES,ME,RM ext

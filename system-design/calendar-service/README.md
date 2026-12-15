@@ -99,7 +99,7 @@ Window query: start from my attendee rows (`a.user_id = :u AND a.span && :w`), j
 - **Free/busy:** the same join for a list of users, skipping declined answers and "show as free" events, merged per user with range_agg; free slots are the window minus everyone's busy ranges, kept when at least min_slot
 - **Shard by organization:** a small directory table (org → shard), cached in the API; an org's rows live together, so both queries are local joins. Cross-org free/busy runs on the other shards in parallel. Reads go to the primary, so I see my own edit at once
 
-**Size:** events 4.3 GB/day + attendees 5.4 GB/day + instances 5.3 GB/day ≈ 15 GB/day ≈ 5.5 TB/year, 3 years online ≈ 16 TB → 16 shards × \~1 TB. Peak per shard: 7k ÷ 16 ≈ 440 window reads/s at \~1 ms each, \~56 writes/s. The largest org (\~160 GB) fits on a shard
+**Size:** events 4.3M/day (4M singles + 0.3M series) × \~1 KB ≈ 4.3 GB; attendees 4.3M × 5 = 21.5M × \~250 B ≈ 5.4 GB; instances \~30M/day (0.3M new series × 60 = 18M, plus 50M series × 60 ÷ 365 ≈ 8M extended, plus 4M singles) × \~175 B ≈ 5.3 GB; total ≈ 15 GB/day ≈ 5.5 TB/year, 3 years online ≈ 16 TB → 16 shards × \~1 TB. Peak per shard: 7k ÷ 16 ≈ 440 window reads/s at \~1 ms each, \~56 writes/s. The largest org (\~160 GB) fits on a shard
 
 **When things fail:** a shard primary dies → the synchronous replica is promoted in \~30 s, no committed edit lost, only that shard's orgs see errors; a slow shard in a cross-org free/busy → that user comes back "unknown" after 300 ms
 
@@ -145,7 +145,7 @@ Window query: start from my attendee rows (`a.user_id = :u AND a.span && :w`), j
 - **Notices:** the edit inserts an outbox row (event_id, version, kind). The notifier waits for 60 s with no newer row (at most 5 min), so a burst of edits is one notice, then pages through attendees 1k at a time with a saved cursor and hands each to the notification system with key (event_id, version, email). A newer version mid-way restarts it with that one; removed attendees are listed in the outbox row, skipped versions' lists included
 - **Other orgs and non-users:** our users in another org get a mirror (event keyed by origin_event_id, instances, their attendee row) on their own shard, while their attendee row here has no user_id, so only the mirror shows and reminds them. The notifier writes the mirror at once, and it is applied only if its origin_version is newer; their RSVP comes back through their shard's outbox with the same time_version check. Non-users get an iCalendar email with SEQUENCE = time_version
 
-**Size:** \~50M notices a day (\~600/s, peak \~2k/s); a 100k-person update is 100 pages, out in under a minute. The time-change UPDATE takes \~0.1–0.2 s for 10k attendees, 1–2 s for the 100k all-hands
+**Size:** 21.5M invites + 6M edits × 5 attendees ≈ 50M notices a day (\~600/s, peak \~2k/s); a 100k-person update is 100 pages, out in under a minute. The time-change UPDATE takes \~0.1–0.2 s for 10k attendees, 1–2 s for the 100k all-hands
 
 **When things fail:** the notifier dies mid fan-out → the standby resumes from the saved cursor and the key drops the resent page; a mirror shard is down → the notifier retries it while email goes on, and the version check makes late updates harmless
 
@@ -164,7 +164,7 @@ Window query: start from my attendee rows (`a.user_id = :u AND a.span && :w`), j
 **Changed:** no reminder rows: the cron becomes a third loop in the shard worker. Each minute, for each reminder offset in use (< 50), it reads the instances that start at minute + offset (index on lower(during)) joined to attendees whose offsets match, skipping cancelled ones and declined answers
 
 - **Current state for free:** a moved meeting is found at its new minute, a cancelled or declined one isn't; nothing to update
-- **One scanner per shard:** the worker holds an advisory lock on the shard, so the standby takes over when it dies; a cursor row holds the last minute fully handed off
+- **One scanner per shard:** the worker holds an advisory lock on the shard, so the standby takes over when it dies; a cursor row holds the last minute fully handed off. Due minute m is scanned at m minus 5 s, so a change committed before the scan is in it, and a later change to a reminder due at m is due within 30 s, so the API sends it
 - **Delivery:** key (event_id, original_start, start_at, user_id, offset) drops repeats; start_at is in it because a moved instance keeps its original_start, and its new reminder must not look like a repeat. A change whose reminder is due within 30 s is sent at once by the API; the key drops the scanner's copy
 
 **Size:** 50M a day ≈ 580/s; the busiest minute holds \~2% (1M) → \~62k per shard, handed off within 30 s, \~33k/s for that burst

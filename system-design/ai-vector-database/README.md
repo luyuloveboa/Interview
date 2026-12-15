@@ -97,7 +97,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - PQ: each vector is cut into dims/8 pieces of 8 dims, each coded as 1 byte → 128 B at 1024 dims (32× smaller)
 - Query: compare with the centroids, scan the nearest \~64 lists (\~200k codes, 26 MB) with lookup tables (\~5 ms on one core), keep the best \~200
 - Re-rank those 200 with full vectors read from local NVMe (200 × 4 KB in parallel ≈ 1–2 ms), return the top k
-- Weekly, per collection, the seal lease holder (DD3) of its first shard replays sampled queries against exact search: recall@10 < 0.95 → raise lists probed / re-rank depth; > 0.98 with p99 headroom → lower them. The values live as nprobe and rerank_depth on the collection row in the Metadata DB; the API sends them with each query
+- Weekly, a cron in the Vector API takes, per collection, \~1k of the collection's own stored vectors as test queries (no query log needed) and compares the index's top 10 with an exact scan of full vectors on the Index nodes, each query excluding itself (a duplicate run only repeats the work): recall@10 < 0.95 → raise lists probed / re-rank depth; > 0.98 with p99 headroom → lower them. The values live as nprobe and rerank_depth on the collection row in the Metadata DB; the API sends them with each query
 
 **Size:** 10B × (128 B code + 8 B id) ≈ 1.4 TB RAM per copy (vs \~41 TB for HNSW); 40 TB of full vectors on NVMe
 
@@ -105,7 +105,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose IVF-PQ with SSD re-ranking because it needs \~30× less RAM, scan cost is predictable and segments are easy to rebuild. HNSW in RAM also works and is better for small collections (< \~50M vectors) or p99 < 10 ms; I'd offer it if a tier needed that.
 
-**In the interview:** "40 TB of float vectors won't fit in RAM, so I store each shard as IVF-PQ. K-means gives about 16k centroids per 50M vectors, and product quantization cuts each 1024-dim vector to 128 bytes, 32 times smaller. A query compares against the centroids, scans the nearest 64 lists with lookup tables, keeps the best 200, and re-ranks those with full vectors from local NVMe. I chose this over HNSW in RAM because it needs about 30 times less memory and segments are easy to rebuild; HNSW is better for collections under about 50M or a p99 under 10 ms. Recall drifts as new data moves away from the centroids, so compaction retrains them, and a weekly job replays sampled queries against exact search and tunes lists probed and re-rank depth. A slow SSD means re-ranking fewer. Here I'd do the math: 10B times 136 bytes of code and id is about 1.4 TB of RAM per copy, versus about 41 TB for HNSW."
+**In the interview:** "40 TB of float vectors won't fit in RAM, so I store each shard as IVF-PQ. K-means gives about 16k centroids per 50M vectors, and product quantization cuts each 1024-dim vector to 128 bytes, 32 times smaller. A query compares against the centroids, scans the nearest 64 lists with lookup tables, keeps the best 200, and re-ranks those with full vectors from local NVMe. I chose this over HNSW in RAM because it needs about 30 times less memory and segments are easy to rebuild; HNSW is better for collections under about 50M or a p99 under 10 ms. Recall drifts as new data moves away from the centroids, so compaction retrains them, and a weekly job runs about 1k of the collection's own vectors as queries against exact search and tunes lists probed and re-rank depth. A slow SSD means re-ranking fewer. Here I'd do the math: 10B times 136 bytes of code and id is about 1.4 TB of RAM per copy, versus about 41 TB for HNSW."
 
 ### Step 2 · DD2 Scale: shards, scatter-gather, replicas from a log
 
@@ -122,9 +122,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Query: the Router finds the collection's shards (map cached from Postgres), sends to one replica of each, each returns its top k, the Router merges them
 - Tail latency: no answer by \~15 ms (p95) → send the same request to another replica; past the deadline, return partial results, flagged
 
-**Size:** 10B / 50M = 200 shards; a node with 256 GB RAM + 8 TB NVMe holds \~20 (\~140 GB codes, \~4 TB vectors) → \~10 nodes per copy, \~30 with 3 replicas. Kafka 24 h: 50k upserts/s × 4 KB × 86,400 s ≈ 17 TB per copy, \~52 TB at replication factor 3
+**Size:** 10B / 50M = 200 shards; a node with 256 GB RAM + 8 TB NVMe holds \~20 (\~140 GB codes, \~4 TB vectors) → \~10 nodes per copy, \~30 with 3 replicas. Kafka keeps 6 h: a replay starts at the manifest's offset, at most \~10 min old (DD3), so 6 h covers a stalled sealer for hours; 50k upserts/s × 4 KB × 21,600 s ≈ 4.3 TB per copy, \~13 TB at replication factor 3
 
-**When things fail:** replica down → health checks drop it, the Router uses the others; its replacement loads segments (DD3) and replays the log from the manifest's offset; Kafka keeps \~24 h
+**When things fail:** replica down → health checks drop it, the Router uses the others; its replacement loads segments (DD3) and replays the log from the manifest's offset; Kafka keeps 6 h, and an alert fires if a shard's last seal is over 1 h old
 
 **Trade-off:** I chose a Kafka partition per shard because replicas stay identical without our own replication protocol and the offset gives read-your-writes. Primary-backup replication inside the Index nodes also works and avoids Kafka, better at small scale; I'd switch if running Kafka cost more than it saved.
 

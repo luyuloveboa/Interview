@@ -1,0 +1,9 @@
+flowchart LR
+C[Client: App · API key · IP] -- "request · 429" --> LB[L7 load balancer: spreads requests]
+LB -- "any gateway" --> GW[API gateway ×N: Redis down, local buckets at 1/N of the rule]
+GW -- "Lua check" --> R[(Redis Cluster per region: replica per shard, auto failover)]
+GW -- "allowed" --> BE[Backend services: posts · feeds · media]
+classDef new stroke:#f60,stroke-width:3px
+class GW,R new
+classDef ext fill:#fff,stroke:#8c8c8c
+class C,LB ext

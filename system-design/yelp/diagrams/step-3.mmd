@@ -1,0 +1,12 @@
+flowchart LR
+C[Client web · app: search · view · review] --> GW[API gateway: auth · rate limit]
+GW -- "search" --> SS[Search service: one ES query, re-index cron every 30 s]
+GW -- "view · review" --> BS[Business service: cached pages · reviews by cursor, commit then DEL page key]
+SS -- "query · index" --> ES[(Elasticsearch: geo · text · filters)]
+SS -- "updated_at > last, advisory lock" --> DB[(Business DB: primary + replicas, reviews by date)]
+BS -- "read replicas · insert" --> DB
+BS -- "cache-aside · DEL key" --> PC[(Page cache: Redis · TTL 1 min, business + 1st page)]
+classDef new stroke:#f60,stroke-width:3px
+class BS,DB,PC new
+classDef ext fill:#fff,stroke:#8c8c8c
+class C ext

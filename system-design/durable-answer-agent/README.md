@@ -38,8 +38,8 @@ Below the line: the search index and ranking, answer quality and prompts, follow
 
 ### Entities
 
-- **query** (jobs DB, SQL): query_id PK, user_id, idempotency_key (unique per user), question, state (queued / running / done / failed / cancelled), lease_owner, lease_epoch, lease_expires_at, attempts (claims after an expired lease; fail at 3), run_after, cancel_requested, budget used (steps, tokens), answer uri
-- **event** (jobs DB, partitioned by day): (query_id, seq) PK, type (step_started / step_done / answer_text / waiting / reset / done / failed / cancelled), step_no, payload (inline ≤ 8 KB, else object store uri), provider, tokens; the one log for both resume and reconnect
+- **query** (jobs DB, SQL): query_id PK (time-ordered, so it carries the created day), user_id, idempotency_key (unique per user), question, state (queued / running / done / failed / cancelled), lease_owner, lease_epoch, lease_expires_at, attempts (claims after an expired lease; fail at 3), run_after, cancel_requested, budget used (steps, tokens), answer uri
+- **event** (jobs DB, partitioned by the query's created day, which query_id carries, so a query that runs past midnight stays in one partition): (created_day, query_id, seq) PK, type (step_started / step_done / answer_text / waiting / reset / done / failed / cancelled), step_no, payload (inline ≤ 8 KB, else object store uri), provider, tokens; the one log for both resume and reconnect
 - **blob** (object store): large step outputs (search results, fetched pages) and the final answer
 
 ## Part 2 · Design, step by step

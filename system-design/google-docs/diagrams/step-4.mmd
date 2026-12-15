@@ -1,13 +1,13 @@
 flowchart LR
 CL[Client: pending + recent acked ops in IndexedDB] -- "HTTP: open, get doc token" --> DS[Document service: ACL check, issues doc token]
-DS --> DDB[(Document DB: Postgres, docs + ACLs, home region)]
+DS --> DDB[(Document DB: DynamoDB, docs + ACLs + home region + op log, async replica)]
 CL -- "WebSocket + doc token, nearest region" --> WSG[WebSocket gateway: verifies token, forwards to home region]
 WSG -- "watch shard map" --> ETCD[(Shard map: etcd per region)]
 WSG -- "to the doc's owner" --> COL[Collaboration service: rejects viewer ops]
 DS -- "access removed: close connection" --> COL
-COL -- "one put per op, only if rev absent" --> OPLOG[(Op log: DynamoDB, async replica in second region)]
+COL -- "one put per op, only if rev absent" --> DDB
 COL -- "full doc per about 1k ops, load on open" --> SNAP[(Snapshot store: S3, async replica)]
 classDef new stroke:#f60,stroke-width:3px
-class CL,DS,WSG,COL,OPLOG,SNAP new
+class CL,DS,WSG,COL,DDB,SNAP new
 classDef ext fill:#fff,stroke:#8c8c8c
 class CL ext

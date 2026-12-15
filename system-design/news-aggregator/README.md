@@ -34,7 +34,7 @@ Below the line: training the ranking model, full-text search, breaking-news push
 - GET /feed?cursor= → {stories: [card], next_cursor}; a card is story_id, title, lead article (publisher, url, image), source count, updated_at
 - GET /topics/{topic_id}?region=&lang=&cursor= → same shape, not personalized
 - GET /stories/{story_id} → all coverage, grouped by publisher
-- POST /me/topics {topic_id, follow / unfollow} · POST /me/feedback {story_id, click / hide / less_like_this}
+- POST /me/topics {topic_id, follow / unfollow} · POST /me/feedback {story_id, click / hide}
 - Publishers: POST /publisher/articles {url, title, published_at, ...} with an API key → 202 (push); opt out in a publisher console
 
 ### Entities
@@ -44,6 +44,7 @@ Below the line: training the ranking model, full-text search, breaking-news push
 - **article** (key-value store): article_id = first 16 bytes of SHA-256(normalized URL), url, publisher_id, title, summary, image_url, published_at, language, topics, entities, simhash, embedding (256 × fp16), dup_of, story_id; text in object storage
 - **story** (same store): story_id = article_id of its first article, language, regions (from publisher countries and place entities), lead_article_id, topics, updated_at; **story_member** rows (story_id, article_id)
 - **topic list** (Redis): toplist:{lang, region, topic}:{version} → top 500 entries (story_id, score, lead publisher_id), by score; pointer :current → version
+- **story card** (Redis): story_id → title, lead article (publisher, url, image), source count, updated_at
 - **feed snapshot** (Redis, TTL 30 min): snap:{user_id}:{snap_id} → 200 story ids
 - **user_state** (key-value store): user_id, region, language, followed topics, topic weights, last 500 clicked or hidden story ids
 
@@ -88,7 +89,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Lease:** every second each fetcher runs SELECT due sources FOR UPDATE SKIP LOCKED LIMIT 1000, sets next_poll_at = now + min(10 min, interval + 1 min) as a lease and lease_seq + 1, and produces fetch tasks keyed by host. SKIP LOCKED lets every fetcher run this loop at once. A result is written only WHERE lease_seq matches, so a stale fetch can't overwrite a newer one; a lost task is polled again when the lease ends
 - **Adaptive interval:** after each poll, n = new items: n = 0 → interval × 1.5, n ≥ 2 → ÷ 2, n = 1 → keep; clamped to [2 min, 6 h] with ±10% jitter. The \~10k top feeds that don't push stay pinned at 2 min for the 5-min target; polls are conditional GETs (ETag / If-Modified-Since), mostly cheap 304s. Push sources are still polled every 6 h as a safety net. Errors double the interval
 - **Politeness:** the host's fetcher spaces requests at least 1 s apart (or the robots.txt crawl-delay), at most 2 in flight; Retry-After is honored, opt_out stops a publisher at once
-- **New articles:** normalize the item URL (drop fragments and tracking parameters); article_id is its hash. If no row has that id, fetch the page and extract text, language, topics, entities, SimHash and an embedding; then produce to Kafka keyed by language, upsert its own columns of the article row (never dup_of or story_id), and only then write the source result. A crash leaves the old etag, so the source is re-polled, and the clusterer skips an article_id it has already placed. A URL variant is caught as an exact copy in DD2
+- **New articles:** normalize the item URL (drop fragments and tracking parameters); article_id is its hash. If no row with that id has its url set (only the fetcher writes url), fetch the page and extract text, language, topics, entities, SimHash and an embedding; then produce to Kafka keyed by language, upsert its own columns of the article row (never dup_of or story_id), and only then write the source result. A crash leaves the old etag, so the source is re-polled and the article fetched again, even if the clusterer already wrote its story_id, and the clusterer skips an article_id it has already placed. A URL variant is caught as an exact copy in DD2
 
 **Size:** 10k sources at 2 min (7.2M polls/day) + 40k at \~15 min (3.8M) + 150k at \~3 h (1.2M) ≈ 12.2M polls/day ≈ 140/s, below the fixed 19.2M; \~80% are 304s. Hot-source freshness: ≤ 2.2 min wait + \~20 s fetch and enrich + ≤ 1.1 min clustering and ranking tick + ≤ 1 min of caches ≈ 4.6 min, inside 5 min. Stores: 10 GB/day of metadata, \~11 TB/year with 3 replicas; text 1.5 TB (30 days) in object storage
 
@@ -96,7 +97,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a multiply / divide rule per source over predicting publish times (hour-of-week models) because it adapts within a few polls and needs no training. Prediction is better for sources with sharp daily patterns.
 
-**In the interview:** "Every fetcher runs a small lease loop: each second it takes due sources from Postgres with SKIP LOCKED, bumps lease_seq and sends fetch tasks through Kafka keyed by host, so the one fetcher that owns a host spaces requests 1 second apart. SKIP LOCKED makes it safe for all fetchers to run it, and a result is written only if lease_seq still matches, so a stale fetch can't overwrite a newer one. The interval halves on two or more new items and grows by half on none, between 2 minutes and 6 hours; the 10k top feeds stay at 2 minutes, mostly cheap 304s. For a new article I produce to Kafka before writing the row, so a crash just means a re-poll, and the clusterer skips the repeat. I chose this over predicting publish times because it needs no training. Here I'd do the math: 10k sources at 2 minutes, 40k at 15 and 150k at 3 hours is about 12.2M polls a day, about 140 a second."
+**In the interview:** "Every fetcher runs a small lease loop: each second it takes due sources from Postgres with SKIP LOCKED, bumps lease_seq and sends fetch tasks through Kafka keyed by host, so the one fetcher that owns a host spaces requests 1 second apart. A result is written only if lease_seq still matches, so a stale fetch can't overwrite a newer one. The interval halves on two or more new items and grows by half on none, between 2 minutes and 6 hours; the 10k top feeds stay at 2 minutes, mostly cheap 304s. For a new article I produce to Kafka before writing the row, and it counts as fetched only once its url is set, so a crash just means a re-poll and refetch, and the clusterer skips the repeat. I chose this over predicting publish times because it needs no training. Here I'd do the math: 10k sources at 2 minutes, 40k at 15 and 150k at 3 hours is about 12.2M polls a day, about 140 a second."
 
 ### Step 2 · DD2 Drop copies and cluster articles into stories
 
@@ -131,7 +132,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** each clusterer also ranks its language every minute, since it already holds every live story, and writes versioned top lists and cards to Redis; a feed is a blend of the user's lists, frozen into a snapshot
 
 - **Ranking:** every minute, on its own thread: score = freshness decay (half-life 6 h) × log(1 + distinct publishers) × average authority × velocity boost; write the top 500 of each (region, topic) list as a new version, move :current, expire the previous version in 35 min (the current one never expires, so lists go stale, not empty), and rewrite cards of changed stories
-- **Topic pages:** cursor = (version, offset), so the order stays fixed while the user scrolls; a page is the same for everyone in (language, region, topic), so the CDN caches it 30 s
+- **Topic pages:** cursor = (version, offset), so the order stays fixed while the user scrolls; an expired version falls back to :current and the app drops ids it already shows; a page is the same for everyone in (language, region, topic), so the CDN caches it 30 s
 - **Feed snapshot:** page 1 takes the top 100 from each of the user's top 20 topic lists plus the region's top stories and scores them by story score × (0.2 + topic weight), from the list entries alone. It drops clicked or hidden stories, keeps at most 3 per topic and 1 per publisher in any 20, stores 200 as snap:{user}:{snap_id} (TTL 30 min) and returns 20 with cursor = (snap_id, 20). Later pages read the next 20 ids, so new stories never shift a page. Past 200, a new snapshot is built that excludes every id in the old one; an expired snapshot starts a fresh one and the app drops ids it already shows. Clicks and hides are upserts to user_state
 - **Hydration:** snapshots and lists hold only ids; cards are read at page time, so a growing story shows its latest title. Feed servers cache lists 30 s and cards 10 s, which absorbs the hot keys
 

@@ -1,0 +1,14 @@
+flowchart LR
+CL[Clients: tenant apps · SDK] -- "upload · train · deploy" --> API[Fine-tune API: upload · jobs, deploy]
+API -- "datasets" --> S3[(S3: one bucket, per-tenant prefixes, datasets · checkpoints · adapters)]
+API -- "jobs" --> JDB[(Job DB: Postgres, jobs · adapters · owners)]
+JDB -- "jobs · loss" --> TR[Training pool: Kubernetes + Kueue, packed · preemptible]
+TR -- "data · checkpoints · adapters" --> S3
+CL -- "inference" --> RT[Router: 2 hashed replicas, + spill when full]
+RT -- "model → adapter · owner" --> JDB
+RT -- "requests" --> INF[Inference replicas: GPU · host RAM adapter LRU]
+S3 -- "load adapter" --> INF
+classDef new stroke:#f60,stroke-width:3px
+class TR,S3 new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

@@ -1,7 +1,6 @@
 flowchart LR
 C[Callers: outbox, same key, batch posts] -- "POST /transactions, idempotency key" --> API[Ledger API: lock only floored decreases]
-API -- "owner to shard, cached" --> DIR[(Directory: merchant to shard)]
-API -- "locked check or unrolled append" --> PG[(Postgres x32 shards: balances, entries, unrolled; standbys, async replica)]
+API -- "locked check or unrolled append; directory cached" --> PG[(Postgres x32 shards: balances, entries, unrolled, directory on shard 0; standbys, async replica)]
 PG -- "pending transfers, unrolled rows" --> SW[Shard worker: leg 2, roller every second]
 SW -- "leg 2, delete unrolled and add sums" --> PG
 D[Merchant dashboard] -- "balance, entries" --> API

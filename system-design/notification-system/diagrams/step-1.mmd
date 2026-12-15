@@ -1,0 +1,12 @@
+flowchart LR
+CS[Calling services: auth · orders · social, marketing console] -- "POST /notifications" --> NS[Notification service: id = hash of key · upsert, enqueue per channel]
+NS -- "rows · prefs" --> DB[(Notification DB: upsert by id, channel)]
+NS -- "produce" --> K[Kafka: topic per channel, + 30 s retry topic]
+K --> W[Channel workers: push · SMS · email, in-app · claim first]
+W -- "status" --> DB
+W -- "claim" --> R[(Redis: send claims)]
+W -- "send" --> PR[Providers: APNs · FCM, SMS · email vendors]
+classDef new stroke:#f60,stroke-width:3px
+class NS,DB,K,W,R new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CS,PR ext

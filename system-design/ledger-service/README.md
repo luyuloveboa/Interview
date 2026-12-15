@@ -50,6 +50,7 @@ Used by the deep dives:
 - **unrolled** (same shard): entry_id PK, account_id, amount: entries not yet folded into their balance (DD2)
 - **transfer** (home shard): transfer_id (= txn_id), legs with their shards, state (pending / posted / reversed) (DD1)
 - **balance_snapshot** (same shard): (account_id, hour_end) PK, balance (DD3)
+- **directory** (table on shard 0, cached in the API): merchant_id PK, shard (DD1)
 - **recon_item** (table on shard 0): (processor, external_ref) PK, txn_id, ledger amount, file amount, state (open / matched / break) (DD3)
 
 ## Part 2 · Design, step by step
@@ -90,14 +91,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** shard by owner, with one copy of each platform account per shard, so a posting is one local Postgres transaction with its idempotency key
 
-- **Validate and route:** entries must sum to 0 per currency in integer minor units, else 422 (FX goes through fx_position, any remainder to fx_rounding). All of a merchant's accounts live on one shard (the directory maps merchant → shard), and platform accounts (fee_revenue, processor_receivable, transfer, cash_in_transit) exist once per shard and currency, resolved by the API to the home shard's copy. A charge, fee, refund or payout touches one merchant plus platform accounts, so >99% of postings are single-shard
+- **Validate and route:** entries must sum to 0 per currency in integer minor units, else 422 (FX goes through fx_position, any remainder to fx_rounding). All of a merchant's accounts live on one shard (the directory, a merchant → shard table on shard 0 cached in the API, maps them; big merchants are placed so no shard carries more than \~2× the average load), and platform accounts (fee_revenue, processor_receivable, transfer, cash_in_transit) exist once per shard and currency, resolved by the API to the home shard's copy. A charge, fee, refund or payout touches one merchant plus platform accounts, so >99% of postings are single-shard
 - **Atomic, durable write:** one Postgres transaction on the home shard: insert the transaction row, insert the entries, apply balances (DD2), commit. The commit waits for either of two standbys in other zones, so an acknowledged post survives losing the primary
 - **Idempotency:** the transaction row carries unique (client_id, owner_id, idempotency_key) and a request hash. Same key and hash → the stored txn_id; same key, other hash → 409. A concurrent duplicate waits on the first's unique entry, then returns its result. Callers retry from their outbox with the same key; txn_id embeds the shard, so reads route without a lookup
 - **Cross-shard, pending → posted (<1%):** e.g., a marketplace paying a seller on another shard. Leg 1 posts the home entries against the home transfer account, writes the transfer row in the same DB transaction and returns pending; the shard worker posts each leg 2 on its shard against that shard's transfer account with key = txn_id + leg, then marks the transfer posted. Home = the shard whose floored accounts are lowered, so leg 2 can't fail a balance check; a refused leg 2 (a frozen account) reverses the legs already posted
 
 **Size:** peak 6k/s ÷ 32 shards ≈ 190 transactions/s and \~750 entries/s per shard; the shard count comes from storage: 120 GB/day × 395 days ≈ 47 TB ÷ 32 ≈ 1.5 TB per shard. Per shard: primary, 2 standbys, 1 async read replica → 128 nodes. Commit ≈ 3 ms, far under the 100 ms p99
 
-**When things fail:** the caller times out after our commit → its retry with the same key gets the original txn_id; a primary fails → a standby with every acknowledged commit is promoted in \~30 s, the other 31 shards don't notice; the worker crashes after leg 2 → it reposts with the same key and gets the stored result
+**When things fail:** the caller times out after our commit → its retry with the same key gets the original txn_id; a primary fails → a standby with every acknowledged commit is promoted in \~30 s, the other 31 shards don't notice (if it is shard 0, the API keeps routing from its cached directory); the worker crashes after leg 2 → it reposts with the same key and gets the stored result
 
 **Trade-off:** I chose shard-by-owner Postgres with per-shard platform accounts over distributed SQL because >99% of postings become local transactions. Distributed SQL is better when most transactions join arbitrary accounts, like a wallet; I'd switch if cross-shard postings became common.
 
@@ -109,7 +110,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### DD2 · Hot accounts never serialize, and floors still hold exactly
 
-**Problem:** a row lock is held until commit (\~3 ms), so one balance row takes \~300 updates/s. Fee postings run at 60% × 6k/s ≈ 3.6k/s: \~110/s per shard copy, up to \~220/s on the busiest shard. A big merchant at 6% of charges is 360/s on its own row
+**Problem:** a row lock is held until commit (\~3 ms), so one balance row takes \~300 updates/s. Fee postings run at 60% × 6k/s ≈ 3.6k/s: \~110/s per shard copy, up to \~220/s on the busiest shard (≤ 2× average, DD1), under 1.4× headroom at today's peak. A big merchant with 6% of all transactions is 360/s on its own row, over the limit
 
 **Changed:** only entries that lower a floored account lock the balance row; the rest are appended and folded in each second
 
@@ -118,13 +119,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Roller:** every second the shard worker takes a batch of a few hundred accounts with unrolled rows and, in one transaction, locks their balance rows in account_id order, deletes their unrolled rows with DELETE … RETURNING and adds exactly the sums deleted, so each entry is counted once; a hot platform row is written once a second instead of 110 times
 - **Reads and batches:** current balance = balance + SUM(unrolled), one exact query on the primary; only dashboard list and history views read the async replica. A marketplace paying 100k sellers posts 100 transactions of one debit and 1,000 credits each: 100 locks instead of 100k
 
-**Size:** every entry except a locked decrease skips the lock → \~730 of the \~750 entries/s per shard go to unrolled, so the table holds \~1k rows. Locked decreases are \~10% of transactions → \~20 locks/s per shard; a top merchant at 3% of charges with 2% refunds gets 6k × 3% × 2% ≈ 4 locked debits/s, \~1% of a row's capacity
+**Size:** every entry except a locked decrease skips the lock → \~730 of the \~750 entries/s per shard go to unrolled, so the table holds \~1k rows. Locked decreases are \~10% of transactions → \~20 locks/s per shard; the big merchant with 6% of all transactions and 2% refunds gets 6k × 6% × 2% ≈ 7 locked debits/s, \~2% of a row's capacity
 
 **When things fail:** the roller stops → balance rows fall behind, but checks and reads add unrolled, so they stay exact, alert after 1 min; a lock wait over 1 s → lock_timeout, 503, the caller retries with the same key
 
 **Trade-off:** I chose locking only decreases on floored accounts and rolling up everything else over sub-accounts, because credits and floorless accounts can't break a floor, and one rule needs no per-account tuning. Sub-accounts are better for accounts taking hundreds of checked debits per second; I'd add them only there.
 
-**In the interview:** "A balance row lock lasts about 3 ms, so one row takes about 300 updates a second. Only an entry that lowers a floored account takes the lock, and posts only if balance plus unrolled credits minus amount stays at or above the floor. Two refunds serialize on the lock, so the second sees the first. Everything else, including every platform entry, is appended with no lock to an unrolled table, and a roller folds it into balances every second. Reads add unrolled rows, so they stay exact if the roller stops. I chose this over sub-accounts because one rule removes contention; I'd add them only for accounts with hundreds of checked debits a second. Here I'd do the math: fee postings are 60% of 6k, about 110 a second per shard copy and 220 on the busiest, near that limit, and a merchant with 6% of charges is 360 a second on one row. Now about 730 of 750 entries per shard skip the lock, leaving about 20 locks."
+**In the interview:** "A balance row lock lasts about 3 ms, so one row takes about 300 updates a second. Only an entry that lowers a floored account takes the lock, and posts only if balance plus unrolled credits minus amount stays at or above the floor. Two refunds serialize, so the second sees the first. Everything else, including every platform entry, is appended with no lock to an unrolled table, and a roller folds it into balances every second. Reads add unrolled rows, so they stay exact if the roller stops. I chose this over sub-accounts because one rule removes contention; I'd add them only for accounts with hundreds of checked debits a second. Here I'd do the math: fee postings are 60% of 6k, about 110 a second per shard copy and 220 on the busiest, near that limit, and a merchant with 6% of all transactions is 360 a second on one row. Now about 730 of 750 entries per shard skip the lock, leaving about 20 locks."
 
 ### Step 3 · DD3 As-of balances, audit trail and reconciliation
 
@@ -142,7 +143,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** \~1M accounts active per hour → 24M snapshots/day × \~40 B ≈ 1 GB/day, 7 years ≈ 2.5 TB (\~80 GB per shard). Worst as-of read: a platform copy on the busiest shard at \~220 entries/s has ≤ 800k entries in an hour, an index-only scan of \~200 ms. Recon: 40% of 100M = 40M items/day (\~8 GB file); open items stay \~1 to 3 days → up to \~120M rows × \~100 B ≈ 12 GB on shard 0
 
-**When things fail:** the replica lags → the close waits, posting is unaffected; the close crashes → rerun: upserts of the same values, and a written digest is verified, not rewritten; a failover → the new primary waits until its clock is past the last safe_time, so no entry lands in a closed hour; a recon rerun → settlement keys repeat, nothing posts twice
+**When things fail:** the replica lags → the close waits, posting is unaffected; the close crashes → rerun: upserts of the same values, and a written digest is verified, not rewritten; a failover → the new primary waits until its clock is past the end of the last closed hour (the latest hour_end in balance_snapshot), so no entry lands in a closed hour; a recon rerun → settlement keys repeat, nothing posts twice
 
 **Trade-off:** I chose hourly snapshots plus a short index scan over a running balance on every entry, because a running balance makes each entry lock its account's last balance, the serialization DD2 removed. A running balance is better when all accounts are cold and statements need per-line balances.
 

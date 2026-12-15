@@ -1,12 +1,12 @@
 flowchart LR
 CL[Client: resends unacked ops with client_id + seq] -- "HTTP: create, open" --> DS[Document service: create, open, ACL check]
-DS --> DDB[(Document DB: Postgres, docs + ACLs)]
+DS --> DDB[(Document DB: DynamoDB, docs + ACLs + op log keyed doc_id + rev)]
 CL -- "WebSocket" --> WSG[WebSocket gateway: routes to the doc's owner]
 WSG -- "watch shard map" --> ETCD[(Shard map: etcd, shard to server + epoch)]
 WSG -- "to the doc's owner" --> COL[Collaboration service: OT, dedupe by client seq]
-COL -- "one put per op, only if rev absent" --> OPLOG[(Op log: DynamoDB, doc_id + rev)]
+COL -- "one put per op, only if rev absent" --> DDB
 COL -- "full doc per about 1k ops, load on open" --> SNAP[(Snapshot store: S3)]
 classDef new stroke:#f60,stroke-width:3px
-class CL,COL,OPLOG,SNAP new
+class CL,COL,DDB,SNAP new
 classDef ext fill:#fff,stroke:#8c8c8c
 class CL ext

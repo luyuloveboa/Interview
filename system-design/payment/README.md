@@ -14,6 +14,7 @@ Whiteboard (Claude artifact): https://claude.ai/artifact/PvhQkQdU4qGNcRxAGi3SbA 
 2. Customer pays it by card (3DS if needed)
 3. Check a payment's status
 4. List transaction history
+5. The merchant is notified of each payment's final result (webhook)
 
 Out of scope: refunds, disputes, payouts, saved cards
 
@@ -21,7 +22,7 @@ Out of scope: refunds, disputes, payouts, saved cards
 
 - Never charge twice, never lose a charge (strong consistency, idempotent APIs)
 - Secure: PCI DSS, card data only in the PCI zone
-- High availability for create and pay: 99.99% (≈ 4 min down per month)
+- High availability for create and pay: 99.99% (≈ 4 min down per month), excluding PSP outages (a second PSP for never-sent requests is below the line)
 - Low latency for history: a page loads in < 1 s (p99); a new payment can take a few seconds to show up in the list
 - 10M payments/day ≈ 120 TPS, \~1.5k TPS at peak
 
@@ -146,8 +147,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 
 - Timeouts: each PSP call has a 20 s timeout and a circuit breaker. A timeout returns no psp_ref, so attempt_id goes as both the PSP idempotency key and the merchant reference. Within 15 min the worker resends the identical request through the proxy with the same key (CVC still kept): the PSP returns the original result or charges once. After 15 min the CVC is gone: status lookups only, straight to the PSP over mTLS (no card data)
 - Still unclear → the attempt stays `unknown` and blocks new attempts (the merchant sees `processing`). It closes when the PSP confirms it never got the request, or reconciliation finds the result; a late authorization on a closed attempt is voided automatically, with an alert. A sweep every 5 min picks up attempts stuck in pending / unknown
-- 3DS: the PSP returns a challenge; attempt and intent become `requires_action` and confirm returns next_action with a redirect_url. PSP webhooks (3DS results, late authorizations) are verified by signature, deduped by PSP event_id and applied only if newer than the attempt's version. After 15 min the worker asks the PSP to cancel and marks the attempt failed only once the PSP confirms; if the PSP says it was authorized, take the success
-- Merchant webhooks: a state change writes a webhook_delivery row in the same transaction (outbox). The worker claims due rows with SELECT … FOR UPDATE SKIP LOCKED, pushes next_attempt_at forward, then sends to the endpoint's url with an HMAC-SHA256 signature (its signing_secret) + timestamp; backoff up to 3 days. Events carry event_id, created_at and version (at least once, may reorder); private IPs are blocked (SSRF)
+- 3DS: the PSP returns a challenge; attempt and intent become `requires_action` and confirm returns next_action with a redirect_url. PSP webhooks (3DS results, late authorizations) are verified by signature, deduped by PSP event_id and applied only as a forward transition (pending / requires_action / unknown → succeeded / failed), committed with a CAS on the attempt's version. After 15 min the worker asks the PSP to cancel and marks the attempt failed only once the PSP confirms; if the PSP says it was authorized, take the success
+- Merchant webhooks: a state change writes a webhook_delivery row in the same transaction (outbox). The worker claims due rows in a short transaction (SELECT … FOR UPDATE SKIP LOCKED, set next_attempt_at = now + backoff, commit), then, outside any transaction, sends to the endpoint's url with an HMAC-SHA256 signature (its signing_secret) + timestamp and marks the row done; backoff up to 3 days. Events carry event_id, created_at and version (at least once, may reorder); private IPs are blocked (SSRF)
 
 **Why jobs in the DB, not a queue:** the job row commits with the state change, so no event is lost and there is no relay to run
 
@@ -155,10 +156,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 
 **When things fail:**
 
-- Worker crashes → its locks drop and the row comes due again for another worker; merchants dedupe by event_id
+- Worker crashes → the claimed row comes due again at its next_attempt_at for another worker; merchants dedupe by event_id
 - Merchant endpoint still failing after 3 days → marked failed + alert; replay by hand
 - PSP down → the breaker opens and requests not yet sent fail fast with a retryable error; an `unknown` attempt never goes anywhere with a new key
 
 **Trade-off:** I chose DB-polled jobs in one worker over SQS + Kafka, because the job and the state change commit together and \~1.5k/s is fine for indexed polling. A queue or log is better when many teams consume the events or the rate outgrows one database; then I'd stream the same outbox rows into Kafka.
 
-**In the interview:** "A timeout returns no psp_ref, so attempt_id is both the PSP idempotency key and the merchant reference. Each call has a 20-second timeout and a circuit breaker. For 15 minutes, while the CVC is kept, the worker resends the identical request with the same key, so the PSP returns the original result or charges once. After that it only looks up status; if still unclear, the attempt stays unknown and blocks new attempts, and a late authorization on a closed attempt is voided. 3DS results come back as PSP webhooks, verified and deduped by event_id; an unfinished challenge is cancelled after 15 minutes. Merchant webhooks are outbox rows written with the state change; the worker claims them with skip locked and retries up to 3 days. I chose this over SQS and Kafka because the job commits with the state; I'd add Kafka for many consumers. Here I'd do the math: one event per payment is up to 1.5k sends a second at peak, fine for indexed polling."
+**In the interview:** "A timeout returns no psp_ref, so attempt_id is the PSP idempotency key. Each call has a 20-second timeout and a circuit breaker. For 15 minutes, while the CVC is kept, the worker resends the identical request with the same key, so the PSP returns the original result or charges once. After that it only looks up status; if still unclear, the attempt stays unknown and blocks new attempts, and a late authorization on a closed attempt is voided. 3DS results come back as PSP webhooks, verified and deduped by event_id; an unfinished challenge is cancelled after 15 minutes. Merchant webhooks are outbox rows written with the state change; the worker claims them with skip locked in a short transaction, sends outside it, and retries up to 3 days. I chose this over SQS and Kafka because the job commits with the state; I'd add Kafka for many consumers. Here I'd do the math: one event per payment is up to 1.5k sends a second at peak, fine for indexed polling."

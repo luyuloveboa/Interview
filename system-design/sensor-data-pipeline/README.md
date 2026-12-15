@@ -35,7 +35,7 @@ Below the line: human labeling, blurring faces and plates, training itself, the 
 - PUT {upload URL} chunk bytes, with sha256 header · POST /logs/{log_id}/complete → verified, or still missing
 - POST /reprocess {label_version, filter} → backfill_id
 - POST /search {time range, polygon, tags, attributes, similar_to?, label_version?} → segments and scenarios, paged
-- POST /datasets/{name}/versions {query or segment list, label_version} → {version, state: pending | ready}; manifest uri and hash once ready
+- POST /datasets/{name}/versions {query or segment list, label_version} → {version, state: pending | ready} · GET /datasets/{name}/versions/{v} → state, and the manifest uri and content hash once ready
 
 ### Entities
 

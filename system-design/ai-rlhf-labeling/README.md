@@ -35,6 +35,7 @@ Below the line: labeler payroll and invoicing, recruiting and onboarding tests, 
 - POST /campaigns {prompt_set@version, models [checkpoint ids], task_type, rubric@version, requirements {language, skill, clearance}, overlap_rate} → campaign_id
 - POST /tasks/next → {task_id, prompt, responses (shuffled), rubric, lease_until}
 - POST /tasks/{id}/labels {choice or ranking, ratings, rewrite?, time_spent} → 200, or 409 if the lease was lost
+- POST /tasks/{id}/lease → new lease_until, or 409 if the lease was lost (the open task page renews every \~5 min, DD1)
 - POST /tasks/{id}/skip {reason} (e.g. distressing, can't judge)
 - POST /datasets/{name}/versions {campaigns, filter policy} → version; GET /datasets/{name}/versions/{v} → manifest
 
@@ -70,9 +71,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### Step 0: works, but has problems
 
-**Core 1 + 2 · generate:** Campaign service samples each prompt from the chosen models (Model endpoints) and inserts one task per prompt into the Labeling DB (Postgres)
+**Core 1 + 2 · generate:** one Labeling service serves researchers and labelers; when a campaign is created, its background generate job samples each prompt from the chosen models (Model endpoints) and inserts one task per prompt into the Labeling DB (Postgres)
 
-**Core 2 + 3 · label:** Labeling service hands a labeler the oldest unlabeled task and stores the submitted label
+**Core 2 + 3 · label:** the Labeling service hands a labeler the oldest unlabeled task and stores the submitted label
 
 **Core 4 · export:** a script dumps the labels table to JSONL in S3 for reward-model training
 
@@ -100,7 +101,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Claim, one transaction: pick the highest-priority task with open_slots > 0 whose language, skill and clearance match the labeler and whose item has no assignment row for them; FOR UPDATE SKIP LOCKED, so concurrent claims never wait on each other (gold claims take a separate branch, DD2)
 - Insert assignment (labeler_id, item_id) with lease_until = now + 30 min and decrement open_slots. The UNIQUE key means no labeler ever gets the same item twice, even from another campaign
 - Overlap: when tasks are created, \~10% (overlap_rate) get labels_needed = 3, picked at random; the unique key makes those 3 different people
-- Submit: accepted only while the lease is held (409 otherwise); a cron in the Labeling service expires leases every minute and gives the slot back (gold: just drops the lease)
+- Submit: accepted only while the lease is held (409 otherwise); while the labeler is active, the open task page renews the lease every \~5 min, so a long rewrite keeps it and only abandoned work expires; a cron in the Labeling service expires leases every minute and gives the slot back (gold: just drops the lease)
+- Skip: accepted only while the lease is held, like submit, so an expired lease's slot is never returned twice; one transaction sets the assignment's status = skipped (its unique key still blocks a repeat) and adds 1 to open_slots (gold: no slot to return)
 - No claiming ahead: the UI calls /tasks/next right after submit (\~5 ms), so a labeler who logs off holds at most one lease
 
 **Size:** \~10 claims/s at peak; a partial index (language, skill, priority) WHERE open_slots > 0 keeps a claim \~5 ms
@@ -109,7 +111,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose SKIP LOCKED in our existing Postgres because claims are \~10/s and the no-repeat rule is just a unique key. A Redis sorted set per (language, skill) also works and is better at 1k+ claims/s; I'd switch if claim latency passed \~50 ms.
 
-**In the interview:** "When a labeler asks for work, one transaction in our Postgres picks the highest-priority task with open slots that matches their language, skill and clearance and whose item they haven't seen, with SKIP LOCKED so claims never wait on each other. It inserts an assignment row, unique on labeler and item, with a 30-minute lease, and decrements open_slots. That unique key means nobody sees an item twice, and it sends the 10% overlap tasks to three different people. Submit needs the lease, else 409. If a browser dies, a cron expires the lease within a minute of its end and gives the slot back; the UI claims only after submit, so a labeler holds at most one lease. I chose Postgres over a Redis sorted set because no-repeat is just a unique key; past 1k claims a second I'd switch. Here I'd do the math: 1M labels a week peaks around 10 claims a second, and a partial index keeps each claim about 5 ms."
+**In the interview:** "When a labeler asks for work, one transaction in our Postgres picks the highest-priority task with open slots that matches their language, skill and clearance and whose item they haven't seen, with SKIP LOCKED so claims never wait. It inserts an assignment row, unique on labeler and item, with a 30-minute lease, and decrements open_slots. That unique key means nobody sees an item twice, and it sends the 10% overlap tasks to three different people. Submit needs the lease, else 409; the open page renews it every 5 minutes, so a long rewrite keeps it. A skip marks the row skipped and returns the slot at once. If a browser dies, a cron expires the lease and gives the slot back. I chose Postgres over a Redis sorted set because no-repeat is just a unique key; past 1k claims a second I'd switch. Here I'd do the math: 1M labels a week peaks around 10 claims a second, and a partial index keeps each claim about 5 ms."
 
 ### Step 2 · DD2 Quality: gold questions, agreement, trust scores
 
@@ -142,7 +144,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** reward-model runs must be reproducible; every label must trace to its checkpoint and guidelines
 
-**Changed:** lineage columns; an export job in the Campaign service; immutable snapshots in S3
+**Changed:** lineage columns; an export job, a background job in the Labeling service; immutable snapshots in S3
 
 - Lineage: each response stores checkpoint hash, sampling settings + seed, system prompt version; each prompt its dataset@version; each label its rubric version and display order
 - Labels are append-only: a correction is a new row; exclusions (DD2) are timestamped flags, so state "as of T" in the hot window is queryable
@@ -165,7 +167,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** RLHF needs judgments on harmful prompts (violence, self-harm, abuse) and sometimes on real user data; viewing them hurts people and leaking them hurts users
 
-**Changed:** the Campaign service tags content at generation; the claim checks clearance and exposure; the Labeling service enforces access
+**Changed:** the generate job (Labeling service) tags content; the claim checks clearance and exposure; the Labeling service enforces access
 
 - Tagging: a safety classifier (on the existing Model endpoints) scores every prompt and response by category and severity; the task stores the highest. Illegal material never becomes a task; it is removed and reported
 - Claim filter: severity ≤ the labeler's clearance and the category is one they opted into (trained, signed, can opt out any time)

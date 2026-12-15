@@ -1,0 +1,8 @@
+flowchart LR
+C[Client web · app: search · view · review] --> GW[API gateway: auth · rate limit]
+GW -- "search" --> SS[Search service: SQL LIKE + lat/long box]
+GW -- "view · review" --> BS[Business service: business + reviews, AVG on every read, inserts reviews]
+SS -- "SQL" --> DB[(Business DB: Postgres, businesses · reviews)]
+BS -- "read · insert" --> DB
+classDef ext fill:#fff,stroke:#8c8c8c
+class C ext

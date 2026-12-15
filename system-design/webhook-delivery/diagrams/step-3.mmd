@@ -13,7 +13,7 @@ W -- "failed, overflow, breaker: park" --> PG
 W -- "healthy only, one window, rate cap" --> DK
 W -- "failing 3 days: email the owner" --> NS[Notification system]
 CU[Customer dashboard] -- "log, replay, rotate" --> API[Webhook API: log, range replay, rotate]
-API -- "rotate secret, replay: pending rows" --> PG
+API -- "rotate secret, replay: pending row or cursor" --> PG
 API -- "read attempts" --> LOG
 classDef new stroke:#f60,stroke-width:3px
 class PG,LOG,W,KMS,API new

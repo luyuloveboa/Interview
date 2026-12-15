@@ -1,0 +1,11 @@
+flowchart LR
+LAB[Labelers: about 5k · web UI] -- "next · submit" --> LS[Labeling service: gold · trust, jobs: generate tasks · export]
+RES[Researchers: campaigns · exports] -- "campaign · export" --> LS
+LS -- "sample" --> ME[Model endpoints: policy checkpoints]
+LS -- "claim · lease · insert tasks" --> DB[(Labeling DB: append-only labels, dataset versions)]
+LS -- "snapshot" --> S3[(S3: Parquet + manifest, Object Lock)]
+S3 -- "read v" --> RM[Reward-model training]
+classDef new stroke:#f60,stroke-width:3px
+class LS,DB,S3 new
+classDef ext fill:#fff,stroke:#8c8c8c
+class LAB,RES,ME,RM ext

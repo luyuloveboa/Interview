@@ -35,7 +35,7 @@ Below the line: personalized suggestions (your own history), spelling correction
 
 **Input**
 
-- The search log: every search the Search service runs, as {query, user_id (hashed), account_age_days, ip_prefix (hashed), locale, ts}, on a Kafka topic
+- The search log: every search the Search service runs, as {query, searcher_id (hashed user_id, or a hashed first-party cookie when logged out), searcher_age_days, ip_prefix (hashed), locale, ts}, on a Kafka topic
 
 **Below the line**
 
@@ -156,8 +156,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** filters in the Index builder and the Trending job, a privacy threshold, and a blocklist file servers poll every \~30 s
 
-- Privacy: a query is suggested only if ≥ \~50 distinct users searched it (k-anonymity)
-- Gaming: scores count distinct searchers; accounts under \~7 days don't count and each hashed ip_prefix counts at most a few times, so one bot repeating a query doesn't move it; spikes from new or similar accounts get no boost
+- Privacy: a query is suggested only if ≥ \~50 distinct searchers (searcher_id) searched it (k-anonymity)
+- Gaming: scores count distinct searchers; accounts or logged-out cookies under \~7 days old don't count and each hashed ip_prefix counts at most a few times, so one bot repeating a query doesn't move it; spikes from new or similar accounts get no boost
 - Content: a blocklist and a classifier (offensive, adult, violent, hateful, defaming a person) run when building the snapshot and before any boost is published
 - Takedown: trust and safety add a query or pattern to the blocklist file in S3; servers poll it every \~30 s and drop matches from each response, the query's own 1–3 character prefixes are purged from the CDN (≤ 3 keys per locale, e.g. 'b', 'ba', 'bad'), client caches expire within \~2 min. A broad pattern may leave some lists short of 10 until the next daily build
 
@@ -165,4 +165,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose filtering at build time plus a polled blocklist because the read path stays a lookup, the file is tiny, and 30 s meets "takedowns take effect within a few minutes". Pushing takedowns over a stream also works and is better when takedowns must land in seconds; I'd switch if legal required faster removal.
 
-**In the interview:** "I filter at build time and in the Trending job, so reads stay a lookup. Privacy: a query is suggested only if at least 50 distinct users searched it. Gaming: scores count distinct searchers, accounts under 7 days don't count, and each hashed IP prefix counts only a few times, so a bot repeating a query can't move it. Content: a blocklist and a classifier run before the snapshot or any boost ships. For takedowns, trust and safety add a query to a blocklist file in S3 that servers poll every 30 seconds, and its few short prefixes are purged from the CDN. I chose a polled file over pushing takedowns on a stream because it's tiny and simple; I'd switch if legal needed removal in seconds. If the classifier is down, boosts stop. Here I'd do the math: a 30-second poll plus the purge clears servers and the CDN within a minute, and 2-minute client caches make it 2 to 3 minutes everywhere, inside our target."
+**In the interview:** "I filter at build time and in the Trending job, so reads stay a lookup. Privacy: a query is suggested only after at least 50 distinct searchers. Gaming: scores count distinct searchers, a hashed user id or, logged out, a cookie; ids under 7 days old don't count, and each hashed IP prefix counts only a few times, so one bot can't move it. Content: a blocklist and a classifier run before the snapshot or any boost ships. For takedowns, a query goes into a blocklist file in S3 that servers poll every 30 seconds, and its few short prefixes are purged from the CDN. I chose a polled file over pushing takedowns on a stream because it's tiny and simple; I'd switch if legal needed removal in seconds. If the classifier is down, boosts stop. Here I'd do the math: a 30-second poll plus the purge clears servers and the CDN within a minute, and 2-minute client caches make it 2 to 3 minutes everywhere, inside our target."

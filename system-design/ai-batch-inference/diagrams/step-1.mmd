@@ -1,0 +1,12 @@
+flowchart LR
+CL[Clients: SDK · apps] -- "files · batches" --> API[Batch API: + validate, split into shards]
+API -- "files" --> FS[(Files: S3 · inputs, results)]
+API -- "batches" --> DB[(Batch DB: DynamoDB · batches, + shards, claim GSI)]
+DB -- "claim · commit" --> BW[Batch workers: shard leases, retries]
+BW -- "inputs · chunks" --> FS
+BW -- "batch requests" --> INF[Inference fleet: online path]
+ON[Online API: interactive traffic] -- "priority" --> INF
+classDef new stroke:#f60,stroke-width:3px
+class API,DB,BW new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,ON ext

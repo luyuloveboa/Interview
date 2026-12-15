@@ -1,0 +1,15 @@
+flowchart LR
+SEED[Seed URLs: inserted as URL rows] -- "seed (row first)" --> F[URL frontier: SQS · attempt counts]
+F -- "URL" --> CW[Crawler workers: fetch, store raw HTML]
+CW -- "GET" --> WEB[Websites: pages · robots.txt]
+CW -- "raw HTML" --> BS[(Blob store: S3, raw/ · text/)]
+CW -- "status" --> UDB[(URL DB: DynamoDB · sweeper, + unfinished index)]
+BS -- "raw/ event" --> PQ[Parse queue: SQS, raw/ events]
+PQ --> PW[Parser workers: text + links]
+PW -- "read HTML · write text" --> BS
+PW -- "rows" --> UDB
+UDB -- "new URLs · sweeper" --> F
+classDef new stroke:#f60,stroke-width:3px
+class F,CW,BS,PQ,PW,UDB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class SEED,WEB ext

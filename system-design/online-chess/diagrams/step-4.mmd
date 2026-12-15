@@ -6,13 +6,13 @@ GWY -- "join, long-poll" --> MM[Matchmaking: owner from cached shard map, return
 MM -- "shard map" --> ET
 GWY -- "ranks" --> RS[Rating service: idempotent update, sweeps Game store]
 MM -- "join, sweep, claim pair; ratings" --> RD[(Redis: match queue + leaderboard sets)]
-MM -- "create header + active_game items, one transaction" --> GST[(Game store: DynamoDB, moves by ply, active_game items)]
+MM -- "create header + active_game items, one transaction" --> GST[(Game store: DynamoDB, moves by ply, active_game, players, ratings)]
 GS -- "conditional write per move" --> GST
 GS -- "ended, retried" --> RS
-RS -- "SQL, processed_game" --> RDB[(Rating DB: Postgres, players, ratings)]
+RS -- "ratings + processed_game, one transaction" --> GST
 RS -- "ZADD, rank" --> RD
-RS -- "unrated games, ended_bucket GSI" --> GST
+RS -- "unrated games, sparse ended_bucket GSI" --> GST
 classDef new stroke:#f60,stroke-width:3px
-class RS,RD new
+class RS,RD,GST new
 classDef ext fill:#fff,stroke:#8c8c8c
 class CL ext

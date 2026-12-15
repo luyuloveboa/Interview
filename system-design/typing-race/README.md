@@ -34,7 +34,7 @@ Below the line: chat, ratings, spectators, detailed anti-bot systems
 - WebSocket wss://{server}/race/{race_id}?token=…
   - server → client: {race: passage, players, start_at (server time)}, {positions: [player, chars_correct, wpm]} every 100 ms, {result}
   - client → server: {ping} (clock sync), {keys: [(char, ms_since_start)]} every 100 ms, {resume: full keystroke log}
-  - ticks and key batches also carry the latency fields of DD2; each tick carries the player's signed ack, and resume sends the last one back (DD3)
+  - each tick carries the player's signed ack, and resume sends the last one back (DD3)
 - GET /players/{id}/history · GET /leaderboard?period=day
 
 ### Entities
@@ -108,7 +108,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Stamps:** each key carries ms since start from the client's monotonic clock; the finish time is the stamp of the last correct character
 - **Checks on the server:**
   - the typed text must match the passage (errors and corrections are allowed, the final text must match)
-  - stamps only increase, and each batch's stamps must fall in a window set by its arrival: no later than arrival − start (plus 100 ms for clock error), and no earlier than arrival − start − (100 ms batch + one-way latency + 50 ms slack). The server measures latency itself: one-way = (time from sending a tick to receiving the batch that echoes its tick_id − the batch's reported wait_ms since that tick) / 2, capped at 150 ms, so a client can't fake a long distance. A stamp outside the window is moved to its nearest edge, never dropped, so normal jitter costs nothing; a stall longer than the slack is charged to that batch (accepted: a long stall is a real network problem, and widening the slack would loosen the cheat bound). A client that stamps keys early to look faster gains at most \~300 ms
+  - stamps only increase, and each batch's stamps must fall in a window set by its arrival: no later than arrival − start (plus 100 ms for clock error), and no earlier than arrival − start − 300 ms (100 ms batch + 150 ms max one-way latency + 50 ms slack), the same fixed allowance for every player, so there is nothing for a client to fake. A stamp outside the window is moved to its nearest edge, never dropped, so normal jitter costs nothing; a stall longer than the slack is charged to that batch (accepted: a long stall is a real network problem, and widening the slack would loosen the cheat bound). A client that stamps keys early to look faster gains at most \~300 ms
   - speed above 220 WPM over 10 s, a whole word in one key event (paste), or a very uniform gap between keys (a bot) flag the result
 - **Ranking:** by checked finish time; flagged results show to the player but stay out of the leaderboard until reviewed
 
@@ -118,7 +118,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose client stamps checked against arrival time because they remove latency from the ranking while bounding how much a client can lie (at most \~300 ms faster). Pure server arrival time is simpler and can't be gamed, but punishes far-away players; I'd use it for a casual mode only.
 
-**In the interview:** "Timing keys on arrival would punish a player far from the server, and a client that reports its own time can lie. So the client syncs its clock with 5 pings on connect and starts its countdown from start_at in server time. Each key is stamped with ms since start. The server checks that the text matches and that each batch's stamps fall in a window set by its arrival time and the latency the server measures itself, capped at 150 ms. A stamp outside the window is moved to its edge, so jitter costs nothing. Speed above 220 WPM, pastes or bot-like even gaps flag the result. I chose checked client stamps over pure arrival time because they remove latency from the ranking; I'd use arrival time for a casual mode. If a clock really jumps, the player falls back to arrival time. Here I'd do the math: 100 ms batch plus 150 ms latency plus 50 ms slack means a cheater gains at most about 300 ms."
+**In the interview:** "Timing keys on arrival would punish a player far from the server, and a client that reports its own time can lie. So the client syncs its clock with 5 pings on connect and starts its countdown from start_at in server time. Each key is stamped with ms since start. The server checks that the text matches and that each batch's stamps fall in a window set by its arrival time, with a fixed 300 ms allowance for batching and latency. A stamp outside the window is moved to its edge, so jitter costs nothing. Speed above 220 WPM, pastes or bot-like even gaps flag the result. I chose checked client stamps over pure arrival time because they remove latency from the ranking; I'd use arrival time for a casual mode. If a clock really jumps, the player falls back to arrival time. Here I'd do the math: 100 ms batch plus 150 ms latency plus 50 ms slack means a cheater gains at most about 300 ms."
 
 ### Step 3 · DD3 Fault tolerance: reconnects and server crashes
 

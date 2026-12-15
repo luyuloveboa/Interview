@@ -2,7 +2,7 @@ flowchart LR
 CH[Code host: repos, PRs] -- "ref updates, PR events" --> EL[(Code host event log: kept 7 days)]
 EL --> TR[Trigger service: record, plan, move DAG, outbox poller]
 TR -- "read YAML at sha" --> CH
-TR -- "one txn: run + all jobs; run lock" --> PG[(Postgres: events, runs, jobs, outbox, secrets)]
+TR -- "one txn: run + all jobs; run lock" --> PG[(Postgres: events, runs, jobs, outbox)]
 US[User] -- "runs, logs" --> API[API servers: runs, cancel]
 API --> PG
 PG -- "queued jobs" --> Q[(One FIFO queue)]

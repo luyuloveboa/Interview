@@ -160,7 +160,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Error bars: bootstrap over prompts (a prompt's n samples averaged first); 1k samples at 70% give SE \~1.4 points, so a 1-point move is noise
 - Paired comparison: candidate minus baseline per sample removes easy-vs-hard variance, so fractions of a point show
 - Gate rule (non-inferiority): a suite passes if the 95% one-sided lower bound on the paired difference is above −margin (the allowed drop) and the score is above a floor. Shipping needs every suite to pass (intersection–union), so P(shipping a real ≥-margin drop) ≤ 5% with no correction; margins ≥ \~4.9× paired SE (1.645 + 3.29), or a larger n, let an unchanged model pass all \~100 suites \~95% of the time
-- Release gate: required suites, allowed drops and a baseline, re-run only on changed suites (≤ 2× their generations) so only the model differs; result → model registry
+- Release gate: required suites, allowed drops and a pinned baseline run; the baseline is re-run only on suites whose version changed since that run, so only the model differs (at worst doubling those suites' generations); result → model registry
 
 If asked: dashboards flag drops with Benjamini-Hochberg, and suites that move across reruns more than their CI are marked flaky.
 

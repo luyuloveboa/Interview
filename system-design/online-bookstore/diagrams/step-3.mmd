@@ -11,9 +11,8 @@ Pay -- "webhook" --> CK
 CK -- "relay: publish, mark sent" --> T[Topic / SNS]
 T --> Q1[Fulfilment queue] --> Ful[Fulfilment: dedupe on order id]
 Ful -- "shipment row, unique order id; stock down" --> DB
-T --> Q2[Indexer queue] --> Indexer[Search indexer: writes by version]
-Indexer --> Search
+CK -- "relay: catalog and price rows, upsert by version" --> Search
 classDef new stroke:#f60,stroke-width:3px
-class CDN,API,CK,Search,Cache,Q2,Indexer new
+class CDN,API,CK,Search,Cache new
 classDef ext fill:#fff,stroke:#8c8c8c
 class C,CDN,Pay ext

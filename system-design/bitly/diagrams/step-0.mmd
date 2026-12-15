@@ -1,0 +1,7 @@
+flowchart LR
+C[Client: browser · app, create · open links] -- "create · redirect" --> GW[API gateway: rate limit per IP]
+GW --> US[URL service: create · redirect]
+US -- "insert · lookup" --> DB[(URL DB: Postgres, code to long URL)]
+classDef new stroke:#f60,stroke-width:3px
+classDef ext fill:#fff,stroke:#8c8c8c
+class C ext

@@ -34,17 +34,17 @@ Below the line: reviews, friends and chat, multiplayer servers, the developer up
 - POST /orders {app_ids, payment_method, idempotency_key} → {order_id, state}
 - GET /library → owned app_ids
 - POST /apps/{app_id}/launch-token {device_id} → signed token (user, app, device, expires)
-- GET /apps/{app_id}/branches/{branch}/manifest → latest build's manifest (file list, chunk hashes)
+- GET /apps/{app_id}/manifest → current build's manifest (file list, chunk hashes); while a mandatory patch is pending, also the next build's manifest and switch time (DD3)
 - GET /apps/{app_id}/depot-key → key to decrypt the chunks (owners only, and not before release_at)
 - GET cdn/chunks/{hash} (public, cacheable)
 
 ### Entities
 
-- **app**: app_id, title, prices by region, release_at, current build per branch (public, beta)
+- **app**: app_id, title, prices by region, release_at, current build_id (plus next build_id and switch_at while a mandatory patch is pending)
 - **order** (Postgres, sharded by user_id): order_id (embeds the user's shard), user_id, idempotency_key (unique per user), amount, state (created / fulfilled / refunded / failed)
 - **order_item** (same shard): order_id, user_id, app_id, open (true while the order is created); unique (user_id, app_id) where open
 - **entitlement** (Postgres, sharded by user_id): (user_id, app_id) PK, source order_id, state (active / revoked), granted_at
-- **build**: build_id, app_id, manifest uri; **manifest**: files → list of (chunk hash, offset, size)
+- **build**: build_id, app_id, manifest uri (object store); **manifest**: files → list of (chunk hash, offset, size)
 - **chunk** (object store + CDN): hash → encrypted, compressed bytes (\~1 MB)
 
 ## Part 2 · Design, step by step
@@ -85,7 +85,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** an order state machine with an idempotency key; the entitlement is granted when the payment is confirmed, in the same transaction that marks the order fulfilled; launch uses a signed token the client keeps
 
-- **Order:** POST /orders inserts the order with (user_id, idempotency_key) unique, so a retried click returns the same order. A reload sends a new key, so the same transaction also checks per app: if the user owns the app it rejects, and the unique (user_id, app_id) index on open order_items makes it return the existing open order if it has the same apps, otherwise 409 naming the app already in an open order. The charge goes to the payment provider with order_id as its idempotency key, so a retry never charges twice
+- **Order:** POST /orders inserts the order with (user_id, idempotency_key) unique, so a retried click returns the same order. A reload sends a new key, so the same transaction also checks per app: if the user owns the app it rejects, and the unique (user_id, app_id) index on open order_items makes it return the existing open order if it has the same apps, otherwise 409 naming the app already in an open order. The charge goes to the payment provider with order_id as its idempotency key, so a retry never charges twice. Returning an existing order still in created re-sends the charge with key order_id, so a retry finishes it instead of waiting for the reconciler
 - **Grant:** when the provider confirms (response or webhook, whichever comes first; the webhook carries only order_id, whose shard prefix routes it to the user's shard), one transaction sets the order to fulfilled and inserts the entitlements (ON CONFLICT: reactivate a revoked row, otherwise do nothing); the second confirmation finds the order fulfilled and does nothing; a paid confirmation for an order already failed (the reconciler closed it just before the charge landed) → refund it (key "refund:"+order_id), since the user may have bought again. Order and entitlements live on the same user shard, so the transaction stays local
 - **Reconciler:** a scheduled job in the API servers; every minute it asks the provider about orders older than 5 min still in created; paid ones are granted, failed ones closed, and if the provider has no charge after 30 min (the API crashed before charging) the order is closed as failed, so the user can buy again. A user is never charged without a game for more than a few minutes
 - **Library:** read from the user's shard, cached on the client
@@ -138,10 +138,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Key at unlock:** the key is the same for every owner, so the API (the same GET /apps/{app_id}/depot-key as in DD2) checks the entitlement and returns it from memory; 2M requests spread by 0–180 s of client jitter ≈ 10–20k/s
 - **Warming:** the build pipeline's last step pushes the build's chunks to the origin shield and the CDN's mid-tier caches before preload opens, so the first wave doesn't all miss at once
 - **Late buyers:** people who buy on release day still download; they are a fraction of preorders, and their chunks are already hot at every edge
-- **Mandatory patches:** for an online game where every player must switch at the same moment, the API reuses preload: it publishes the new manifest 12 h before the patch time, clients prefetch the changed chunks in the background, and at the patch time the branch's current build switches (owners already hold the depot key). Players who were offline download at launch, like late buyers
-- **Optional patches:** clients download them in the background; a game is updated before it launches
+- **Mandatory patches:** for an online game where every player must switch at the same moment, the API reuses preload: it publishes the new manifest 12 h before the patch time, clients prefetch the changed chunks in the background, each starting at a random time within those 12 h, and at switch_at the app's current build_id switches to the next build (owners already hold the depot key). Players who were offline download at launch, like late buyers
+- **Optional patches:** each client starts the background download at a random time within 24 h of publish (a game being launched updates at once), so the download doesn't all start when the manifest appears
 
-**Size:** preload: 200 PB over 5 days ≈ 3.7 Tbps extra, a quarter of the average. Without preload the first 2 hours would need \~220 Tbps. Patch of 5 GB × 10M players ≈ 50 PB; mandatory, prefetched over 12 h ≈ 9 Tbps, and the patch moment moves only manifests; optional, spread over 24 h ≈ 4.6 Tbps
+**Size:** preload: 200 PB over 5 days ≈ 3.7 Tbps extra, a quarter of the average. Without preload the first 2 hours would need \~220 Tbps. Patch of 5 GB × 10M players ≈ 50 PB; mandatory, prefetched over 12 h ≈ 9 Tbps, and the patch moment moves only manifests; optional, spread by the random start over 24 h ≈ 4.6 Tbps
 
 **When things fail:** a broken mandatory patch → don't switch the build, the prefetched chunks just go unused; clients keep the old build because a new one replaces it only after a full check. The API is down at unlock → clients retry with backoff and the unlock moves a few minutes; nothing downloaded is lost
 

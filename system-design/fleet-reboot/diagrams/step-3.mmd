@@ -5,7 +5,7 @@ CTL -- "in repair, reservations" --> INV[(Inventory: repair status, reservations
 CTL -- "cordon, drain with grace" --> SCH[Job scheduler]
 SCH -- "checkpoint, requeue" --> M[GPU machines: agent dedups task, attempt]
 CTL -- "command keyed by attempt, epoch" --> M
-M -- "heartbeat: boot id, health" --> CTL
+CTL -- "status poll every 30 s: boot id, health" --> M
 CTL -- "stuck: power cycle, max 2" --> BMC[BMC: out-of-band network]
 BMC --> M
 CTL -- "failed: ticket with logs" --> REP[Repair queue]

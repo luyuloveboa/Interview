@@ -2,12 +2,11 @@ flowchart LR
 LW[Lawyer UI] -- "upload, start review" --> API[API servers: parse into clauses, offsets, headings]
 API --> OS[(Object store: files)]
 API -- "clauses, 50 rule tasks" --> DB[(Relational DB: clauses, rule tasks, findings)]
-API -- "embed each clause once" --> GW[Model gateway: per-firm token quota]
-W[Rule workers: one leased task per rule] -- "lease task, write finding" --> DB
-W -- "rule + about 2k clause tokens" --> GW
-GW -- "large model; small for missing check; embeddings" --> LLM[Model provider: large, small, embedding models]
+API -- "embed each clause once" --> LLM[Model provider: large, small, embedding models]
+W[Rule workers: one leased task per rule, fewest-leases firm first] -- "lease task, write finding" --> DB
+W -- "rule + about 2k clause tokens, back off on 429" --> LLM
 LW -- "view findings as they stream" --> API
 classDef new stroke:#f60,stroke-width:3px
-class API,DB,GW,W new
+class API,DB,W new
 classDef ext fill:#fff,stroke:#8c8c8c
 class LW,LLM ext

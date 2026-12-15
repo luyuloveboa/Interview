@@ -52,7 +52,7 @@ Auth: search and view are public; writing a review needs a logged-in user
 
 **Used by the deep dives**
 
-- **business** + rating_sum, review_count, updated_at (indexed, read by the Indexer); **review** + idempotency_key, UNIQUE (business_id, user_id) (DD2)
+- **business** + rating_sum, review_count, updated_at (indexed, read by the re-index cron); **review** + idempotency_key, UNIQUE (business_id, user_id) (DD2); **reindex state** (one row: last run's timestamp) (DD1)
 - **search doc** (Elasticsearch): name, category, geo_point, avg rating, review_count, place_ids
 - **place** (Elasticsearch): place_id, name, type (city / neighborhood), boundary polygon
 
@@ -70,7 +70,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 2 · view:** Business service reads the business and its reviews; the average rating is AVG(rating) over its reviews
 
-**Core 3 · review:** Review service inserts the review
+**Core 3 · review:** Business service inserts the review (it serves pages and reviews; one service on one DB)
 
 **Why start here:** the shortest path that covers all three core requirements; make it clear first, then fix problems one at a time
 
@@ -83,30 +83,30 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Next:** each deep dive fixes one problem; new or changed components get an orange outline
 
-### Step 1 · DD1 Search: Elasticsearch + indexer cron
+### Step 1 · DD1 Search: Elasticsearch + re-index cron
 
-![Step 1 · DD1 Search: Elasticsearch + indexer cron](diagrams/step-1.png)
+![Step 1 · DD1 Search: Elasticsearch + re-index cron](diagrams/step-1.png)
 
 #### DD1 · Search by text, location and category
 
 **Problem:** \~20k searches/s at peak, combining text, distance and category; LIKE plus a lat/long box scans the table
 
-**Added:** Elasticsearch, refreshed by an Indexer cron
+**Added:** Elasticsearch, refreshed by a re-index cron inside the Search service
 
 - One document per business: name, category, geo_point, average rating, review_count
 - One query: full-text match on name and category (name boosted, typo-tolerant), category filter, geo_distance filter (e.g. 5 km), ranked by relevance, distance and a smoothed (Bayesian) rating; the geo filter uses a BKD index, so only nearby businesses are examined
 - Paging: the cursor holds the last hit's sort values (search_after, ties by business_id); results stop at \~100
-- Indexer: every \~30 s it reads businesses with updated_at > its last run (minus a few seconds, so slow commits aren't missed) and upserts their docs by business_id. A review bumps its business's updated_at (DD2), so new averages show within a minute
+- Re-index cron: every \~30 s, on one Search instance (the one holding a Postgres advisory lock), it reads businesses with updated_at > the last run's timestamp, kept in a one-row table in the Business DB (minus a few seconds, so slow commits aren't missed), and upserts their docs by business_id, with updated_at as the ES version (external_gte, so a re-tag at the same updated_at still applies), so a late write from a stalled old holder never replaces a newer doc. A review bumps its business's updated_at (DD2), so new averages show within a minute
 - Size: 10M docs × \~1 KB ≈ 10 GB, one primary shard; \~15–20 replicas at \~1–2k queries/s each cover 20k/s
 
 **Trade-off:** I chose a polling cron because \~12 changes/s is tiny, it needs no new infrastructure and it meets the one-minute freshness. CDC (Debezium → Kafka) also works and is better at thousands of changes/s or seconds-level freshness; I'd switch if the poll query got expensive.
 
 **When things fail:**
 
-- Indexer down → search goes stale; on restart it resumes from its last timestamp
+- The cron's instance dies → its advisory lock is released, another Search instance takes it and resumes from the stored timestamp; until then search is only stale
 - An ES node or zone lost → replicas elsewhere keep serving; the whole cluster down → search fails fast, pages and reviews keep working
 
-**In the interview:** "I put search in Elasticsearch, one document per business with name, category, geo point, average rating and review count. One query does a typo-tolerant match on name and category, a category filter and a geo distance filter, ranked by relevance, distance and a smoothed rating. An Indexer cron runs every 30 seconds, reads businesses with updated_at newer than its last run minus a few seconds, so slow commits aren't missed, and upserts their docs. A review bumps updated_at, so new averages show within a minute. I chose polling over CDC with Kafka because it needs no new infrastructure; I'd switch at thousands of changes a second or seconds-level freshness. If the Indexer is down, search goes stale and it resumes from its timestamp. Here I'd do the math: 1M reviews a day is about 12 changes a second, tiny; 10M docs at 1 KB is 10 GB, one shard, and 15 to 20 replicas cover 20k queries a second."
+**In the interview:** "I put search in Elasticsearch, one document per business with name, category, geo point, average rating and review count. One query does a typo-tolerant match on name and category, a category filter and a geo distance filter, ranked by relevance, distance and a smoothed rating. A re-index cron in the Search service runs every 30 seconds on the one instance holding a Postgres advisory lock, reads businesses with updated_at newer than its last run minus a few seconds, and upserts their docs. A review bumps updated_at, so new averages show within a minute. I chose polling over CDC with Kafka because it needs no new infrastructure; I'd switch at thousands of changes a second or seconds-level freshness. If that instance dies, another takes the lock and resumes from the stored timestamp. Here I'd do the math: 1M reviews a day is about 12 changes a second, tiny; 10M docs at 1 KB is 10 GB, one shard, and 15 to 20 replicas cover 20k queries a second."
 
 ### Step 2 · DD2 Reviews: stored rating, one per user
 
@@ -141,20 +141,20 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Redis cache for business pages; cursor pagination for reviews; read replicas
 
 - Business service caches the details + first page of reviews in Redis with a \~1 min TTL; a miss takes a short rebuild lock (SET NX, \~2 s) so one request rebuilds from a read replica while others wait briefly
-- Invalidation: after the commit, the Review service deletes the page key once. If a lagging replica refills the old page, the TTL fixes it within a minute
+- Invalidation: after the commit, the Business service deletes the page key once. If a lagging replica refills the old page, the TTL fixes it within a minute
 - The author sees their own review at once: the POST returns it and the client shows it
 - Reviews come newest first, paged by a cursor (created_at, review_id) on an index (business_id, created_at DESC, review_id DESC), never OFFSET
 - Page reads go to read replicas; the primary takes writes. Photos come from a CDN (not drawn)
 - Size: \~20k page views/s at peak. With a 1-minute TTL at most 20k × 60 = 1.2M keys are live; assuming \~10 KB each (details + first page of reviews) that's \~12 GB, one Redis node. A hot page costs one rebuild a minute whatever its traffic; each page misses about once a minute, plus once per new review on it (\~12/s across all pages), and misses go to replicas
 
-**Trade-off:** I chose delete-on-write plus a 1-minute TTL because it's one line in the write path and pages may lag anyway. CDC-driven invalidation with a delayed second delete also works and is better when many services write the same data or stale pages must clear in seconds; I'd switch if writes started bypassing the Review service.
+**Trade-off:** I chose delete-on-write plus a 1-minute TTL because it's one line in the write path and pages may lag anyway. CDC-driven invalidation with a delayed second delete also works and is better when many services write the same data or stale pages must clear in seconds; I'd switch if writes started bypassing the Business service.
 
 **When things fail:**
 
 - Redis down → reads go to replicas: slower, still correct
 - The delete fails → the page is stale for at most one TTL (\~1 min)
 
-**In the interview:** "A business page is the same for everyone, so the Business service caches the details plus the first page of reviews in Redis with a one-minute TTL. On a miss, a short SET NX lock lets one request rebuild from a read replica while others wait. After a review commits, the Review service deletes the page key once; if a lagging replica refills the old page, the TTL fixes it within a minute. Reviews are paged newest first by a created_at and review_id cursor, never OFFSET. I chose delete-on-write plus a TTL over CDC-driven invalidation because it's one line in the write path and pages may lag a minute anyway; I'd switch if writes started bypassing the Review service. Here I'd do the math: about 20k page views a second at peak; with a one-minute TTL at most 1.2M keys are live, about 12 GB at 10 KB each, one Redis node, and each hot page costs one rebuild a minute."
+**In the interview:** "A business page is the same for everyone, so the Business service caches the details plus the first page of reviews in Redis with a one-minute TTL. On a miss, a short SET NX lock lets one request rebuild from a read replica while others wait. After a review commits, the same service deletes the page key once; if a lagging replica refills the old page, the TTL fixes it within a minute. Reviews are paged newest first by a created_at and review_id cursor, never OFFSET. I chose delete-on-write plus a TTL over CDC-driven invalidation because it's one line in the write path and pages may lag a minute anyway; I'd switch if writes started bypassing the Business service. Here I'd do the math: about 20k page views a second at peak; with a one-minute TTL at most 1.2M keys are live, about 12 GB at 10 KB each, one Redis node, and each hot page costs one rebuild a minute."
 
 ### Step 4 · DD4 Search by place names
 
@@ -164,16 +164,16 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** people search near "Mission District, SF", a named area with a real boundary, not a lat/long and a radius
 
-**Added:** a places index in Elasticsearch; the Indexer tags businesses with place ids
+**Added:** a places index in Elasticsearch; the re-index cron tags businesses with place ids
 
 - A places index holds cities and neighborhoods with their boundary polygons, from a public dataset, updated rarely
-- When the Indexer indexes a business, it looks up the places containing its location (city, neighborhood) and stores their ids on the doc. A search by place becomes a term filter on place_ids
+- When the re-index cron indexes a business, it looks up the places containing its location (city, neighborhood) and stores their ids on the doc. A search by place becomes a term filter on place_ids
 - The user types the place in a separate "Near" box (as on Yelp), sent as location=; Search service resolves it in the places index, then filters by that place_id instead of a radius. Distance is measured from the user's lat/long if sent, else from the place's center
 - No place matches → fall back to lat/long + radius if sent; an ambiguous name ("Mission") → offer the top matches
-- When the places dataset changes (rare), the Indexer re-tags all businesses: a routine boundary update
+- When the places dataset changes (rare), the re-index cron re-tags all businesses: a routine boundary update
 
 **Trade-off:** I chose precomputed place ids because each polygon check runs once per indexed business, not on every search. Filtering each search by the polygon (geo_shape) also works and is better when boundaries change often or users draw their own areas; I'd switch if place data changed daily.
 
 **When things fail:** places index unavailable → fall back to lat/long + radius
 
-**In the interview:** "People search near a named area, so I add a places index in Elasticsearch with cities and neighborhoods and their boundary polygons, from a public dataset. When the Indexer indexes a business, it looks up the places containing its location and stores their ids on the doc. The user types the place in a separate Near box; the Search service resolves it in the places index and filters by that place_id instead of a radius. An ambiguous name returns the top matches to pick from; no match, or the places index being down, falls back to lat, long and radius. I chose precomputed place ids over filtering each search by the polygon because the check runs once per business, not on every search; I'd switch if boundaries changed daily or users drew their own areas. Here I'd do the math: tagging is one polygon lookup per business, 10M done once, versus a polygon check on each of 20k searches a second."
+**In the interview:** "People search near a named area, so I add a places index in Elasticsearch with cities and neighborhoods and their boundary polygons, from a public dataset. When the re-index cron indexes a business, it looks up the places containing its location and stores their ids on the doc. The user types the place in a separate Near box; the Search service resolves it in the places index and filters by that place_id instead of a radius. An ambiguous name returns the top matches to pick from; no match, or the places index being down, falls back to lat, long and radius. I chose precomputed place ids over filtering each search by the polygon because the check runs once per business, not on every search; I'd switch if boundaries changed daily or users drew their own areas. Here I'd do the math: tagging is one polygon lookup per business, 10M done once, versus a polygon check on each of 20k searches a second."
