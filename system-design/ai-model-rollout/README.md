@@ -1,5 +1,7 @@
 # Model Rollout Platform · system design, step by step
 
+**Company tags:** `Anthropic` `Google` `Atlassian`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/Q41U8rLELSE8aYqqY1ZSRk · PDF: [ai-model-rollout.pdf](ai-model-rollout.pdf)
 
 > Part 2 · Design: weights fanned out over peers, in-place swaps, sticky per-version routing, automatic canary rollback

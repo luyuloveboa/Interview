@@ -1,5 +1,7 @@
 # Google Docs · system design, step by step
 
+**Company tags:** `Google` `Amazon` `Microsoft` `Netflix`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/Q9civRFpPo1PBwMrBH7PeZ · PDF: [google-docs.pdf](google-docs.pdf)
 
 > Part 2 · Design: one sequencer per doc orders every edit; clients apply their own edits instantly

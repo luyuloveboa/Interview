@@ -1,5 +1,7 @@
 # LLM Web Search Tool · system design, step by step
 
+**Company tags:** `OpenAI` `Perplexity` `Cohere`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/DmtJUBH9s57DRtdGhVYunN · PDF: [ai-llm-web-search.pdf](ai-llm-web-search.pdf)
 
 > Part 2 · Design: parallel fetches under one deadline, a shared page cache, passages packed to a token budget, web text treated as untrusted

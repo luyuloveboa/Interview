@@ -1,5 +1,7 @@
 # Yelp · system design, step by step
 
+**Company tags:** `Uber` `Microsoft` `Yelp` `Palantir`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/3wfjAomqgEMxQZDSuFvcKw · PDF: [yelp.pdf](yelp.pdf)
 
 > Part 2 · Design: search in Elasticsearch; review and rating in one Postgres transaction

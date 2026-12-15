@@ -1,5 +1,7 @@
 # Distributed Message Queue · system design, step by step
 
+**Company tags:** `Uber` `Amazon` `Google` `Confluent`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/Mmh5czBB5JY72phdDcB6P9 · PDF: [distributed-message-queue.pdf](distributed-message-queue.pdf)
 
 > Part 2 · Design: partitioned append-only logs, replicated with ISR, consumer groups that commit offsets

@@ -1,5 +1,7 @@
 # Fine-tuning + LoRA Serving · system design, step by step
 
+**Company tags:** `OpenAI` `Two Sigma`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/5LjDVR8Qafs8AujFxvwoA4 · PDF: [ai-lora-serving.pdf](ai-lora-serving.pdf)
 
 > Part 2 · Design: tenants train LoRA adapters on a shared, preemptible GPU pool; thousands of adapters are served from shared base-model replicas, batched together, with adapter-aware routing and tiered adapter caches

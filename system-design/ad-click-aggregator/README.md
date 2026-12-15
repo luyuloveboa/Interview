@@ -1,5 +1,7 @@
 # Ad Click Aggregator · system design, step by step
 
+**Company tags:** `Google` `Amazon` `Rippling` `Stripe`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/LQCuSxNcSJXZ77obNM4bB2 · PDF: [ad-click-aggregator.pdf](ad-click-aggregator.pdf)
 
 > Part 2 · Design: clicks stream through Kafka into per-minute counts; an hourly batch keeps them exact

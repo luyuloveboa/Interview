@@ -1,5 +1,7 @@
 # LLM Long-term Memory · system design, step by step
 
+**Company tags:** `Microsoft` `Snowflake`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/JRFXQ1oibLtQUYTLJVVetH · PDF: [ai-llm-memory.pdf](ai-llm-memory.pdf)
 
 > Part 2 · Design: extract facts after the chat goes idle, a memory block frozen per conversation, deletes that reach every copy

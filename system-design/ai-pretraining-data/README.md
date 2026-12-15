@@ -1,5 +1,7 @@
 # LLM Pretraining Data Pipeline · system design, step by step
 
+**Company tags:** `xAI` `Microsoft` `Mistral AI`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/Szi1YShBvnHv13ittAtMm2 · PDF: [ai-pretraining-data.pdf](ai-pretraining-data.pdf)
 
 > Part 2 · Design: idempotent per-file stages on S3, MinHash dedup, versioned manifests, a stateless resumable loader

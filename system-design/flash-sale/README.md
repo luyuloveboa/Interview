@@ -1,5 +1,7 @@
 # Flash Sale · system design, step by step
 
+**Company tags:** `TikTok` `Walmart`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/MyS1haVk28QbZ8i6svU6gu · PDF: [flash-sale.pdf](flash-sale.pdf)
 
 > Part 2 · Design: a Redis free list gates reserves, Postgres unit rows guarantee no oversell, holds expire and money settles after

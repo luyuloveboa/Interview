@@ -1,5 +1,7 @@
 # AI Agent Platform · system design, step by step
 
+**Company tags:** `Google` `OpenAI` `Decagon`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/T3dQ2KL7kQJNqupt78zHaK · PDF: [ai-agent-platform.pdf](ai-agent-platform.pdf)
 
 > Part 2 · Design: stateless workers drive each run from a durable event log, tool calls carry idempotency keys and wait for approvals without holding a worker, and context is kept small and cache-friendly

@@ -1,5 +1,7 @@
 # RLHF Labeling Platform · system design, step by step
 
+**Company tags:** `Snorkel AI` `CoreWeave`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/9mq5Q611eY4F6D8pNGHsqA · PDF: [ai-rlhf-labeling.pdf](ai-rlhf-labeling.pdf)
 
 > Part 2 · Design: one Postgres holds tasks, leases and labels; labelers claim tasks with SKIP LOCKED, gold questions and overlap score every labeler, and exports are immutable, lineage-tagged snapshots in S3

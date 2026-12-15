@@ -1,5 +1,7 @@
 # Code Execution Sandbox · system design, step by step
 
+**Company tags:** `OpenAI` `Google`
+
 Whiteboard (Claude artifact): https://claude.ai/artifact/D3T5AeHbhpSDyALQG3zqch · PDF: [code-execution-sandbox.pdf](code-execution-sandbox.pdf)
 
 > Part 2 · Design: Firecracker microVMs from a warm pool, sticky sessions, hard limits on everything
