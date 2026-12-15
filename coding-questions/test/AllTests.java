@@ -60,6 +60,8 @@ public class AllTests {
         SUITES.put("Graph store", graphstore.GraphStoreSuite::run);
         SUITES.put("Merge transactions", mergetransactions.MergeTransactionsSuite::run);
         SUITES.put("Card range", cardrange.CardRangeSuite::run);
+        SUITES.put("Split tender", splittender.SplitTenderSuite::run);
+        SUITES.put("Deployment window", deploywindow.DeployWindowSuite::run);
     }
 
     public static void main(String[] args) throws Exception {
