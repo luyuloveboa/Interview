@@ -31,10 +31,9 @@ Out of scope: editing files, viewing files without downloading them
 
 **Core**
 
-- POST /files {name, parent_id, size, chunk_hashes} · POST /files/{id}/versions {chunk_hashes, based_on_version} → version (new file or new version)
+- POST /files {name, parent_id, size, chunk_hashes, file_id?, based_on_version?} → file_id, version (no file_id = new file; with it = new version of that file)
 - POST /files/{id}/versions/{v}/upload-urls {chunk hashes} → presigned PUTs for the next \~100 missing chunks · POST …/complete
-- GET /files/{id} → metadata · GET /files/{id}/versions/{v} → ordered chunk hashes and sizes
-- GET /files/{id}/versions/{v}/download-urls?chunks= → signed URLs, \~100 at a time
+- GET /files/{id} → metadata · GET /files/{id}/versions/{v}?chunks= → ordered chunk hashes and sizes, plus signed download URLs for the requested chunks, \~100 at a time
 - POST /files/{id}/shares {user_ids, role} (the first share creates the item's namespace, DD4) · GET /shared-with-me?cursor=
 - GET /changes?cursors= → changes, new cursors (sync) · WebSocket /notifications
 - GET /namespaces → the user's member namespaces and mount paths · GET /namespaces/{id}/files?cursor= → live files (file_id, path, latest_version), paged, plus the seq the listing started at (first sync, or after a cursor reset)
@@ -56,7 +55,7 @@ Auth: user session on every call; upload and download URLs are short-lived and s
 
 **Used by the deep dives**
 
-- **chunk**: (namespace_id, hash) PK → S3 key, size, ref_count, state (pending / stored), created_at, unreferenced_since (indexed); the namespace that uploaded it keeps it, even after a share (DD4)
+- **chunk**: (namespace_id, hash) PK → S3 key, size, ref_count, state (pending / stored), unreferenced_since (indexed); the namespace that uploaded it keeps it, even after a share (DD4)
 - **change log**: (namespace_id, seq) PK → file_id, op, version, target namespace_id (for added / removed / moved); **file location** (Metadata DB table, sharded by file_id): file_id → namespace_id
 - **member**: (namespace_id, user_id) PK, role, mount path; a copy keyed (user_id, namespace_id). A root namespace's only member is its owner; DD4 adds shared ones
 - **device state** (on the device): last seq per namespace; per file: file_id → local path, synced version, chunk hashes
@@ -100,10 +99,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** chunked uploads straight to S3 with presigned URLs; an edge network (CloudFront for downloads, S3 Transfer Acceleration for uploads); a chunk GC task inside File service
 
-- The client splits the file into \~8 MB chunks and hashes each; POST /files (or /versions) sends the hash list; the version stays `uploading`
+- The client splits the file into \~8 MB chunks and hashes each; POST /files sends the hash list; the version stays `uploading`
 - upload-urls returns presigned PUTs for the next \~100 chunks the server doesn't have; after a crash the same call returns only what's still missing. Each URL is for one key, \~15 min, and carries the chunk's SHA-256, so S3 rejects corrupted bytes. Before signing, File service adds a pending chunk row ON CONFLICT DO NOTHING; S3's event marks it stored
 - /complete adds a reference to each chunk in batches of \~500 (the version records the last batch, so retries don't double-count): UPDATE … ref_count + 1, clear unreferenced_since WHERE state = 'stored'. A batch with any hash not updated rolls back and returns it as missing, so no version references a pending or deleted chunk. The last batch commits the version; a new file goes live and is logged there
-- Edge: uploads enter the nearest edge and cross the provider's backbone. download-urls names a version and the chunks wanted and returns signed CloudFront URLs (one chunk each, short expiry, \~100 per call), so a resume never mixes versions; the client pulls 4–8 chunks in parallel and checks each hash
+- Edge: uploads enter the nearest edge and cross the provider's backbone. GET …/versions/{v}?chunks= names a version and the chunks wanted and returns signed CloudFront URLs (one chunk each, short expiry, \~100 per call), so a resume never mixes versions; the client pulls 4–8 chunks in parallel and checks each hash
 - Size: 50 GB is \~6,400 chunks, moved 4–8 at a time; one 8 MB chunk per request keeps a retry cheap
 
 **Trade-off:** I chose presigned direct-to-S3 transfers through a managed edge because bandwidth and durability become S3's problem, resuming is just "which hashes are missing?", and we run no servers in the byte path. Proxying through our own upload servers is better when bytes must be inspected or encrypted inline (virus scan, our own keys); I'd switch if compliance required that.

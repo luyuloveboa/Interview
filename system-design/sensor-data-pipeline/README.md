@@ -39,12 +39,12 @@ Below the line: human labeling, blurring faces and plates, training itself, the 
 
 ### Entities
 
-- **log** (relational DB): log_id, car_id, drive_id, start/end time, manifest uri, received bitmap (one bit per chunk), state (uploading / verified / verified with gaps)
+- **log** (relational DB): log_id, car_id, start/end time, manifest uri, received bitmap (one bit per chunk), state (uploading / verified / verified with gaps)
 - **segment**: segment_id (log_id + start offset), time range, byte range in the log, geo cells, 1 Hz GPS track
 - **task** (relational DB): (segment_id, stage, version) PK, priority, state (queued / leased / done / failed), attempt, lease_until, failures, output key
 - **label_version**: name → stage versions (e.g. perception v7 + mining v3), state (backfilling / current / retired)
 - **scenario** (columnar table): segment_id, time range, type, attributes, geo cell, label_version
-- **dataset_version** (relational DB): (name, version), query, segment list, label_version, state (pending / ready / retired), manifest uri, content hash, created_by
+- **dataset_version** (relational DB): (name, version), query, segment list, label_version, state (pending / ready / retired), manifest uri, content hash
 
 ## Part 2 · Design, step by step
 

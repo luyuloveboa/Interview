@@ -35,11 +35,10 @@ Below the line: multi-agent orchestration, a builder UI, memory across runs, bil
 - GET /runs/{id}/events (SSE; Last-Event-ID = last seq resumes after a reconnect) → step started, model output (chunks best-effort, then the full output), tool call, tool result, approval requested, run finished
 - POST /runs/{id}/approvals/{approval_id} {decision: approve | deny, note}
 - POST /runs/{id}/messages {text} (a follow-up), POST /runs/{id}/cancel
-- Tools are registered per tenant: name, JSON schema, endpoint or sandbox image, risk level (read-only / reversible / risky)
 
 **Below the line**
 
-- GET /runs?status=… (search), POST /agents (saved configurations)
+- GET /runs?status=… (search), POST /agents (saved configurations), POST /tools (register a tenant's tool)
 
 Auth: tenant API keys; a run's tool credentials are scoped to that run
 
@@ -48,15 +47,12 @@ Auth: tenant API keys; a run's tool credentials are scoped to that run
 **Core**
 
 - **run**: run_id, tenant_id, agent config, status (queued / running / waiting / done / failed / cancelled), budget and usage, lease (worker, epoch, expires_at)
-- **event**: (run_id, seq) → type, payload, timestamp: the append-only log a run is rebuilt from
-- **tool**: tenant_id, name, schema, endpoint, risk level, accepts_idempotency_key, status endpoint (optional)
+- **event**: (run_id, seq) → type, payload, timestamp: the append-only log a run is rebuilt from. Tool calls (tool_call_started, tool_call_result), approvals (approval_requested with its approval_id, then the decision) and context_summary are event types, not tables
+- **tool**: registered per tenant: tenant_id, name, JSON schema, endpoint or sandbox image, risk level (read-only / reversible / risky), accepts_idempotency_key, status endpoint (optional)
 
 **Used by the deep dives**
 
-- **tool call** (DD2): (run_id, step, call_index) → idempotency key, status (started / succeeded / failed / unknown), result
-- **approval** (DD2): approval_id, run_id, the call it guards, decision, deadline
 - **inbox item** (DD1): an approval, message or cancel waiting for the worker
-- **context summary** (DD3): a summary event that replaces older turns in the prompt
 - **blob** (DD3): a large tool output in S3, referenced from an event
 
 ## Part 2 · Design, step by step

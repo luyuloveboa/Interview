@@ -30,8 +30,8 @@ Below the line: likes and comments, ranking by relevance (ML), ads, privacy sett
 
 **Core**
 
-- POST /posts {content, media_urls} + Idempotency-Key → post_id (the Post service picks a Snowflake id, conditionally puts (user_id, key) → that id, then writes the post; a retry finds the key and writes the post if it's still missing)
-- PATCH /posts/{id}, DELETE /posts/{id} (author only): update Posts DB, then delete the cached post (DD3)
+- POST /posts {content, media_urls} + Idempotency-Key → post_id (a retry returns the same post, DD1)
+- DELETE /posts/{id} (author only): mark the post deleted in Posts DB, then delete the cached post (DD3)
 - PUT /users/{id}/followers (follow), DELETE /users/{id}/followers (unfollow): both idempotent
 - GET /feed?cursor=&limit=20 → [{post_id, author {id, name, avatar}, content, media_urls, created_at}], next_cursor
 - cursor = an opaque (created_at, post_id) of the last post returned (or the last candidate examined, if fewer survived filtering); the next page is the posts strictly older than it, so new posts arriving at the top never shift it
@@ -93,7 +93,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Fan-out queue (Kafka), Fan-out workers, Feed cache (Redis)
 
-- Posting stays one write: Posts DB's change stream (DynamoDB Streams → Kafka, keyed by author_id) carries new posts to the fan-out workers; posting never waits on fan-out
+- Posting stays one write: Posts DB's change stream (DynamoDB Streams → Kafka, keyed by author_id) carries new posts to the fan-out workers; posting never waits on fan-out. For the Idempotency-Key, the Post service picks a Snowflake id, conditionally puts (user_id, key) → that id, then writes the post; a retry finds the key and writes the post if it's still missing
 - A splitter pages the author's followers (GSI, keys only) into tasks of 1,000 ids across workers. Each task pipelines one Lua call per follower: if feed:{u} exists, ZADD (score = created_at ms, member = packed post_id + author_id) and trim to \~200 (idempotent, order-free)
 - Feed load = one ZRANGE … BYSCORE REV from the cursor (\~1 ms), then hydrate \~30 posts through the Post service (one BatchGetItem): \~10–30 ms
 - Only users active in 30 days have a feed (TTL). A load that finds none rebuilds it: a capped Step 0 pull over my 500 most-recently-followed accounts (a few hundred ms), then ZADD; if I follow more, a background task pages the rest in within \~1 min. Two concurrent cold loads may both pull (idempotent ZADDs; a user has \~1–2 at once)
@@ -140,14 +140,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Hydration reads the Post cache first (one MGET of \~30 ids); misses go to Posts DB in one BatchGetItem and are written back (TTL \~3 days). \~95%+ hit rate: feeds keep showing the same recent posts
 - Hot keys: each Post service instance keeps an in-process cache (a few seconds TTL, \~100k entries) of post bodies and celebrity sets, so a viral key costs each instance one Redis read every few seconds
 - Single-flight: concurrent misses for the same post wait for one fetch, so a post that just went viral doesn't stampede Posts DB
-- Edits and deletes write Posts DB, then delete the cache key, and again \~1 s later, so a miss in flight can't write back the old body for \~3 days; in-process copies expire within seconds. Hydration drops posts marked deleted
+- Deletes mark the post in Posts DB, then delete the cache key, and again \~1 s later, so a miss in flight can't write back the undeleted body for \~3 days; in-process copies expire within seconds. Hydration drops posts marked deleted
 - Size: \~3 days ≈ 1.5B posts × \~1 KB ≈ 1.5 TB, but sized by load: \~9M key reads/s → \~150 shards (+ replicas)
 
 **When things fail:** a Post cache shard dies → its replica takes over; misses meanwhile go to Posts DB, bounded by single-flight and the in-process cache
 
 **Trade-off:** I chose a few-second in-process cache because it spreads one key over hundreds of servers, adds no Redis machinery, and seconds of staleness fit the 1-min target. Replicating hot keys to N Redis keys also works and is better when servers are few or memory-tight; I'd switch if per-instance hit rates dropped and one shard still ran hot.
 
-**In the interview:** "Hydration reads the Post cache first with one MGET of about 30 ids; misses go to Posts DB in one batch and are written back with a 3 day TTL; the hit rate is over 95%. For hot keys, each Post service instance keeps an in-process cache of post bodies and celebrity sets for a few seconds, and single-flight makes concurrent misses wait for one fetch, so a viral post costs each server one Redis read every few seconds. Edits and deletes write Posts DB, then delete the cache key, and again a second later, so a miss in flight can't write back the old body. I chose the in-process cache over replicating hot keys to N Redis keys because it spreads one key over hundreds of servers with no new machinery; I'd switch if servers were few. Here I'd do the math: 300k loads a second times 30 ids is 9M key reads, so I size by load, about 150 shards."
+**In the interview:** "Hydration reads the Post cache first with one MGET of about 30 ids; misses go to Posts DB in one batch and are written back with a 3 day TTL; the hit rate is over 95%. For hot keys, each Post service instance keeps an in-process cache of post bodies and celebrity sets for a few seconds, and single-flight makes concurrent misses wait for one fetch, so a viral post costs each server one Redis read every few seconds. A delete marks the post in Posts DB, then deletes the cache key, and again a second later, so a miss in flight can't write back the undeleted body. I chose the in-process cache over replicating hot keys to N Redis keys because it spreads one key over hundreds of servers with no new machinery; I'd switch if servers were few. Here I'd do the math: 300k loads a second times 30 ids is 9M key reads, so I size by load, about 150 shards."
 
 ### Step 4 · DD4 Paging, unfollows, deletes, lost caches
 

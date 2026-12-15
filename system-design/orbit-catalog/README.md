@@ -40,13 +40,13 @@ Below the line: signal processing at the sensor (raw data stays at the site), th
 
 ### Entities
 
-- **sensor** (Postgres): sensor_id, site_id, type (radar / optical), location, noise model, status (ok / degraded since T), bias estimates, last_check_in (the site's last plan fetch)
-- **tracklet** (Postgres, partitioned by day of obs_start, 90 days hot, then object store): tracklet_id (random 128-bit id made at the site), PK (tracklet_id, obs_start) since a partitioned table's key must hold the partition key, hash, obs_end, received_at, measurements, time_quality, task_id, state (new / associated / uct), object_id, candidates (when ambiguous), claimed_until
-- **object** (Postgres): object_id, status (provisional / active / decayed), class, version, catalog_seq, epoch, state, covariance (6×6), last_obs_at
-- **orbit_history** (Postgres, append-only): (object_id, version) PK, catalog_seq, committed_at, epoch, state, covariance, hash of the tracklet set, force-model version, fit stats
-- **fit_queue** (Postgres): object_id PK, dirty_seq, due_at, lease_until · **catalog_counter**: one row, last catalog_seq
+- **sensor** (Postgres): sensor_id, site_id, type (radar / optical), location, status (ok / degraded since T), last_check_in (the site's last plan fetch)
+- **tracklet** (Postgres, partitioned by day of obs_start, 90 days hot, then object store): tracklet_id (random 128-bit id made at the site), PK (tracklet_id, obs_start) since a partitioned table's key must hold the partition key, hash, obs_end, measurements, time_quality, task_id, state (new / associated / uct), object_id
+- **object** (Postgres): object_id, status (provisional / active / decayed), class, version, catalog_seq, epoch, state, covariance (6×6)
+- **orbit_history** (Postgres, append-only): (object_id, version) PK, catalog_seq, committed_at, epoch, state, covariance, hash of the tracklet set
 - **task** (Postgres): task_id, sensor_id, plan_version, object_id, window, status (planned / observed)
 - **snapshot** (object store, immutable): catalog-{seq} file + delta since the previous snapshot
+- Used by DD2 and DD3: **fit_queue** (Postgres): object_id PK, dirty_seq, due_at, lease_until · **catalog_counter**: one row, last catalog_seq · tracklet.claimed_until (the 60 s claim lease)
 
 ## Part 2 · Design, step by step
 

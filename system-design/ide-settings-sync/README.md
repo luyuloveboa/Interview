@@ -34,15 +34,14 @@ Below the line: per-workspace settings checked into a repo, machine-only setting
 - GET /sync?v={user: 57, team_a: 12, team_b: 4} → per scope, changes after its seq (or a full snapshot if too old), server time
 - POST /sync {device_id, v, edits: [{key, value or deleted, hlc}]} → per edit applied / duplicate / superseded, changes after v, new v
 - WebSocket /watch: hello {v} → notices {scope, from_seq, to_seq, changes if small}
-- PATCH /teams/{id}/settings {layer: enforced or default, changes: [{key, value or deleted, base_seq}], publish_id, comment} → {seq} or 409 with current values
-- POST /teams/{id}/rollback {to_seq, publish_id, comment} · GET /teams/{id}/history?key=&since=
-- GET /me/effective?explain=true → each key's value and the layer and team it came from
+- PATCH /teams/{id}/settings {layer: enforced or default, changes: [{key, value or deleted, base_seq}], publish_id} → {seq} or 409 with current values
+- POST /teams/{id}/rollback {to_seq, publish_id} · GET /teams/{id}/history?key=&since=
 
 ### Entities
 
-- **scope** (Postgres): scope_id PK (user:id or team:id), seq; a user row also holds its team list and directory_version; a team row holds org_id
-- **setting** (Postgres): (scope_id, layer, key) PK, layer = user / enforced / default, value (JSON) or tombstone, key_seq, hlc, device_id, actor
-- **change_log** (Postgres, append-only): entry_id PK, (scope_id, seq) index, layer, key, old_value, new_value, actor, device_id, hlc, op, outcome (applied / superseded), publish_id, comment; pulls read applied rows only
+- **scope** (Postgres): scope_id PK (user:id or team:id), seq; a user row also holds its team list
+- **setting** (Postgres): (scope_id, layer, key) PK, layer = user / enforced / default, value (JSON) or tombstone, key_seq, hlc, device_id
+- **change_log** (Postgres, append-only): entry_id PK, (scope_id, seq) index, layer, key, old_value, new_value, actor, publish_id; only applied edits are logged
 - **team_role** (Postgres, copied from the org directory): (team_id, user_id) → member / editor / admin
 - **schema** (versioned file, shipped in the editor build and served by the API): key → type, built-in default, layers allowed, merge rule across teams
 
@@ -84,9 +83,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the server stores and serves raw layers; the editor caches them and resolves locally; each scope has its own gap-free seq, and an editor's version is the vector of the seqs it holds
 
-- **Resolution, per key:** (1) any of the user's teams enforces it → enforced value; (2) else the user set it → user value; (3) else any team has a default → that default; (4) else the built-in default from the schema. With several teams, the schema's merge rule decides: "most restrictive" for security keys (privacy mode on beats off), otherwise the lowest team_id. One small resolver library serves the editor and the explain endpoint, so the answer is the same everywhere
+- **Resolution, per key:** (1) any of the user's teams enforces it → enforced value; (2) else the user set it → user value; (3) else any team has a default → that default; (4) else the built-in default from the schema. With several teams, the schema's merge rule decides: "most restrictive" for security keys (privacy mode on beats off), otherwise the lowest team_id. One small resolver library is shared by the editor and the server, so the answer is the same everywhere
 - **Versions:** a change to a scope locks its scope row, sets seq + 1, writes the setting rows with key_seq = seq and one change_log row per key, in one transaction; so each scope's history has no gaps. The editor holds v = {user: 57, team_a: 12, team_b: 4}. Per scope, not one global counter, so a team push changes only that team's number
-- **Membership, roles, audit:** the org directory sends join, leave and role events; the API writes the user's team list into the user row only if directory_version is newer (events repeat and reorder) and bumps the user seq, so editors add or drop that team from v. team_role is checked in the write transaction and on each pull of a team's layers. The change_log row (old and new value, actor, comment) is the audit
+- **Membership, roles, audit:** the org directory sends join, leave and role events; the API writes the user's team list into the user row only if the event's directory_version is newer than the one the row keeps (events repeat and reorder) and bumps the user seq, so editors add or drop that team from v. team_role is checked in the write transaction and on each pull of a team's layers. The change_log row (old and new value, actor) is the audit
 
 **Size:** settings rows: users 20M × 40 × 100 B = 80 GB, teams 3 GB; change log: users 20M/day × 200 B = 4 GB/day, × 90 days = 360 GB; teams \~18 GB/year; total \~460 GB, which fits one Postgres primary with 2 replicas, one of them synchronous. Every write touches one scope, so sharding by scope_id later is easy
 

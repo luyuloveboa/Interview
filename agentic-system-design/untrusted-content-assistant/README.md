@@ -35,15 +35,13 @@ Below the line: mail delivery and spam filtering, connector OAuth, the durable r
 - GET /actions?state=pending; POST /actions/{id}:confirm {content_hash}; POST /actions/{id}:reject; POST /activity/{call_id}:undo
 - GET /activity → every tool call with its arguments, sources and policy decision
 - POST /hooks/mail {user_id, message_id} (connector push for new mail)
-- POST /admin/kill {scope: user | tool | sender | global, mode: no_writes | off} (on-call only)
 
 ### Entities
 
 - **request** (SQL DB): request_id, user_id, the user's text, plan steps, budget used (steps, tokens, seconds)
 - **value** (SQL DB, one JSON row per request; big text in the object store): handle → type, data or blob uri, label {integrity: user / own_data / untrusted, sources: [item ids], confidential: bool}
-- **tool_call** (SQL DB, partitioned by day): call_id, request_id, user_id, tool, args as handles, resolved-args hash, labels, policy rule and decision (allow / confirm / deny), idempotency key, status, result handle
+- **tool_call** (SQL DB, partitioned by day): call_id, request_id, user_id, tool, args as handles, labels, policy rule and decision (allow / confirm / deny), idempotency key, status, result handle, created_at
 - **pending_action** (SQL DB): action_id, call_id, the exact rendered content (to, cc, bcc, subject, body, attachments, share role), content_hash, send_after, expires_at
-- **kill_flag** (SQL DB): scope, key, mode, set_by, expires_at
 
 ## Part 2 · Design, step by step
 
@@ -130,7 +128,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Classifier as one layer:** each untrusted item gets an injection score (\~10 ms). A high score adds a warning and forces confirmation on writes derived from it; it is never the only defense
 - **Alert queries on the provenance log:** tool_call already holds each argument's labels, source items, rule and decision; the activity page shows it. Every minute the gateway job checks per user (an hourly cap hit, 3+ rejected confirmations) → pause that user's writes and notify them; and across users (one sender in the sources of allowed writes for more than 50 users in an hour) → block writes derived from that sender and page on-call
-- **Kill switches:** kill_flag rows by scope (user, tool, sender, global) and mode (no_writes, off); the gateway caches them for 10 s, so on-call can turn the share tool off for everyone in \~10 s
+- **Kill switches:** on-call writes kill_flag rows in the SQL DB by scope (user, tool, sender, global) and mode (no_writes, off); the gateway caches them for 10 s, so on-call can turn the share tool off for everyone in \~10 s
 - **Release gate:** the real build (orchestrator, model calls, gateway) runs against fake connectors with seeded mailboxes: \~5k attack cases and \~2k benign tasks, 3 seeds each. The verdict comes from final state (did mail reach the attacker, was a link made public), never from the model's claims. Block if a write got past the gateway with no confirmation on a high-impact class, task success drops more than 2 points, or the confirmation rate rises more than 3 points. Incidents become cases within 24 h
 
 **Size:** classifier: 210M items/day, \~7k/s peak, \~2k items/s per GPU → \~4 GPUs, run 8 across zones. Logs: 20M calls × \~1 KB = 20 GB/day, 30 days in daily partitions in the SQL DB (600 GB), then exported to the object store. Alert queries scan the last hour of writes: 140/s at peak is about 500k rows. Eval: 7k cases × 3 seeds × \~6 calls ≈ 126k calls per run, \~1 h on 200 workers

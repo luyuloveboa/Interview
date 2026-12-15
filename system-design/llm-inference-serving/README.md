@@ -50,7 +50,6 @@ Auth: API key → tenant, checked at the gateway
 **Used by the deep dives**
 
 - **replica** (DD2): replica_id, model_id, node, free KV blocks, queue depth, running batch, health
-- **KV block** (DD1): fixed 16-token page of attention keys and values on the GPU; a request's KV cache is a list of blocks
 - **tenant limits** (DD3): tokens per minute, concurrent requests, priority class
 
 ## Part 2 · Design, step by step
@@ -93,7 +92,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** the replica runs an inference engine (vLLM-style) with continuous batching and a paged KV cache
 
 - Continuous batching: the batch is re-formed every step (finished sequences leave, waiting ones join), and each step reads the weights once for all of them
-- Paged KV cache: \~320 KB per token (70B, grouped-query attention), split into 16-token blocks allocated on demand like virtual memory, so nothing fragments; 8×H100 holds \~1.2M tokens of KV
+- Paged KV cache: \~320 KB per token (70B, grouped-query attention), split into 16-token blocks of attention keys and values, allocated on demand like virtual memory (a request's KV cache is a list of blocks), so nothing fragments; 8×H100 holds \~1.2M tokens of KV
 - Batch size is set by latency: ≥ 30 tokens/s per stream means a step every ≤ \~33 ms → \~250 running sequences, \~7.5k output tokens/s per replica; spare KV holds the prefix cache (DD2)
 - Chunked prefill: prompts go in chunks of \~800 tokens mixed into decode steps, so steps stay \~30 ms (\~25k prefill tok/s per replica); an 8k prompt's first token is on screen at \~0.9 s
 

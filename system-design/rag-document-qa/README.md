@@ -51,7 +51,6 @@ Auth: SSO (SAML / OIDC) → user_id, org_id; the user's groups come from the org
 **Used by the deep dives**
 
 - **ingest job** (DD1, Document store): (doc_id, version, op) → priority (ACL changes first), status, lease_until, attempts, error; large files split into page-range jobs (remaining-parts counter on the parent row)
-- **index shard** (DD4): org_id (large orgs split by doc_id hash) → vector + keyword shard, replicas
 
 ## Part 2 · Design, step by step
 

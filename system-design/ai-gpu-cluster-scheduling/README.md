@@ -32,13 +32,14 @@ Below the line: inference serving, the data pipeline, experiment tracking UI, sc
 **Core**
 
 - POST /jobs {image, command, gpus, priority, team, max_runtime?, checkpoint_dir} → job_id
-- GET /jobs/{id} → status (queued / starting / running / restarting / preempted / done / failed), placement, restarts, last checkpoint step; GET /jobs/{id}/logs
+- GET /jobs/{id} → status (queued / starting / running / restarting / preempted / done / failed), placement, restarts, last checkpoint step
 - POST /jobs/{id}/cancel
 - In the job: a signal (SIGTERM + a per-job grace period sized to its checkpoint upload) before preemption or drain, so the job can checkpoint; env vars give the rank layout and the last checkpoint to load
 
 **Below the line**
 
 - POST /reservations (book a block of GPUs for a date)
+- GET /jobs/{id}/logs
 
 Auth: SSO; team membership decides which quota a job draws on
 
@@ -52,10 +53,7 @@ Auth: SSO; team membership decides which quota a job draws on
 
 **Used by the deep dives**
 
-- **topology** (DD1): node → scalable unit → spine group; the placement scorer's map
-- **health event** (DD2): node, signal (GPU Xid error, ECC, NVLink or InfiniBand link down, NCCL timeout, no progress), time
 - **checkpoint** (DD3): job, step, one shard per rank, location (local NVMe, object store), complete flag
-- **preemption** (DD4): victim job, reason, time
 
 ## Part 2 · Design, step by step
 

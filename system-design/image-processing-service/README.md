@@ -32,16 +32,16 @@ Below the line: AI transforms on GPUs (upscaling, background removal), fetching 
 
 - POST /batches {inputs: manifest uri or list of object keys, all under in/{tenant_id}/, pipelines: [[{op, params}]], webhook?, idempotency_key} → {batch_id, state}
 - POST /images {input key, pipeline, wait_s ≤ 10} → {output_url} or {batch_id} (a batch of one, in the fast lane)
-- GET /batches/{batch_id} → state, total, done, failed, cached
+- GET /batches/{batch_id} → state, total, done, failed
 - GET /batches/{batch_id}/results?state=failed&cursor= → per item: input, pipeline, status, output url or error code
 - POST /batches/{batch_id}:cancel
 
 ### Entities
 
-- **tenant**: tenant_id, weight, quotas (queued tasks, single-image rate)
-- **batch** (Postgres, sharded by batch_id): batch_id = hash(tenant_id, idempotency_key), tenant_id, pipelines (validated and normalized), manifest uri, split offset, split_lease_until, total, webhook_pending, state (splitting / running / done / partially_failed / failed / cancelled), lane (fast / batch)
-- **task** (sharded by hash(batch_id, item_index / 10k), so a big batch spreads over every shard): (batch_id, item_index, pipeline_index) PK, state (queued / leased / done / failed / cancelled), attempt, lease_until, crash_count, mem_estimate, error code, output key, cached
-- **batch_progress** (on the same shard as the chunk's tasks): (batch_id, chunk = item_index / 10k) → done, failed, cached counters
+- **tenant settings** (config, not a table): tenant_id, weight, quotas (queued tasks, single-image rate)
+- **batch** (Postgres, sharded by batch_id): batch_id = hash(tenant_id, idempotency_key), tenant_id, pipelines (validated and normalized), manifest uri, split offset, lease_until (for the split), total, webhook_pending, state (splitting / running / done / partially_failed / failed / cancelled), lane (fast / batch)
+- **task** (sharded by hash(batch_id, item_index / 10k), so a big batch spreads over every shard): (batch_id, item_index, pipeline_index) PK, state (queued / leased / done / failed / cancelled), attempt, lease_until, crash_count, mem_estimate, error code, output key
+- **batch_progress** (on the same shard as the chunk's tasks): (batch_id, chunk = item_index / 10k) → done, failed counters
 - **output** (object store): out/{tenant_id}/{sha256 of input}/{pipeline_hash}.{ext}, pipeline_hash = hash(normalized pipeline, engine version), kept 30 days
 
 ## Part 2 · Design, step by step
@@ -82,7 +82,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** one task row per (image, pipeline), leased by any worker; content-addressed output keys; a progress row per 10k-item chunk; a sweeper loop in the API servers
 
-- **Submit and split:** the API validates pipelines against the op schema (a typo fails once, not 1M times) and checks inputs are under in/{tenant_id}/; batch_id = hash(tenant, idempotency_key), so a retried submit hits the same row. A worker claims the split under a lease (split_lease_until) and inserts task rows in 10k chunks with ON CONFLICT DO NOTHING from the saved offset, so a crashed split resumes without duplicates; then it sets total and moves the batch to running
+- **Submit and split:** the API validates pipelines against the op schema (a typo fails once, not 1M times) and checks inputs are under in/{tenant_id}/; batch_id = hash(tenant, idempotency_key), so a retried submit hits the same row. A worker claims the split under a lease (the batch's lease_until) and inserts task rows in 10k chunks with ON CONFLICT DO NOTHING from the saved offset, so a crashed split resumes without duplicates; then it sets total and moves the batch to running
 - **Lease:** UPDATE … SET state = leased, attempt = attempt + 1, lease_until = now + 60 s on up to 8 queued tasks picked with FOR UPDATE SKIP LOCKED, shards in round robin; renewed every 20 s
 - **Content-addressed output:** the worker reads the input only under in/{task's tenant}/ (else forbidden), hashes it and HEADs out/{tenant}/{input hash}/{pipeline_hash}. A hit decodes nothing (a hit older than a day is copied onto itself to restart its 30-day expiry); else it runs the pipeline and PUTs to that key, atomically. pipeline_hash includes the engine version, so a rolling upgrade never mixes outputs; the cache is per tenant
 - **Finish once:** one transaction sets the task done with its output key WHERE attempt matches and state = leased, and increments its chunk's progress row (same shard). A worker whose lease was taken over matches 0 rows; its late PUT rewrote the same key

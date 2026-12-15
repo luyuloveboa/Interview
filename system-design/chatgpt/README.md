@@ -48,9 +48,8 @@ Auth: user JWT on every call; the stream uses its short-lived stream token
 
 **Core**
 
-- **conversation**: conversation_id PK, user_id FK, title, created_at, last_activity_at, deleted_at
+- **conversation**: partition user_id, clustered by conversation_id (ULID, newest first, so it is also the chat list); title, last_activity_at, deleted_at
 - **message**: partition (conversation_id, bucket), message_id (ULID); parent_id, role (user / assistant), content, state, tokens
-- **conversations_by_user**: partition user_id, clustered by created_at; last_activity_at (the chat list)
 
 **Used by the deep dives**
 

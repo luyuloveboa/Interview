@@ -38,11 +38,11 @@ Keys: the merchant's server uses the secret key (sk_: full access, never in the 
 ### Entities
 
 - **payment_intent**: intent_id PK, merchant_id FK, amount, currency, status, attempt_id, version, created_at
-- **payment_attempt**: attempt_id PK (= PSP idempotency key and merchant reference), intent_id FK, pm_id FK, merchant_id, amount, currency, psp, psp_ref, status, version
-- **idempotency_record**: (merchant_id, key) PK, request_hash, state, attempt_id, lease_id, response
-- **ledger_entry**: entry_id PK, attempt_id FK, account, debit / credit, amount, currency
+- **payment_attempt**: attempt_id PK (= PSP idempotency key and merchant reference), intent_id FK, pm_id FK, psp, psp_ref, status, version
+- **idempotency_record**: (merchant_id, key) PK, request_hash, state, attempt_id, response (+ lease_id, see DD1)
 - **payment_method** (vault): pm_id PK, merchant_id FK, intent_id FK, encrypted PAN
-- **webhook_delivery**: delivery_id PK, event_id, endpoint_id, next_attempt_at, status
+
+Ledger entries (DD1) and webhook_delivery rows (DD3) are internal and live in those deep dives.
 
 ## Part 2 · Design, step by step
 
@@ -91,7 +91,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 - Intent = the order; attempt = one PSP call (a new card after a decline is a new attempt). Intent: requires_payment_method → (requires_action) → processing → succeeded / failed; a decline returns it to requires_payment_method. Attempt: pending → (requires_action / unknown) → succeeded / failed
 - Idempotency record: (merchant_id, Idempotency-Key), 24 h, with a body hash. Same key again: done → stored response; in progress → 409; other body → 422
 - Confirm is one local transaction: insert the record as `in_progress` with a lease (lease_id, 60 s, longer than the 20 s PSP timeout), compare-and-set the intent requires_payment_method → processing on its version, and insert the attempt as `pending`. A request with the same key waits on the record's primary key, then gets 409; a second confirm with a new key fails the CAS, so it can't start another charge. A partial unique index allows one active attempt per intent
-- Then call the PSP with attempt_id as its idempotency key. The result commits in one transaction: attempt, intent, ledger entries on success, the webhook row (step 3) and the stored response, `WHERE lease_id = mine`. A result that arrives later through the worker or a PSP webhook (step 3) commits the same set in one transaction, guarded by the attempt's version
+- Then call the PSP with attempt_id as its idempotency key. The result commits in one transaction: attempt, intent, ledger entries on success (attempt_id, account, debit / credit, amount, currency), the webhook row (step 3) and the stored response, `WHERE lease_id = mine`. A result that arrives later through the worker or a PSP webhook (step 3) commits the same set in one transaction, guarded by the attempt's version
 - Crash mid-request → the lease runs out and a retry with the same key takes over. It returns what the attempt shows (final status; `processing` for pending / unknown; next_action for requires_action) and never makes a new PSP key. A later result that makes the attempt final overwrites the stored response, so a late retry gets the final status
 
 **Why one service and one DB (Aurora PostgreSQL):** one cluster takes \~1.5k TPS, and the duplicate check, the state change and the ledger commit together, so there is no cross-DB sync to build
@@ -141,7 +141,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 
 **Problem:** after a PSP timeout the attempt is stuck in `unknown`; 3DS results arrive later; merchants must hear about results, and failed deliveries need retries
 
-**Added:** Payment worker (same codebase, background jobs on Payment DB); PSP webhooks into Payment service; webhook_delivery rows as the outbox
+**Added:** Payment worker (same codebase, background jobs on Payment DB); PSP webhooks into Payment service; webhook_delivery rows (delivery_id, event_id, endpoint_id, next_attempt_at, status) as the outbox
 
 - Timeouts: each PSP call has a 20 s timeout and a circuit breaker. A timeout returns no psp_ref, so attempt_id goes as both the PSP idempotency key and the merchant reference. Within 15 min the worker resends the identical request through the proxy with the same key (CVC still kept): the PSP returns the original result or charges once. After 15 min the CVC is gone: status lookups only, straight to the PSP over mTLS (no card data)
 - Still unclear → the attempt stays `unknown` and blocks new attempts (the merchant sees `processing`). It closes when the PSP confirms it never got the request, or reconciliation finds the result; a late authorization on a closed attempt is voided automatically, with an alert. A sweep every 5 min picks up attempts stuck in pending / unknown

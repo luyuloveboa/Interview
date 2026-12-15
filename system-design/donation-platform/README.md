@@ -38,7 +38,7 @@ Below the line: recurring donations, tax receipts beyond the email, fraud scorin
 
 ### Entities
 
-- **donation** (SQL DB, 4 shards by donation_id): donation_id PK (= the client's idempotency key), body hash, charity_id, amount, payment_token, email, state, created_at
+- **donation** (SQL DB, 4 shards by donation_id): donation_id PK (= the client's idempotency key), charity_id, amount, payment_token, email, state, created_at
 - **ledger_entry** (same shard as its donation): entry_id, donation_id, charity_id, type (donation / fee / refund / chargeback), amount, source_key (unique); append-only
 - **payout**: payout_id (campaign, charity, round), charity_id, amount, state (created / sent / paid / failed)
 - **charity**: charity_id, name, bank account (verified)

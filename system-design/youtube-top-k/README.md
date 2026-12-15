@@ -45,16 +45,14 @@ Auth: internal service credentials
 
 **Core**
 
-- **view event**: video_id, viewed_at (event time), its firehose partition and offset
+- **view event**: video_id, viewed_at (event time)
 - **video count**: video_id → all-time views
 - **window count**: (window, video_id) → views; window = hour:2026-12-01T09, day:2026-12-01 or month:2026-11
 - **top-K list**: window key → [(video_id, views)] × 1,000, as_of, final
 
 **Used by the deep dives**
 
-- **checkpoint** (DD1): all job state + the firehose offsets it reflects, in S3
 - **task heap** (DD2): per task and window, its 1,000 highest-count videos + a video → position map, both in checkpointed state
-- **watermark** (DD3): the job's event-time clock; a window closes when it passes the window's end
 
 ## Part 2 · Design, step by step
 

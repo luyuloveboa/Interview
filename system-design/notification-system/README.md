@@ -52,7 +52,7 @@ Auth: mTLS between services; each sending service has a quota
 
 **Used by the deep dives**
 
-- **notification_id** (DD1) = hash(sender, idempotency_key) · **send claim** (Redis): id:channel → sending / sent
+- **send claim** (DD1, Redis): id:channel → sending / sent
 - **scheduled** (Notification DB): (minute bucket, shard) → notification ids, used by send_at, quiet hours, digests (DD3)
 - **campaign + chunk** (DD4): campaign_id, status, chunk_n → offset range in the segment export, done
 

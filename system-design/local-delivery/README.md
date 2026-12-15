@@ -42,8 +42,7 @@ Auth: customer session
 **Core**
 
 - **dc**: dc_id PK, location (lat, long)
-- **item**: item_id PK, name
-- **inventory**: (dc_id, item_id) PK, quantity (CHECK ≥ 0), updated_at
+- **inventory**: (dc_id, item_id) PK, quantity (CHECK ≥ 0)
 - **order**: order_id PK, customer_id, delivery location (lat, long), status, idempotency_key, request_hash, created_at; UNIQUE (customer_id, idempotency_key)
 - **order_line**: (order_id, item_id, dc_id) PK, qty
 

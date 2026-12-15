@@ -38,14 +38,18 @@ Below the line: ranking quality, loyalty programs, split payments, visa rules, f
 
 ### Entities
 
+**Core**
+
 - **chat, message** (SQL DB): the conversation, plus a pinned trip brief (dates, travelers, budget, preferences) the model keeps up to date
 - **quote** (SQL DB): quote_id, chat_id, user_id, items (partner, offer id, fare rules, price each), total, currency, hash, expires_at, status (proposed / approved / expired / superseded)
 - **booking** (SQL DB): booking_id, quote_id (unique), state (queued / running / done / compensating / failed / needs_ops), traveler_ids, payment_method_id, lease_owner, lease_epoch, lease_expires_at, approved_total
-- **booking_step** (SQL DB): (booking_id, step_no) PK, kind (reprice / authorize / hold_flight / book_hotel / ticket / capture / void / cancel / refund), idempotency_key, status (started / succeeded / failed / unknown), provider_ref, response
 - **trip_item** (SQL DB): booked flight or hotel, partner confirmation code, fare rules, free-cancel deadline
-- **watch** (SQL DB): watch_id, trip_item_id, kind (price / schedule), next_check_at, last_price, state
-- **trip_event** (SQL DB): partner event id (unique), trip_item_id, kind (schedule change / cancellation), payload, status
-- **search result** (existing Redis cache): offers for one normalized search, behind a handle, 5 to 15 min TTL
+
+**Used by the deep dives**
+
+- **booking_step** (DD2, SQL DB): (booking_id, step_no) PK, kind (reprice / authorize / hold_flight / book_hotel / ticket / capture / void / cancel / refund), idempotency_key, status (started / succeeded / failed / unknown), provider_ref, response
+- **watch** (DD3, SQL DB): watch_id, trip_item_id, kind (price / schedule), next_check_at, last_price, state
+- **trip_event** (DD3, SQL DB): partner event id (unique), trip_item_id, kind (schedule change / cancellation), payload, status
 
 ## Part 2 · Design, step by step
 

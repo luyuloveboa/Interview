@@ -48,7 +48,7 @@ Below the line: real-time co-editing, git hosting, an AI assistant, billing
 **Core** (control plane DB = Postgres)
 
 - **workspace**: ws_id PK, owner, size_class, state (stopped / starting / running / stopping / error), host_id, epoch (bumped on every start), current manifest key, last_active
-- **host**: host_id PK, zone, memory used / total, state
+- **host**: host_id PK, zone, host type (CPU model, kernel and VMM version); free memory and liveness come from its heartbeat
 
 **Storage**
 

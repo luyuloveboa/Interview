@@ -48,14 +48,11 @@ Auth: internal SSO; starting a rollout needs a second approver
 **Core** (Rollout DB = Postgres inside the controller)
 
 - **model_version**: version_id PK, model, weights_uri, manifest (shards: path, size, sha256), serving_config (engine image, TP degree, max context), eval_report_id, status (registered / staged / serving / retired)
-- **rollout**: rollout_id PK, model, from_version, to_version, plan, current step, state (running / paused / rolled_back / done), lease_until
+- **rollout**: rollout_id PK, model, from_version, to_version, plan (steps, region order, gates), current step, state (running / paused / rolled_back / done), lease_until
 - **traffic_split**: (model, region) → {version: weight in basis points}, config_version (read by routers)
 - **replica**: node_id PK, region, model, version, state (pulling / loading / warming / ready / draining)
 
-**Used by the deep dives**
-
-- **fan-out plan** (DD1): (rollout, region) → seed nodes, parent per node
-- **verdict** (DD4): (rollout, step, region, metric) → canary value, control value, pass / pause / rollback
+The DD1 fan-out plan is computed per rollout and region, and each DD4 canary verdict is a log record, so neither is a core table.
 
 ## Part 2 · Design, step by step
 

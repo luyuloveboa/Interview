@@ -46,14 +46,13 @@ Auth: API key → tenant_id; every collection belongs to one tenant
 **Core**
 
 - **tenant** (Metadata DB, Postgres): tenant_id PK, api_key hash, quotas (queries/s, writes/s, vectors)
-- **collection** (Metadata DB): collection_id PK, tenant_id, dims, metric, indexed metadata fields, nprobe, re-rank depth (DD1)
+- **collection** (Metadata DB): collection_id PK, tenant_id, dims, metric, indexed metadata fields
 - **vector** (inside segments): id (unique per collection), values (768–1536 floats), metadata (indexed fields as columns), seq (log offset)
 
 **Used by the deep dives**
 
 - **shard** (DD2, Metadata DB): shard_id → Kafka partition, replica nodes, seal leader (lease); collection → shard(s)
 - **segment** (DD3, S3): IVF centroids, PQ codebook and codes, full vectors, metadata columns + bitmaps, sorted id → row map; one (dims, metric) per segment; per-shard **manifest**: live segments, delete bitmaps, log offset
-- **tenant partition** (DD4): collection past \~5M vectors → its own segments (or shards), no collection filter
 
 ## Part 2 · Design, step by step
 
@@ -98,7 +97,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - PQ: each vector is cut into dims/8 pieces of 8 dims, each coded as 1 byte → 128 B at 1024 dims (32× smaller)
 - Query: compare with the centroids, scan the nearest \~64 lists (\~200k codes, 26 MB) with lookup tables (\~5 ms on one core), keep the best \~200
 - Re-rank those 200 with full vectors read from local NVMe (200 × 4 KB in parallel ≈ 1–2 ms), return the top k
-- Weekly, per collection, the seal lease holder (DD3) of its first shard replays sampled queries against exact search: recall@10 < 0.95 → raise lists probed / re-rank depth; > 0.98 with p99 headroom → lower them. Values live in the Metadata DB; the API sends them with each query
+- Weekly, per collection, the seal lease holder (DD3) of its first shard replays sampled queries against exact search: recall@10 < 0.95 → raise lists probed / re-rank depth; > 0.98 with p99 headroom → lower them. The values live as nprobe and re-rank depth on the collection row in the Metadata DB; the API sends them with each query
 
 **Size:** 10B × (128 B code + 8 B id) ≈ 1.4 TB RAM per copy (vs \~41 TB for HNSW); 40 TB of full vectors on NVMe
 

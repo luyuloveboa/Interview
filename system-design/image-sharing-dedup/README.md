@@ -31,17 +31,16 @@ Below the line: editing and filters, albums, comments and likes, video, search, 
 ### API
 
 - POST /uploads {size, content_type} → {upload_id, part URLs (presigned, 1 h)} · GET /uploads/{id} → parts received, fresh URLs for the rest
-- POST /uploads/{id}/complete {caption, visibility} → {image_id, state: processing}
+- POST /uploads/{id}/complete {visibility} → {image_id, state: processing}
 - GET /images/{image_id} → metadata + a URL per size (signed unless public) · PATCH /images/{id} {visibility} · DELETE /images/{id}
-- POST /images/{id}/links → {share_url} · DELETE /links/{token}
-- GET cdn/i/{image_id}/{size} (public) · GET cdn/p/{image_id}/{size}?sig=... (private, followers-only)
+- POST /images/{id}/links → {share_url}
 
 ### Entities
 
-- **image** (SQL database, sharded by owner_id): image_id (random, so unguessable; embeds the owner's shard, like blob_id, so every lookup by image_id or share token goes to one shard), owner_id, upload_id (unique), blob_id, visibility, caption, metadata (EXIF, owner only), phash, state (processing / ready / failed / deleted)
+- **image** (SQL database, sharded by owner_id): image_id (random, so unguessable; embeds the owner's shard, like blob_id, so every lookup by image_id or share token goes to one shard), owner_id, upload_id (unique), blob_id, visibility, metadata (EXIF, owner only), phash, state (processing / ready / failed / deleted)
 - **blob** (same SQL database, sharded by content hash): blob_id (derived from the first upload_id, so unguessable; embeds its shard), sha256 (unique), size, phash, refcount, zero_since, state (live / deleting)
 - **blob_ref** (same shard as its blob): (blob_id, image_id)
-- **share_link** (owner's shard): token (128-bit random plus the owner's shard) → image_id, revoked
+- **share_link** (owner's shard): token (128-bit random plus the owner's shard) → image_id
 - **Object store:** staging/{upload_id}, blobs/{blob_id}, renditions/{blob_id}/{size}
 
 ## Part 2 · Design, step by step

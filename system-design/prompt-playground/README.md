@@ -32,14 +32,14 @@ Below the line: real-time co-editing, evaluation datasets and batch runs, execut
 
 ### API
 
-- POST /prompts → prompt_id · GET /prompts/{id} → head version + draft row
+- POST /prompts {fork_of: share token?} → prompt_id · GET /prompts/{id} → head version + draft row
 - PUT /prompts/{id}/draft {client_id, seq, base_version_id, manifest, changed small parts inline} → ack (autosave)
-- POST /blobs:check {hashes} → missing hashes and presigned upload URLs · POST /blobs:confirm {hash} → blob row (after any upload)
+- POST /blobs:check {hashes} → missing hashes and presigned upload URLs; called again after an upload, it confirms that hash (blob row)
 - POST /prompts/{id}/versions {same body as the draft PUT} → version_id (Save) · GET /prompts/{id}/versions?cursor=
 - POST /run-groups {version_id, or the draft PUT's body to commit the draft in the same request; variables (values ≤ 16 KB inline, larger ones as part hashes), columns: [{model, params}]} → group_id, run_ids
 - GET /run-groups/{id}/stream (SSE, Last-Event-ID) · POST /runs/{id}/cancel · GET /runs/{id}
-- GET /versions/{id}/parts/{hash} → bytes if inline, else a presigned GET (workspace member, or a share token that resolves to this version and whose manifest holds this hash) · GET /prompts/{id}/parts/{hash} → same, for a hash in the draft (workspace member only)
-- POST /prompts/{id}/shares {version_id?} → link · GET /shares/{token} → manifest · DELETE /shares/{id} · POST /shares/{token}/fork
+- GET /prompts/{id}/parts/{hash}?version_id= → bytes if inline, else a presigned GET (workspace member: a hash in the draft or that version; share token: only if it resolves to that version and its manifest holds the hash)
+- POST /prompts/{id}/shares {version_id?} → link · GET /shares/{token} → prompt_id, version_id, manifest · DELETE /shares/{id} (revoke)
 
 ### Entities
 
@@ -47,9 +47,9 @@ IDs (prompt_id, version_id, group_id, run_id) are ULIDs with the workspace's sha
 
 - **prompt** (Postgres, sharded by workspace_id): prompt_id, workspace_id, owner_id, title, head_version_id, saved_version_id (moved only by Save), deleted_at
 - **prompt_version** (same shard): version_id (ULID), prompt_id, parent_version_id, author_id, manifest (JSONB: model, params, variables (a value over 16 KB as its part hash), system and messages as lists of part hashes), label, created_at
-- **blob** (same shard): (workspace_id, sha256) PK, size, bytes inline if ≤ 16 KB else object key, last_seen_at
+- **blob** (same shard): (workspace_id, sha256) PK, size, bytes inline if ≤ 16 KB else object key, last_seen_at (for GC, DD2)
 - **draft** (same shard, one row per prompt): prompt_id PK, base_version_id, client_id, seq, manifest (JSONB), changed small parts (path → text), updated_at
-- **run** (same shard, partitioned by month): run_id, group_id, prompt_id, version_id, user_id, model, params, variables (values over 16 KB as part hashes), state (queued / running / done / cancelled / failed), output (text inline if ≤ 16 KB), output_blob_hash (object store, only for longer outputs), preview (200 chars), prompt_tokens, output_tokens, ttft_ms, lease_owner, lease_until
+- **run** (same shard, partitioned by month): run_id, group_id, prompt_id, version_id, user_id, model, params, variables (values over 16 KB as part hashes), state (queued / running / done / cancelled / failed), output (text inline if ≤ 16 KB), output_blob_hash (object store, only for longer outputs), preview (200 chars), prompt_tokens, output_tokens; lease_owner, lease_until (worker lease, DD3)
 - **share_link** (small global table, looked up by token_hash): token_hash PK, workspace_id, prompt_id, version_id (null = latest saved), created_by, revoked_at
 
 ## Part 2 · Design, step by step
@@ -113,7 +113,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** parts and outputs over 16 KB go to the object store, uploaded by the browser directly and deduped per workspace by hash; small ones stay inline in Postgres
 
-- **Upload:** a pasted (or edited) document becomes its own part. The browser hashes it, asks which hashes are missing, and PUTs only those with presigned URLs; the object store checks the SHA-256. Each upload is confirmed right away (HEAD, then insert the blob row), so pasting the same contract into another prompt uploads nothing
+- **Upload:** a pasted (or edited) document becomes its own part. The browser hashes it, asks which hashes are missing, and PUTs only those with presigned URLs; the object store checks the SHA-256. Each upload is confirmed right away by calling check again (HEAD, then insert the blob row), so pasting the same contract into another prompt uploads nothing
 - **Small stays inline:** parts ≤ 16 KB (median prompt 4 KB) live in the Postgres blob row, and outputs ≤ 16 KB (average 2 KB) in the run row with a 200-character preview, so normal saves, runs and history lists never touch the object store. Parts are immutable, so run workers (DD3) cache them in memory by hash when they build the request
 - **Access:** a blob is read only through a version, draft or run the caller may read (workspace member, or a share token whose version holds the hash), never by bare hash; dedup and /blobs:check are per workspace, so nobody can probe another workspace's documents
 - **GC:** a weekly cron job in the API servers marks every hash referenced by versions, drafts and runs, and deletes the rest whose last_seen_at is over 7 days old, plus objects with no blob row (an upload never confirmed) older than 7 days. Checks, commits and confirms refresh last_seen_at, and the delete re-checks it in the same statement, so a commit in progress can't lose a blob. Objects are keyed by hash plus upload id, so a re-upload never shares a key with an object being swept
@@ -139,7 +139,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Start:** POST /run-groups checks the user's limits in Redis (≤ 8 open streams, ≤ 60 runs/min; open streams are a per-user sorted set scored by lease expiry, so a dead worker's runs stop counting), commits a changed draft (DD1), inserts one run row per compare column (queued, lease_owner = the chosen worker, lease_until = now + 30 s) and hands each run to that worker, which calls the LLM gateway (token limits and metering are the gateway's)
 - **Stream:** each worker appends output every \~50 ms to one Redis stream per compare group, entries tagged by run_id. The browser opens one SSE connection per group; the stream entry id is the SSE event id, so after a drop one Last-Event-ID resumes every column
 - **Cancel:** Stop sets a cancel flag in Redis; each worker node reads the flags for all its runs every 250 ms, aborts the upstream request (the gateway stops the model and settles tokens), and writes a final cancelled event. The browser keeps the stream open until that event, so the saved output is exactly what it showed
-- **Record and lease:** the worker renews the 30 s lease every 10 s and aborts if a renewal fails. At the end, one transaction writes state, output (inline or object store, DD2), preview, token counts and time to first token, only if state is queued or running and lease_owner = me, so a slow worker can't overwrite the reaper's failed
+- **Record and lease:** the worker renews the 30 s lease every 10 s and aborts if a renewal fails. At the end, one transaction writes state, output (inline or object store, DD2), preview and token counts, only if state is queued or running and lease_owner = me, so a slow worker can't overwrite the reaper's failed
 
 **Size:** 150 runs/s at peak × \~20 s ≈ 3k open streams; \~50 tokens/s each ≈ 150k tokens/s through the gateway; buffer writes 3k × 20/s ≈ 60k appends/s over a few Redis shards; one SSE node holds \~10k connections, so 2–3 nodes for failover; Postgres \~600 run writes/s at peak (150 inserts, 300 lease renewals, 150 final updates)
 

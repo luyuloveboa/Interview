@@ -30,7 +30,7 @@ Out of scope: configuring the cache size
 **Core** (called through a client library, over a binary protocol on persistent TCP connections)
 
 - set(key, value, ttl_seconds?) → ok (overwrites; no ttl = default maximum TTL of 24 h, which also caps larger TTLs; the stored expiry is now + ttl × (0.9–1.0), DD4's jitter)
-- get(key) → value or miss (an expired key is a miss); the client library also receives expires_at. Reads go to the shard's primary; keys flagged hot (DD4) may be served a few seconds stale from the client's near cache
+- get(key) → value or miss (an expired key is a miss)
 - delete(key) → ok (idempotent)
 
 **Below the line**
@@ -48,8 +48,7 @@ Auth: the cache is internal, reached only from service VPCs with mTLS
 **Used by the deep dives**
 
 - **LRU list** (per node, DD1): doubly linked list of entries, most recently used at the head
-- **ring** (DD2): virtual node positions → shard; shard → primary address, replicas and shard_epoch; one ring_version bumped on every change (membership or failover)
-- **shard** (DD3): primary and replicas, with a shard_epoch bumped on every failover and a sequence number ordering the replication stream
+- **ring** (DD2, DD3): virtual node positions → shard; shard → primary address, replicas and shard_epoch (bumped on every failover); one ring_version bumped on every change (membership or failover). Each shard's replication stream is ordered by a sequence number (DD3)
 
 ## Part 2 · Design, step by step
 
@@ -157,7 +156,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** the primary flags hot keys; clients keep them in a small near cache for a few seconds
 
 - Detection: each primary counts accesses in a small top-K sketch and flags keys above \~2k req/s; the flag rides back on get responses. Clients piggyback their near-cache hit counts on the next get, and the flag clears only after true demand (gets + reported hits) stays under \~1k req/s for \~30 s, so it neither flaps nor sticks
-- Near cache: the client library keeps flagged keys in local memory for \~1–5 s, never past expires_at; a client's own set or delete clears its entry. Other clients may see the old value for those few seconds
+- Near cache: the client library keeps flagged keys in local memory for \~1–5 s, never past expires_at (returned with the flag); a client's own set or delete clears its entry. Other clients may see the old value for those few seconds
 - Size: with \~500 app hosts each refreshing a hot key every \~2 s, its shard sees \~250 req/s instead of 50k
 - Hot writes (a counter updated constantly): the application splits it into k sub-keys and sums them on read
 - Latency: pooled persistent connections; a \~5 ms timeout returns a miss. Miss storms: single-flight per key in the client, and TTLs shortened by a random 0–10% so keys set together don't expire together

@@ -1,6 +1,6 @@
 flowchart LR
 CL[Client: 8 MB chunks, hash each] -- "metadata: hash list" --> GW[API gateway: auth, rate limit]
-GW -- "upload-urls, download-urls, complete" --> FS[File service: presigned chunk URLs, chunk GC task]
+GW -- "upload-urls, download URLs, complete" --> FS[File service: presigned chunk URLs, chunk GC task]
 FS -- "pending chunks, versions, refs" --> DB[(Metadata DB: files, versions, chunks)]
 FS -- "presigned PUT and signed GET URLs" --> CL
 CL -- "chunks, 4-8 in parallel" --> ED[Edge network: CloudFront, S3 accel]

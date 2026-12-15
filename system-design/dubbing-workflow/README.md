@@ -34,8 +34,7 @@ Below the line: glossaries, the ML models themselves, voice cloning and consent,
 
 - POST /projects {video_uri, source_lang, target_langs} → project_id
 - GET /projects/{id}/cells?lang=&state=&assignee= → segments with their cell per language
-- PATCH /segments/{seg_id} {text?, start_ms?, end_ms?, base_rev} → new rev, or 409 with the current version
-- PATCH /segments/{seg_id}/langs/{lang} {text?, timing?, base_rev} → new rev, or 409
+- PATCH /segments/{seg_id} {lang? (absent = source line), text?, start_ms?, end_ms?, base_rev} → new rev, or 409 with the current version
 - POST /segments/{seg_id}/langs/{lang}/takes {upload_uri, base_rev} (voice actor)
 - POST /segments/{seg_id}/langs/{lang}/review {approve | reject, base_rev}
 - POST /projects/{id}/assignments {user_id, lang, role, segment range}
@@ -43,12 +42,12 @@ Below the line: glossaries, the ML models themselves, voice cloning and consent,
 
 ### Entities
 
-- **project** (SQL, sharded by project_id; everything below lives on the project's shard): project_id, org_id, video uri, source_lang, target_langs, voice settings per (speaker, lang) with a rev, last change seq
-- **segment**: segment_id, position, speaker_id, current source rev, live / deleted
+- **project** (SQL, sharded by project_id; everything below lives on the project's shard): project_id, org_id, video uri, source_lang, target_langs, voice settings per (speaker, lang), last change seq
+- **segment**: segment_id, speaker_id, current source rev, live / deleted
 - **source_version** (append-only): (segment_id, rev), text, start_ms, end_ms, origin (asr / human), author
 - **translation_version** (append-only): (segment_id, lang, rev), text, optional timing override, origin (machine / human), input_hash (source text, target lang, model)
 - **audio_take**: take_id, segment_id, lang, kind (tts / recorded), translation rev, input_hash (translation text, slot length; TTS also voice settings, model), clip uri, duration
-- **cell** (segment_id, lang): current translation rev, current take_id, review state, stale flags, wanted render hash (translation, audio), assignee, version (for compare-and-set)
+- **cell** (segment_id, lang): current translation rev, current take_id, review state, stale flags, wanted render hash (translation, audio), version (for compare-and-set)
 - **change** (append-only per project): (project_id, seq), cell or segment, what changed; **assignment**: project, lang, role, segment range, user_id
 
 ## Part 2 · Design, step by step

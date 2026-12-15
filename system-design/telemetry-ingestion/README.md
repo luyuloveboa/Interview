@@ -44,7 +44,7 @@ Below the line: pull-only sources (an agent next to them scrapes and pushes), lo
 - **mapping_version**: (source_type, version) PK, rules [match name → canonical name, scale and offset, label renames, label drops], state (draft / active / retired), effective ranges [from, to)
 - **raw batch**: source_id, source_type (exporter and its major version, from the batch header; the mapping key), received_at, bytes; in the log for 24 h, then in hourly files in the object store for 30 days
 - **canonical series / point**: as in Metrics Monitoring; the series id hashes canonical name + canonical labels, which always include the exporter family (source_type without its major version, so an exporter upgrade keeps series ids)
-- **backfill**: backfill_id, exporter family, version per source_type, [from, to), state, manifest commit id
+- **backfill**: backfill_id, exporter family, version per source_type, [from, to), state
 
 ## Part 2 · Design, step by step
 

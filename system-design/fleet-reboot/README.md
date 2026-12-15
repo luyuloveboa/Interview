@@ -36,12 +36,11 @@ Below the line: building and testing the image, the repair workflow after hand-o
 - GET /rollouts/{id} → counts by state per wave and cluster, failure rate, failed machines, machines blocked by a full budget (by reservation and age)
 - POST /rollouts/{id}:pause · :resume · :rollback
 - Node agent: POST /agent/commands {task_id, attempt, epoch, action}; the agent reports a heartbeat every 30 s (boot_id, versions, step, health result)
-- Out-of-band: BMC power status, power cycle, console log
 
 ### Entities
 
 - **rollout** (SQL DB): rollout_id, target versions, previous versions, waves (cluster lists), limits, failure threshold, state (running / paused / done / rolled back)
-- **machine_task** (same DB): (rollout_id, machine_id) PK, wave, state, attempt, deadline, boot_id_before, retries, last_error
+- **machine_task** (same DB): (rollout_id, machine_id) PK, wave, state, attempt, deadline, boot_id_before, retries (drains sent back to pending, max 3), power_cycles (max 2)
 - **machine** (inventory, read-only to us): machine_id, cluster, rack, reservation_id, status (in service / in repair), current versions
 - **reservation**: reservation_id, machines, max_unavailable (default 5%)
 - **controller_lease** (DD3): holder, epoch, expires_at

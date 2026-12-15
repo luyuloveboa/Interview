@@ -34,12 +34,12 @@ Out of scope: marketplace sellers, reviews, recommendations. E-books come as a f
 - GET /search?q= → books with price and a coarse availability badge · GET /books/{isbn} → details, price, badge
 - PUT /cart/items {isbn, qty} · GET /cart
 - POST /checkout {idempotency_key} → {order_id, total, payment intent}, or sold out, or 409 "previous payment in progress"; a retry with the same key returns the same order
-- POST /orders/{id}/cancel → abandon checkout: cancel the intent at the provider, release the hold
 - GET /orders/{id} → status
 - POST /webhooks/payment (from the provider) → payment succeeded, failed or refunded
 
 **Below the line**
 
+- POST /orders/{id}/cancel to abandon checkout early (the 10-minute hold expiry already covers it)
 - Catalog and price edits by staff (they reach search through the outbox, DD3); e-book download entitlements (DD3)
 
 Auth: customers sign in; the card itself goes straight to the payment provider against the order's payment intent
@@ -51,7 +51,7 @@ Auth: customers sign in; the card itself goes straight to the payment provider a
 - **book**: isbn PK, title, authors, price_cents, version, ...
 - **inventory**: (isbn, warehouse_id), on_hand, reserved; available = on_hand − reserved
 - **cart**: (user_id, isbn), qty
-- **orders**: id, user_id, idempotency_key (unique with user_id), status, total_cents, payment_intent_id, expires_at, created_at. States: PENDING_PAYMENT → PAID → FULFILLING → SHIPPED, with PENDING_PAYMENT → CANCELLED (abandoned or hold expired), PAID → REFUNDED, and CANCELLED → REFUNDED for the rare charge the provider reports after a cancel. A declined card does not cancel: the order stays PENDING_PAYMENT so the customer can try another card
+- **orders**: id, user_id, idempotency_key (unique with user_id), status, total_cents, payment_intent_id, expires_at. States: PENDING_PAYMENT → PAID → FULFILLING → SHIPPED, with PENDING_PAYMENT → CANCELLED (hold expired, or replaced by a new checkout, DD2), PAID → REFUNDED, and CANCELLED → REFUNDED for the rare charge the provider reports after a cancel. A declined card does not cancel: the order stays PENDING_PAYMENT so the customer can try another card
 - **order_line**: (order_id, isbn), qty, price_cents
 
 **Used by the deep dives**
@@ -108,7 +108,7 @@ UPDATE inventory SET reserved = reserved + :qty
 ```
 
 - Two customers racing for the last copy: the row lock serializes them, the second update matches 0 rows, and the second customer is told before paying. No overselling, no distributed lock
-- Releasing exactly once: every release is `UPDATE reservation SET status = 'RELEASED' WHERE id = ? AND status = 'HELD'`, and reserved is decremented only if that changed a row, in the same transaction as the order's own conditional update. There is one release path for HELD reservations, "cancel the intent at the provider, then release," used by the sweeper and by a customer who abandons checkout, so a retried sweep releases nothing twice. Releases touch inventory rows in the same (isbn, warehouse_id) order as checkout, so they never deadlock
+- Releasing exactly once: every release is `UPDATE reservation SET status = 'RELEASED' WHERE id = ? AND status = 'HELD'`, and reserved is decremented only if that changed a row, in the same transaction as the order's own conditional update. There is one release path for HELD reservations, "cancel the intent at the provider, then release," used by the sweeper and by a new checkout that replaces an open order (DD2), so a retried sweep releases nothing twice. Releases touch inventory rows in the same (isbn, warehouse_id) order as checkout, so they never deadlock
 - Payment success moves HELD to COMMITTED the same way; shipping decrements on_hand and reserved; a refund before shipping releases the COMMITTED reservation with the same kind of conditional update
 - Expiry: the sweeper picks orders still PENDING_PAYMENT after orders.expires_at (on the order, so e-book orders expire too). Before releasing, it cancels the order's payment intent at the provider. If the cancel works, nobody can pay later, so it releases the hold and cancels the order. If the provider says the payment succeeded, it marks the order PAID. That closes the "paid after the hold expired" hole without a CANCELLED to PAID path. The same provider check also settles orders whose payment result we never heard, so there is no separate reconciliation job
 

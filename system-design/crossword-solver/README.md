@@ -38,11 +38,10 @@ Below the line: building puzzles (the fill engine helps, but it's another produc
 
 ### Entities
 
-- **puzzle**: puzzle_key = hash(rows, cols, black cells, normalized clues by slot), slots (number, direction, cells, clue)
-- **solve_job** (Postgres): job_id, puzzle_key, givens_hash (empty for mode best), solver_version, state, deadline, lease_until, attempt, result uri
+- **solve_job** (Postgres): job_id, puzzle_key = hash(rows, cols, black cells, normalized clues by slot), the puzzle and givens as sent, givens_hash (empty for mode best), solver_version, state, deadline, lease_until, attempt
 - **solution** (Redis, object store behind): (puzzle_key, givens_hash, solver_version) → letters per cell, answer and confidence per entry, score, quality (complete / degraded / partial)
 - **clue_answer** (Postgres): normalized clue hash → list of (answer, times seen)
-- **clue_candidates** (Redis cache): (normalized clue, length, model version) → top 200 (answer, log-probability); answers are strings, not word ids, because ids shift with each daily word list build
+- **clue_candidates** (internal Redis cache, not a stored entity): (normalized clue, length, model version) → top 200 (answer, log-probability); answers are strings, not word ids, because ids shift with each daily word list build
 - **word list**: versioned file of (word, frequency) in the object store, loaded into every solver's memory with its pattern index
 
 ## Part 2 · Design, step by step

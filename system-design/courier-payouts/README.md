@@ -41,7 +41,7 @@ Below the line: dispatch, tips and customer charges, taxes and year-end forms, b
 ### Entities
 
 - **order_event** (Ledger DB, sharded by courier_id): (courier_id, event_id) PK, order_id, type, event_time, day (the day its order was accepted), multiplier; unique (courier_id, order_id, type)
-- **courier_day** (same shard): (courier_id, day) PK, credited_total, version
+- **courier_day** (same shard): (courier_id, day) PK, credited_total, version (bumped on each recompute; (courier_id, day, version) is the ledger ref of that delta, so a repeat writes nothing)
 - **ledger_entry** (same shard, append-only, double-entry): entry_id, account (courier available / in_payout; per-shard platform accounts pay_expense, payout_clearing, fees), amount (+/−), ref (a courier_day version, or payout_id + step); unique (ref, account), one row per account per step
 - **balance** (same shard): courier_id → available, in_payout; kept equal to the sum of entries, updated in the same transaction
 - **payout** (same shard): payout_id PK, courier_id, kind (instant / weekly), amount, idempotency_key (unique per courier), state (requested / sending / unknown / paid / failed / returned / cancelled)

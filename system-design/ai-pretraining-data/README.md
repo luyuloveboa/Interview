@@ -32,7 +32,7 @@ Below the line: tokenizer training, synthetic data, multimodal data, building ev
 
 - build_dataset(recipe: sources, thresholds, weights, tokenizer, seed) → manifest_id (pipeline CLI; writes s3://lake/manifests/<id>.json)
 - run_stage(stage, input_version, code_version) (pipeline CLI)
-- Trainer: Loader(manifests=[(start_sample, manifest_id)], global_batch, seq_len) · state_dict() → {consumed_samples} · load_state_dict(...)
+- Trainer: Loader(manifests=[(start_sample, manifest_id)] from the run config in git, global_batch, seq_len) · state_dict() → {consumed_samples} · load_state_dict(...)
 
 **Below the line**
 
@@ -52,8 +52,6 @@ Auth: internal; only the data team can write the manifests prefix
 - **stage output** (DD1): s3://lake/<stage>/<code_version>/<input_version>/part-<file_id>.parquet, written once
 - **minhash signature · drop list** (DD2): 112 values per doc; doc_ids removed, per dedup version
 - **recipe · manifest** (DD3): manifest_id = hash(recipe, parent versions, code versions, shards[] with counts + sha256)
-- **doc index** (DD3, mix-job output): doc_id → shard, per manifest (Parquet)
-- **run config** (DD3): run_id → manifest ids by sample range, in git
 - **loader state** (DD4): run-level consumed_samples, saved in every model checkpoint
 
 ## Part 2 · Design, step by step
@@ -145,7 +143,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - PII (emails, phones, IPs, keys) → placeholders in the DD1 per-file pass; blocklisted URLs and known-bad hashes dropped; eval-set 13-gram overlaps removed
 - Recipe = thresholds, weights (e.g. web incl. math 75%, code 20%, books 5%), tokenizer, seed. Mix job: weight × total tokens per source (web repeats \~2.5 epochs, small ones up to \~4×); hash(seed, doc_id, copy_index) picks the shard and sort order, so repeated copies spread out (Spark order isn't fixed), tokenize, pack 4,096-token sequences
 - Manifest = immutable JSON in S3 (recipe, input + code versions, shards with counts, sha256); id = content hash. The run config pins manifest ids
-- Takedown: doc_id → deny list, excluded from the next version; the doc index + run configs show which runs saw it
+- Takedown: doc_id → deny list, excluded from the next version; the doc index (doc_id → shard per manifest, a Parquet output of the mix job) + run configs show which runs saw it
 
 **Size:** 15T tokens × 4 B ≈ 60 TB per mix (60k 1-GB shards); fastText: 10B docs ÷ \~1k/s per core ≈ 3k core-h
 

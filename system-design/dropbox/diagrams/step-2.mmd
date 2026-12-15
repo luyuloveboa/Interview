@@ -1,6 +1,6 @@
 flowchart LR
 CL[Client: cursor per namespace] -- "metadata, GET /changes with cursors" --> GW[API gateway: auth, rate limit]
-GW -- "upload-urls, download-urls, changes" --> FS[File service: publish after commit, chunk GC task]
+GW -- "upload-urls, download URLs, changes" --> FS[File service: publish after commit, chunk GC task]
 FS -- "change log entry in the same txn" --> DB[(Metadata DB: sharded by namespace, change log)]
 FS -- "presigned PUT and signed GET URLs" --> CL
 CL -- "chunks" --> ED[Edge network: CloudFront, S3 accel]

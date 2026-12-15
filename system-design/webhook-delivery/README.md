@@ -30,7 +30,7 @@ Below the line: event schema versioning, filters beyond event type, payload tran
 
 ### API
 
-- POST /endpoints {url, event_types, max_in_flight?} → {endpoint_id, secret} · PATCH / DELETE /endpoints/{id}
+- POST /endpoints {url, event_types} → {endpoint_id, secret} · PATCH / DELETE /endpoints/{id}
 - POST /endpoints/{id}/secrets/rotate {old_expires_in?} → new secret
 - GET /endpoints/{id}/deliveries?status=&since= · GET /events/{event_id} → payload, its deliveries and attempts
 - POST /endpoints/{id}/events/{event_id}/replay · POST /endpoints/{id}/replay {since, until, status}
@@ -38,11 +38,10 @@ Below the line: event schema versioning, filters beyond event type, payload tran
 
 ### Entities
 
-- **endpoint** (Postgres): endpoint_id, account_id, url, event_types, status (enabled / disabled), max_in_flight, buckets (N), secrets (encrypted, each with expires_at)
-- **event** (Cassandra, TTL 30 d): event_id PK, account_id, type, created_at, payload, endpoint_ids with each delivery's bucket (written by fan-out)
-- **delivery** (Cassandra, TTL 30 d): partition (endpoint_id, hour, bucket), bucket = hash(event_id) mod N, N set per endpoint from its volume (1 for most, only ever raised); clustering (created_at, event_id), created_at = the event's; status (absent = pending, written only by workers and cleared by replay), delivered_at (set only on success, cleared only by replay), attempts (time, HTTP code, latency, first 1 KB of the response). A delivery is identified by (endpoint_id, event_id)
-- **pending** (registry Postgres, sharded by endpoint_id): (endpoint_id, event_id) PK, created_at, attempt, release_seq, due_at (null only while parked behind an open breaker), deadline, reason (retry / parked / replay)
-- **endpoint_health** (same shard): endpoint_id, breaker (closed / open), failing_since, next_probe_at, window (written by the owning worker)
+- **endpoint** (Postgres): endpoint_id, account_id, url, event_types, status (enabled / disabled), secrets (encrypted, each with expires_at)
+- **event** (Cassandra, TTL 30 d): event_id PK, account_id, type, created_at, payload, endpoint_ids (written by fan-out)
+- **delivery** (Cassandra, TTL 30 d): partition (endpoint_id, hour); clustering (created_at, event_id), created_at = the event's; status (absent = pending, written only by workers and cleared by replay), delivered_at (set only on success, cleared only by replay), attempts (time, HTTP code, latency, first 1 KB of the response). A delivery is identified by (endpoint_id, event_id)
+- **pending** (registry Postgres, sharded by endpoint_id): (endpoint_id, event_id) PK, created_at, attempt, due_at (null only while parked behind an open breaker), deadline
 
 ## Part 2 · Design, step by step
 
@@ -85,7 +84,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Emit and fan-out:** the service writes the event into an outbox table in the same transaction as the payment; a relay publishes it to Kafka (acks=all) with the event_id set at write time, so emitting never blocks a payment. Fan-out stores the payload, reads subscriptions from an in-memory copy of the registry, writes one delivery row per endpoint (no status, so a re-run can't undo a result), produces one message per endpoint to the deliveries topic keyed by endpoint_id, then commits the offset. A re-run writes the same (endpoint_id, event_id) rows
 - **Send and result:** a worker POSTs with webhook-id = event_id, the same on every retry and replay, so the receiver dedups and we don't. Any 2xx → delivered; timeout, connection error, 429 (honoring Retry-After) or 5xx → retry; 410 Gone → disable the endpoint; other 4xx are retried too, since a bad deploy often returns 400 for an hour
 - **Backoff:** delay = min(10 s × 2^n, 4 h) × random(0.5, 1.5), \~16 attempts in 24 h; the jitter spreads a burst so a recovering endpoint isn't hit all at once. After 24 h the delivery is marked failed and stays replayable
-- **Pending rows and leases:** a failure inserts a pending row with due_at and a deadline (created_at + 24 h). Every second each worker's poller loop selects due rows FOR UPDATE SKIP LOCKED, sets due_at = now + 30 min as a lease and bumps release_seq, reads the payload from the event row and produces it back to the deliveries topic. The same loop marks any row past its deadline failed, parked ones included, once no lease on it is active. The worker deletes or reschedules the row only WHERE release_seq matches, so a stale copy's result is dropped; success sets delivered_at, which only a replay clears
+- **Pending rows and leases:** a failure inserts a pending row with due_at and a deadline (created_at + 24 h). Every second each worker's poller loop selects due rows FOR UPDATE SKIP LOCKED, sets due_at = now + 30 min as a lease and bumps the row's release_seq, reads the payload from the event row and produces it back to the deliveries topic. The same loop marks any row past its deadline failed, parked ones included, once no lease on it is active. The worker deletes or reschedules the row only WHERE release_seq matches, so a stale copy's result is dropped; success sets delivered_at, which only a replay clears
 
 **Size:** Kafka: events 17k/s × 2 KB ≈ 34 MB/s and deliveries 35k/s × \~2.5 KB ≈ 90 MB/s at peak; 128 delivery partitions. Cassandra at peak ≈ 90k writes/s. Pending: \~3% fail, \~30M inserts/day ≈ 350/s; \~10M rows pending × 300 B ≈ 3 GB; a full-day regional outage at peak reaches \~180 GB, \~45 GB per shard on 4 Postgres shards
 
@@ -105,9 +104,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** inside each worker, a queue per endpoint with its own in-flight window and circuit breaker; anything that would block the partition is parked as a pending row; the poller releases parked rows only for healthy endpoints
 
-- **In-flight window:** the topic is keyed by endpoint_id, so one worker owns each endpoint and enforces its limit in memory. Async HTTP, connect timeout 2 s, response timeout 10 s. The window starts at 10, grows by one per 10 fast successes and halves on a timeout or 429, capped at 200 or the customer's max_in_flight. Failing or slow endpoints share at most 25% of a worker's slots, so hangs can't starve healthy ones before their first timeout
-- **Parking:** when an endpoint's in-memory queue passes 1,000 or its oldest message waited 30 s, the overflow is parked (reason parked, due in 1 min and doubling, not an attempt). The worker commits offsets up to the oldest message still in memory, so commits keep moving
-- **Circuit breaker:** after 20 failures in a row the breaker opens in endpoint_health; new deliveries park at once with no HTTP call. The poller releases one probe at next_probe_at (1 min, doubling to 1 h). A success closes the breaker, and the poller releases the backlog oldest first, one window at a time, under a release rate cap that keeps live traffic ahead. Failing for 3 days → the endpoint is disabled and the owner is emailed through the notification system
+- **In-flight window:** the topic is keyed by endpoint_id, so one worker owns each endpoint and enforces its limit in memory. Async HTTP, connect timeout 2 s, response timeout 10 s. The window starts at 10, grows by one per 10 fast successes and halves on a timeout or 429, capped at 200 or a lower max_in_flight the customer can set on the endpoint. Failing or slow endpoints share at most 25% of a worker's slots, so hangs can't starve healthy ones before their first timeout
+- **Parking:** when an endpoint's in-memory queue passes 1,000 or its oldest message waited 30 s, the overflow is parked (a pending row with reason = parked instead of retry, due in 1 min and doubling, not an attempt). The worker commits offsets up to the oldest message still in memory, so commits keep moving
+- **Circuit breaker:** after 20 failures in a row the breaker opens in an endpoint_health row on the same shard (breaker, failing_since, next_probe_at, window; written by the owning worker); new deliveries park at once with no HTTP call. The poller releases one probe at next_probe_at (1 min, doubling to 1 h). A success closes the breaker, and the poller releases the backlog oldest first, one window at a time, under a release rate cap that keeps live traffic ahead. Failing for 3 days → the endpoint is disabled and the owner is emailed through the notification system
 
 Ordering is not guaranteed; payloads carry created_at and the object's version, so receivers keep the newest.
 
@@ -131,8 +130,8 @@ Ordering is not guaranteed; payloads carry created_at and the object's version, 
 
 - **Signature:** webhook-signature = v1, base64 HMAC-SHA256(secret, event_id + "." + timestamp + "." + body). The receiver recomputes it, compares in constant time, rejects a timestamp more than 5 min old, then dedups on webhook-id. Each attempt gets a fresh timestamp, so a 20-hour-late retry still passes
 - **Secrets and rotation:** 32 random bytes per endpoint, envelope-encrypted with our KMS; workers cache decrypted secrets and keep them while KMS errors. Rotate creates a new secret; the old one stays valid for 24 h (0 after a leak), and during the overlap we send both signatures. Workers send from a few fixed IPs, resolve DNS themselves and refuse private ranges, so a URL can't reach our network
-- **Log:** each attempt appends to the delivery row: time, HTTP code, latency, first 1 KB of the response. The log reads (endpoint_id, hour, bucket) partitions newest first; a busy endpoint gets more buckets so a partition stays small
-- **Replay:** one event → clear the delivery's status and delivered_at and insert a pending row with reason replay, due now, deadline now + 24 h (capped at the event row's 30-day expiry); it keeps the same webhook-id, so a receiver that already processed it skips it. A range → the Webhook API walks the log by hour and inserts rows in chunks of 10k, the next chunk after the last drained; the poller releases them at 100/s per endpoint, behind live traffic
+- **Log:** each attempt appends to the delivery row: time, HTTP code, latency, first 1 KB of the response. The log reads (endpoint_id, hour) partitions newest first; a busy endpoint's hour is split into N buckets, bucket = hash(event_id) mod N, N kept on the endpoint row from its volume (1 for most, only ever raised), and fan-out records each delivery's bucket next to endpoint_ids on the event row, so a partition stays small and GET /events still finds every delivery
+- **Replay:** one event → clear the delivery's status and delivered_at and insert a pending row with reason = replay, due now, deadline now + 24 h (capped at the event row's 30-day expiry); it keeps the same webhook-id, so a receiver that already processed it skips it. A range → the Webhook API walks the log by hour and inserts rows in chunks of 10k, the next chunk after the last drained; the poller releases them at 100/s per endpoint, behind live traffic
 
 **Size:** log: \~1.03B attempts/day × \~300 B ≈ 310 GB/day; events: 500M × 2 KB = 1 TB/day; 30 days × 3 replicas ≈ 120 TB, at \~3 TB per node ≈ 40 Cassandra nodes. HMAC over 2 KB takes microseconds, so 35k/s is under one core. Replaying a day of a 50/s endpoint is 4.3M deliveries ≈ 12 h at 100/s
 

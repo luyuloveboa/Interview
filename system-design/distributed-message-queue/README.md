@@ -46,7 +46,7 @@ Out of scope: exactly-once transactions across partitions, cross-region replicat
 - **topic**: name PK, partition count, replication factor (3), retention (7 d), cleanup policy (delete / compact)
 - **partition**: (topic, id) → leader broker, replicas, ISR, leader epoch
 - **record batch**: base offset, count, CRC, producer_id, epoch, base_seq, compressed records (key, value, timestamp, headers)
-- **segment**: files {base_offset}.log + .index + .timeindex in the partition's directory, ≤ 1 GB each
+- **segment**: files {base_offset}.log + .index in the partition's directory, ≤ 1 GB each
 
 **Used by the deep dives**
 
@@ -91,7 +91,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** brokers store each partition as segment files; producers batch
 
 - A partition is a directory of 1 GB segment files named by base offset; only the newest is appended to, older ones are immutable
-- Each segment has a sparse offset index (an entry every \~4 KB) and a time index: find a segment by name (binary search), then the index, then a short scan
+- Each segment has a sparse offset index (an entry every \~4 KB): find a segment by name (binary search), then the index, then a short scan
 - Producers wait ≤ 5 ms, put the batches for all partitions led by one broker into one request, and compress (lz4 / zstd); the broker appends the batch as is: the same bytes on disk, on the wire and to consumers
 - Writes go to the page cache, with no fsync per message; durability comes from replicas (DD2)
 - Consumers read from an offset; tail reads hit the page cache and go out with sendfile (zero-copy disk → socket)

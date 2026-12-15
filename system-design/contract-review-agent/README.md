@@ -39,11 +39,11 @@ Below the line: negotiating with the counterparty, drafting contracts from scrat
 
 ### Entities
 
-- **clause** (relational DB): contract_id, version, clause_id, section number, heading, text, start/end offsets in the extracted text, text hash, embedding
-- **rule**: rule_id, playbook_version, instruction, keywords, standard wording, fallback wordings with variables (e.g. {months} ≤ 12), severity
-- **review**: review_id, contract version, playbook_version, model and prompt version, state; **rule_task**: review_id, rule_id, state, lease, attempts
+- **clause** (relational DB): contract_id, version, clause_id, section number, heading, text, start/end offsets in the extracted text, embedding
+- **rule**: rule_id, playbook_version, instruction, keywords, standard wording, fallback wordings with variables (e.g. {months} ≤ 12)
+- **review**: review_id, contract version, playbook_version, model and prompt version, state
 - **finding**: review_id, rule_id, verdict, explanation, citations [(clause_id, start, end)]
-- **edit**: edit_id, finding_id, clause_id, start, end, old_text hash, new_text, source (fallback id or drafted), state (proposed / accepted / rejected / modified / stale), reason, decided_by, decided_at, confirmed_by (second lawyer, for a wrong-verdict reject)
+- **edit**: edit_id, finding_id, clause_id, start, end, old_text hash, new_text, source (fallback id or drafted), state (proposed / accepted / rejected / modified / stale), reason, confirmed_by (second lawyer, for a wrong-verdict reject)
 - **audit_event** (append-only table in the same DB): who or which model version did what, with input and output hashes
 
 ## Part 2 · Design, step by step
@@ -86,7 +86,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Chunk by structure, not by size:** parsing follows section numbers and headings (1, 1.1, (a)), so a chunk is one clause, \~130 tokens on average, with its id and offsets, plus a map back to paragraphs in the original file for export. A long clause is split at sub-clauses; a contract with no numbering falls back to paragraphs
 - **Retrieve per rule:** candidates are the union of keyword hits and the top 8 clauses by embedding similarity; 150 vectors fit in memory, so there is no vector database. Definitions of capitalized terms they use and sections they cross-reference are added, capped at \~2k tokens
-- **One leased call per rule:** instructions + the rule with its fallbacks + candidates ≈ 3.5k input tokens, about this one rule only. The 50 tasks are rule_task rows that workers lease, so a crash or timeout redoes one rule; a finding is written in the same transaction that marks the task done, only if the worker still holds the lease, so a late duplicate is dropped. The gateway holds per-firm token quotas, so one firm's 2,000-contract upload can't starve others
+- **One leased call per rule:** instructions + the rule with its fallbacks + candidates ≈ 3.5k input tokens, about this one rule only. The 50 tasks are rule_task rows (review_id, rule_id, state, lease, attempts) that workers lease, so a crash or timeout redoes one rule; a finding is written in the same transaction that marks the task done, only if the worker still holds the lease, so a late duplicate is dropped. The gateway holds per-firm token quotas, so one firm's 2,000-contract upload can't starve others
 - **Recall check for "missing":** a rule that wants a clause the candidates don't contain gets one more call: the whole contract on the small model, asking only "which clause ids are about this?". If it names any, the rule runs again with them (\~3 rules per contract)
 
 **Size:** per contract: 50 × 3.5k = 175k input tokens ≈ $0.53, 50 × 300 output tokens = 15k ≈ $0.23, missing checks 3 × 20k on the small model ≈ $0.02, their \~3 re-runs ≈ $0.05, so ≈ $0.80, flat as contracts grow. The whole contract per rule is 50 × 21.5k ≈ 1.08M tokens; with a prompt cache about $0.8 at 30 pages but \~$2.3 at 150 pages, and 6× the input tokens/s against rate limits. Peak 2 contracts/s × 50 = 100 calls/s; at \~12 s each ≈ 1,200 calls in flight. Latency: first findings in \~20 s, all in \~50 s, inside the 2 min p95

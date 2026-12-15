@@ -35,7 +35,7 @@ Out of scope: chat, spectating, tournaments, anti-cheat, game analysis, friends 
 - POST /matchmaking {time_control} → ticket_id (join the queue; joining again returns the same ticket)
 - GET /matchmaking/{ticket_id} (long-poll) → game_id, color, game_token, server (the game server's address) when matched
 - WebSocket wss://{server}/games/{id}/live, game_token in the first message (play in real time):
-  - client → server: join {last_ply} · move {ply, uci e.g. "e2e4"} · resign · offer_draw / answer_draw · claim_win · pong
+  - client → server: join {last_ply} · move {ply, uci e.g. "e2e4"} · resign · claim_win · pong
   - server → client: ack {ply} · move {ply, uci, white_ms, black_ms} · moves since last_ply (on join) · game_over {result, reason} · ping
 - GET /leaderboard?time_control=&cursor= → top players, next_cursor
 - GET /leaderboard/me?time_control= → my rating, my rank, players around me
@@ -50,7 +50,7 @@ Auth: user session for HTTP; the WebSocket uses the short-lived game_token
 
 **Core**
 
-- **player**: player_id PK, username, region, created_at
+- **player**: player_id PK, username, region
 - **rating**: (player_id, time_control) PK, rating, deviation (Glicko-2), games_played, updated_at
 - **game**: game_id PK, white_id FK, black_id FK, time_control, status (active / finished / aborted), result, owner_epoch, started_at, ended_at, ended_hour (GSI key, DD4) (from DD3: a header item next to its moves)
 - **move**: (game_id, ply) PK, uci, white_ms_left, black_ms_left, server_ts

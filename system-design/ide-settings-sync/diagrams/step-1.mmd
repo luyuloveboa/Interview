@@ -1,5 +1,5 @@
 flowchart LR
-ED[Editors: cached raw layers, local resolver] -- "edits, pull changes after vector" --> API[Settings API: raw layers, roles, explain]
+ED[Editors: cached raw layers, local resolver] -- "edits, pull changes after vector" --> API[Settings API: raw layers, roles]
 AD[Team admin console] -- "edit enforced or default layer" --> API
 API -- "one txn per scope: rows, seq, log" --> PG[(Postgres: layers, seq per scope, change log)]
 DIR[Org directory: SSO provisioning] -- "join, leave, role events" --> API

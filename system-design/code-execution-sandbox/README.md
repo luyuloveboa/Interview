@@ -31,7 +31,6 @@ Below the line: GPUs, GUI or browser sandboxes, persistent workspaces beyond a d
 
 - POST /sessions {image: "python-3.12", size: small | medium | large, egress?: false} → session_id
 - POST /sessions/{id}/exec {exec_id, code | command, timeout_s} → {stdout, stderr, exit_code, duration} (streamed for long runs); a repeated exec_id returns the first result or its status, never runs twice ("session lost" if its VM died)
-- GET /sessions/{id}/executions/{exec_id} → status and result (after a dropped connection)
 - PUT / GET /sessions/{id}/files/{path} (upload inputs, fetch outputs) · DELETE /sessions/{id}
 
 **Below the line**
@@ -45,12 +44,11 @@ Auth: API key or the agent platform's service token; each session belongs to one
 **Core**
 
 - **session**: session_id PK, tenant_id, image, size class (vCPU, memory, disk), egress on/off, host_id, vm_id, state (starting / ready / gone; busy, idle and last use are tracked by the host agent, so no write per exec, DD3)
-- **execution**: (session_id, exec_id) (exec_id from the client), code hash, status (running / done / failed), exit_code, stdout / stderr (capped, large output to S3), started_at, finished_at; kept by the guest agent inside the session's VM for the session's life (DD3)
 
 **Used by the deep dives**
 
-- **image** (DD2): image_id, size class, root filesystem + memory snapshot location, version
-- **host** (DD3): host_id, zone, free vCPU and memory, warm VMs per image, last heartbeat
+- **execution** (DD3): (session_id, exec_id) (exec_id from the client), status (running / done / failed), exit_code, stdout / stderr (capped, large output to S3); kept by the guest agent inside the session's VM for the session's life, not in a database
+- **host** (DD3): host_id, free vCPU and memory, warm VMs per image, last heartbeat
 - **tenant quota** (DD3): max concurrent sessions, CPU-seconds used today, egress allowed
 
 ## Part 2 · Design, step by step
@@ -139,7 +137,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Placement and quotas:** on create, the API checks the tenant's max concurrent sessions, then picks two random hosts with a warm VM of that key (from heartbeats) and takes the less loaded; the agent claims a VM atomically (fails → another pair). Agents add CPU-seconds to the tenant's row every \~10 s against a daily limit; new or free tenants get small limits and no egress
 - **Routing:** session_id → (host, vm) never changes, so API servers cache it
-- **Idempotent exec:** the guest agent in the session's VM keeps exec_id → status and result for the session's life. A repeated exec_id returns the first result, or the status while it still runs, and never runs again; GET executions goes to the same VM. The session's state lives only in that VM anyway, so if the VM or host is lost, the session and its exec records go together and the client gets "session lost": no second copy to keep in sync and no database write per exec
+- **Idempotent exec:** the guest agent in the session's VM keeps exec_id → status and result for the session's life. A repeated exec_id returns the first result, or the status while it still runs, and never runs again, so after a dropped connection the client just re-sends the same exec_id. The session's state lives only in that VM anyway, so if the VM or host is lost, the session and its exec records go together and the client gets "session lost": no second copy to keep in sync and no database write per exec
 - **Lifetime:** one exec at a time per session (next queued, or 409); idle \~10 min → destroyed and marked gone; 24 h cap; the host agent enforces all three locally
 
 **Size:** CPU 5k execs/s × \~2 s ≈ 10k vCPUs ≈ \~100 hosts of 96 cores; memory 100k sessions × \~0.5–1 GB ≈ 50–100 TB ≈ \~200 hosts of 512 GB. Postgres sees only session creates (\~300/s), state changes and quota updates (200 hosts every 10 s = 20/s): one primary + sync standby

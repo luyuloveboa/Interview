@@ -45,14 +45,12 @@ Auth: tenant API keys; every model id is checked against its owner on every call
 
 **Core**
 
-- **dataset**: file_id, tenant_id, S3 key (encrypted), rows, tokens, validation report
-- **job**: job_id, tenant_id, base_model, hyperparameters, status (validating / queued / running / succeeded / failed / cancelled), progress, latest checkpoint
+- **dataset**: file_id, tenant_id, S3 key (encrypted), rows, tokens
+- **job**: job_id, tenant_id, base_model, hyperparameters, status (validating / queued / running / succeeded / failed / cancelled), error (row-level validation errors, DD4), progress, latest checkpoint
 - **adapter**: adapter_id (= model id), tenant_id, base_model + exact base version (an adapter only fits the weights it was trained on), rank, S3 key, size (\~50–80 MB for an 8B base at rank 16; all linear layers ≈ 80 MB; \~300 MB for 70B), deployed?
 
 **Used by the deep dives**
 
-- **adapter pages** (DD1): pages of the replica's GPU memory pool holding one adapter, shared with the KV cache
-- **placement** (DD2): adapter_id → its 2 replicas on the hash ring (computed, not stored)
 - **checkpoint** (DD3): adapter weights + optimizer state (fp32 Adam moments) at step n, in S3
 - **tenant key** (DD4): the KMS key that encrypts that tenant's datasets and adapters
 

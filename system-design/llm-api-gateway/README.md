@@ -43,7 +43,7 @@ Auth: API key (only its hash is stored); the usage API uses the console login
 **Core**
 
 - **api_key**: key_hash PK, org_id, project_id, status (active / revoked), limits {rpm, tpm, monthly_budget}
-- **usage_event** (`started`, `usage`): (request_id, type, attempt) key, key_hash, org_id, model, prompt_tokens, output_tokens, cost, started_at, finished_at
+- **usage_event** (`started`, `usage`): (request_id, type, attempt) key, key_hash, org_id, model, prompt_tokens, output_tokens, cost
 - **usage_rollup**: (org_id, key_hash, model, minute) → tokens, cost, requests
 
 **Used by the deep dives**

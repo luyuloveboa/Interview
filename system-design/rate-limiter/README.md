@@ -43,11 +43,10 @@ Auth: clients send an API key or a user token; the IP comes from our load balanc
 **Core**
 
 - **rule**: rule_id PK, scope (client type: user / IP / API key; endpoint or all; tier), limit, window, burst, fail_mode (open / closed), overrides per client key (limit), version
-- **client key**: built per rule from its client type: user:123, ip:1.2.3.4, key:abc. One request can match several rules (per user, per IP, per endpoint), each with its own counter
 
 **Used by the deep dives**
 
-- **bucket** (Redis): key = {client key}:rule_id, braces = Redis hash tag → tokens, last_refill; expires when idle
+- **bucket** (Redis): key = {client key}:rule_id, braces = Redis hash tag → tokens, last_refill; expires when idle. The client key is built per rule from its client type (user:123, ip:1.2.3.4, key:abc); one request can match several rules (per user, per IP, per endpoint), each with its own bucket
 - **rule set** (Redis, DD4): rules:v{n} = the whole rule set as one blob; rules:current = n
 
 ## Part 2 · Design, step by step

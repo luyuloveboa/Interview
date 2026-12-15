@@ -32,16 +32,17 @@ Below the line: AI answers over the results (see RAG Document Q&A), typeahead (s
 ### API
 
 - GET /search?q=&apps=&page_token= → [{item_id, app, title, snippet, url, updated_at}]
-- POST /connections {app, oauth_code} (tenant admin) → connection_id · DELETE /connections/{id}
-- GET /connections/{id}/status → last synced, backlog
+- POST /connections {app, oauth_code} (tenant admin) → connection_id
 - POST /webhooks/{app}/{connection_id} (called by source apps)
+
+Below the line: GET /connections/{id}/status (last synced, backlog), DELETE /connections/{id}
 
 Auth: SSO → (tenant_id, user_id); the tenant comes from the token, never from the request
 
 ### Entities
 
-- **connection** (relational DB): (tenant_id, app) → credentials ref, delta cursors, status, last_synced_at
-- **item** (relational DB, sharded by tenant_id): (tenant_id, item_id) PK, app, source_id, container_id, title, url, source_version, content_hash, own principals, deleted; text, chunks and vectors in an object-store blob
+- **connection** (relational DB): connection_id, (tenant_id, app) unique → credentials ref, delta cursors, status, last_synced_at
+- **item** (relational DB, sharded by tenant_id): (tenant_id, item_id) PK (item_id = app + the source's own id), app, container_id, title, url, source_version, content_hash, own principals, deleted; text, chunks and vectors in an object-store blob
 - **container**: (tenant_id, container_id) → principals, parent_id (folder, channel, project, mailbox)
 - **principal** (relational DB, beside items): (tenant_id, user_id) → app identities, groups and channels the user belongs to
 - **chunk** (search index): chunk_id = item_id#n, tenant_id, text (\~200 tokens), embedding (384 dims, 8-bit), allow (flattened principals), source_version, acl_version, updated_at
@@ -114,7 +115,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** largest tenant, worst case all in one app: 10M changes/day ≈ 6.9k/min; 10% are doc edits ≈ 690/min, \~300/min after the 1-min debounce (assumed) → 300 body fetches; the other \~6.2k/min come in delta pages of 100 ≈ 62 calls (assumed: chat, ticket and email deltas return content inline) → \~360 calls/min, under our 800/min. At the 3× peak that is \~1.1k/min: lane 3 pauses and the per-doc debounce widens until lane 2 fits; spread over 4 apps it fits as is. Embedding at peak: \~10k chunks/s × 200 tokens = 2M tokens/s ≈ 20 GPUs (small model, assumed). Latency: webhook \~1 s + delta pull \~2 s + embed \~2 s + visible in index \~30 s (DD3) ≈ 35 s; poll-only apps add up to 2 min
 
-**When things fail:** source down or throttling → backoff, items stay at their last version and the status page shows "last synced"; credentials revoked → connection paused and admin alerted; if a source can't be synced for 24 h its results are hidden, since we can no longer see its revocations
+**When things fail:** source down or throttling → backoff, items stay at their last version and the connection's last_synced_at stops advancing; credentials revoked → connection paused and admin alerted; if a source can't be synced for 24 h its results are hidden, since we can no longer see its revocations
 
 **Trade-off:** I chose webhooks as hints plus a 2-minute cursor poll, because webhooks give \~1 min freshness and polling makes lost or missing webhooks harmless. Webhooks alone are cheaper but silently drift; polling alone gives only 2-min freshness; I'd slow polling to 15 min for apps whose webhooks prove reliable, to cut \~2k mostly empty polls/min.
 

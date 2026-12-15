@@ -48,7 +48,7 @@ Limits: key ≤ 256 B, value ≤ 1 MB; binary RPC (gRPC) from a client library; 
 
 - **record**: key → value, version (the Raft log index of its last write), tombstone flag for deletes
 - **shard**: shard_id, hash range [start, end), replicas (node, AZ), leader hint, epoch
-- **node**: node_id, AZ, last heartbeat, status (up / suspect / down)
+- **node**: node_id, AZ, status (up / down, set from heartbeats in DD4)
 
 **Used by the deep dives**
 

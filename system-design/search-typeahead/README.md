@@ -48,7 +48,6 @@ Auth: none for suggestions (public); results never include anything tied to one 
 **Core**
 
 - **query**: query_id, normalized text, locale, score (decayed count of distinct searchers)
-- **suggestion list**: (locale, prefix) → the \~12 highest-scoring queries that start with it (10 shown)
 
 **Used by the deep dives**
 

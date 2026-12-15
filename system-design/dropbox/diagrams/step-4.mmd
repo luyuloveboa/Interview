@@ -1,6 +1,6 @@
 flowchart LR
 CL[Client: uploads changed chunks, cursor per namespace] -- "metadata, shares, GET /changes" --> GW[API gateway: auth, rate limit]
-GW -- "upload-urls, download-urls, changes" --> FS[File service: membership check, share task, outbox relay]
+GW -- "upload-urls, download URLs, changes" --> FS[File service: membership check, share task, outbox relay]
 FS -- "copy rows, flip location, relay outbox" --> DB[(Metadata DB: members both ways, change log)]
 FS -- "signed URLs after membership check" --> CL
 CL -- "chunks" --> ED[Edge network: CloudFront, S3 accel]

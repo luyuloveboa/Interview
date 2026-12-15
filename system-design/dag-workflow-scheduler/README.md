@@ -34,14 +34,14 @@ Out of scope: what task code does in external systems (we hand each task a stabl
 
 **Core**
 
-- POST /workflows {tasks (task_type, params, max_attempts, lease_secs), edges, overlap_policy, catchup, max_queued} → {workflow_id, version}; every save is a new immutable version
+- POST /workflows {tasks (task_type, params, max_attempts, lease_secs), edges, overlap_policy (skip, or queue up to max_queued), catchup} → {workflow_id, version}; every save is a new immutable version
 - POST /workflows/{id}/schedules {spec: cron, fixed interval or one-off; tz} → {schedule_id}
 - POST /runs/{id}/cancel · POST /workflows/{id}/backfill {from, to} (DD3)
 - Workers (SQL against Postgres, DD2): claim(task_type, free_slots) → tasks with attempt_no; heartbeat(tasks, attempt_no) → which leases still count; complete / fail(task, attempt_no, permanent?)
 
 **Below the line**
 
-- Run history and status pages; metrics: schedule lag, ready-queue depth per task type, lease expiries a minute, and dead tuples on `task_runs`
+- Run history, status pages and metrics
 
 Every run and task id carries `run_day` (the run's scheduled UTC day), so each lookup hits one partition (DD2)
 
@@ -51,15 +51,15 @@ All in one Postgres; the SQL in the deep dives leaves `run_day` out for readabil
 
 **Core**
 
-- **workflow**: `workflows(id, tenant, current_version, overlap_policy, catchup, max_queued)`
+- **workflow**: `workflows(id, tenant, current_version, overlap_policy, max_queued, catchup)`, where `max_queued` only applies to the queue policy
 - **task definition**: `task_defs(workflow_id, version, task_id, task_type, params, max_attempts, lease_secs)` and `task_edges(workflow_id, version, parent, child)`: immutable once a version is saved
 - **schedule**: `schedules(id, workflow_id, spec, tz, next_fire_at)`, indexed on `next_fire_at`
 - **run**: `runs(run_day, id, workflow_id, scheduled_for, version, state, priority, is_backfill, unfinished_tasks)` with key `(run_day, id)` and a unique key on the occurrence (DD1)
-- **task run**: `task_runs(run_day, run_id, task_id, task_type, priority, state, remaining_deps, attempt_no, max_attempts, lease_secs, lease_owner, lease_until, ready_at)`; type, priority and lease length are copied in so a claim reads one table
+- **task run**: `task_runs(run_day, run_id, task_id, task_type, state, remaining_deps, attempt_no, max_attempts, lease_owner, lease_until, ready_at)`
 
 **Used by the deep dives**
 
-- **lease** (DD2): partial indexes `(task_type, priority, ready_at) WHERE state = 'READY'` for claims and `(lease_until) WHERE state = 'LEASED'` for the reaper
+- **lease** (DD2): `priority` and `lease_secs` copied onto `task_runs` so a claim reads one table; partial indexes `(task_type, priority, ready_at) WHERE state = 'READY'` for claims and `(lease_until) WHERE state = 'LEASED'` for the reaper
 - **queued runs** (DD3): partial index on `runs WHERE state = 'QUEUED'` for promotion and the sweeper
 - **counters** (DD3): `remaining_deps` (unfinished parents) and `unfinished_tasks` (unfinished tasks)
 
@@ -135,7 +135,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Retries:** a failure is one conditional update: back to `READY` with `ready_at = now() + min(base x 2^attempt, cap)` plus jitter, or `FAILED` after `max_attempts` or on a permanent error (DD3 handles descendants)
 - **Reaper:** inside each scheduler instance. It finds expired leases through the `lease_until` partial index and applies the failure rule `WHERE state = 'LEASED' AND attempt_no = :seen AND lease_until < now()`, so a completion or heartbeat that lands first wins and two reapers never act twice
 - **Seconds and hours together:** worker pools per task type, each with its own lease length and concurrency, so 10-hour jobs never take quick tasks' slots; long tasks checkpoint so a retry resumes
-- **What breaks first:** dead rows, not locks: every state change is a new row version. Aggressive autovacuum, daily partitions by `run_day` and no long transactions keep it healthy
+- **What breaks first:** dead rows, not locks: every state change is a new row version. Aggressive autovacuum, daily partitions by `run_day` and no long transactions keep it healthy; we alert on dead tuples on `task_runs`
 
 **Size:** the :00 burst adds 20k runs × 10 = 200k tasks; finishing over about a minute, claims and completions peak at about 3k a second (vs 230 average). Peak at :00: about 22k inserted rows, 3k claims, 3k completions, 6k counter decrements and up to 5k heartbeat rows a second, roughly 35–40k row writes a second for ten seconds (5–10k otherwise). Batching keeps transactions far fewer; one strong primary on NVMe handles it
 

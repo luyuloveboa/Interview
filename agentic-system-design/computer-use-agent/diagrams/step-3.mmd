@@ -1,6 +1,6 @@
 flowchart LR
 U[User app: task, live progress] -- "POST /sessions, approve, take over" --> API[API servers: create session, stream events, live view relay]
-API -- "insert session: queued" --> DB[(Sessions DB: sessions, step log, confirmations)]
+API -- "insert session: queued" --> DB[(Sessions DB: sessions, step log with decisions)]
 API -- "takeover: user input over WebRTC" --> VM[Session VM: masks secret fields, holds non-GET requests]
 W[Agent workers: action gate, last 3 screens, stuck + budget] -- "SKIP LOCKED claim, steps, decision + form hash" --> DB
 W -- "submit, pay, delete: ask user" --> API

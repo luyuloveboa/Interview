@@ -32,7 +32,7 @@ Out of scope: cancelling or rescheduling jobs
 
 - POST /jobs {task_id, schedule: {type: now | at | cron, value, timezone}, params} + Idempotency-Key → job_id
 - GET /jobs/{id} → the job, its next run and recent executions (status, attempts, last error)
-- GET /jobs?status=&from=&to=&cursor= → the user's executions (50 GSI shards read in parallel, merged by scheduled_time; the cursor holds the last key per shard)
+- GET /jobs?status=&from=&to=&cursor= → the user's executions
 
 **Below the line**
 
@@ -44,10 +44,10 @@ Auth: user session; tasks are registered ahead of time by developers
 
 **Core** (in DynamoDB from DD1, each a separate table)
 
-- **task**: task_id PK, name, handler (code loaded by a worker pool), timeout, max_attempts
+- **task**: task_id PK, handler (code loaded by a worker pool), timeout, max_attempts
 - **job**: job_id PK, user_id, task_id, schedule (a time or a cron expression + time zone), params, created_at
 - **idempotency**: (user_id, Idempotency-Key) PK → job_id, expires after \~24 h
-- **execution** (one run of a job): key (hour bucket, scheduled_time#execution_id), the hour becoming hour#shard in DD4; execution_id = hash(job_id, scheduled_time), job_id, user_id, scheduled_time, status (pending / queued / running / succeeded / failed), attempt, next_attempt_at, last_error, started_at, finished_at
+- **execution** (one run of a job): execution_id = hash(job_id, scheduled_time), job_id, user_id, scheduled_time, status (pending / queued / running / succeeded / failed), attempt, next_attempt_at, last_error, started_at, finished_at
 
 **Used by the deep dives**
 
@@ -94,7 +94,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Creating a job is one TransactWriteItems: idempotency item (put if absent), job, first execution; a retry returns the same job_id
 - Recurring: the next execution (cron in the job's time zone, DST included, plus the job's fixed jitter, DD4) is inserted with an idempotent put before the current one is sent
 - Executions are keyed PK = hour bucket, SK = scheduled_time#execution_id, so "due in the next 5 minutes" is a range read on one or two partitions
-- GSIs (project status): (user_id#n, scheduled_time) for "my jobs", n = hash(execution_id) mod 50, so a tenant's :00 burst (\~100k inserts + \~300k status writes) spans 50 keys at \~200 writes/s each, under the \~1k WCU/s per-key cap; the API reads all 50 in parallel and merges. (job_id, scheduled_time) for one job's runs; a sparse GSI of unfinished runs
+- GSIs (project status): (user_id#n, scheduled_time) for "my jobs", n = hash(execution_id) mod 50, so a tenant's :00 burst (\~100k inserts + \~300k status writes) spans 50 keys at \~200 writes/s each, under the \~1k WCU/s per-key cap; the API reads all 50 in parallel and merges by scheduled_time, with a cursor that holds the last key per shard. (job_id, scheduled_time) for one job's runs; a sparse GSI of unfinished runs
 - Status changes are conditional writes (only from the expected status); SQS messages carry the full key and the attempt. TTL \~30 days after a run finishes
 
 **When things fail:** a crash at any point leaves the next run already inserted; a run not yet sent stays pending for the next pass

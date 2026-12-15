@@ -33,7 +33,7 @@ Out of scope: logs and traces, anomaly detection, deploying agents, billing
 
 **Core**
 
-- POST /v1/metrics (batched, compressed) [{name, type, labels {service, host, …}, timestamp, value}] → 202 once Kafka has stored the batch; points with bad timestamps and series over the tenant's new-series rate are listed as refused in the response; 429 when the tenant is over its point rate. Series over the tenant's active-series limit are dropped later by the TSDB and counted in a refused-series metric (agents push)
+- POST /v1/metrics (batched, compressed) [{name, type, labels {service, host, …}, timestamp, value}] → 202 once Kafka has stored the batch, listing any refused points (DD1); 429 when the tenant is over its point rate (agents push)
 - GET /v1/query?q=&start=&end=&step= → series [{labels, points}], e.g. p99 latency by region: histogram_quantile(0.99, sum by (region, le) (rate(latency_bucket[5m])))
 - POST /v1/alerts {name, query, condition "> 500", for "5m", severity, channel_ids} → alert_id
 - POST /v1/channels {type: email | slack | pagerduty, target} → channel_id
@@ -51,7 +51,7 @@ Auth: API keys for agents; user session for the UI
 - **series**: series_id PK (hash of metric name + sorted labels), name, type (counter / gauge / histogram), labels
 - **point**: (series_id, timestamp) → value, stored compressed in TSDB chunks
 - **alert_rule**: rule_id PK, owner_id FK, query, condition, for_duration, severity, channel_ids
-- **alert_state**: (rule_id, label set) PK, state (ok / pending / firing / resolved / no_data), pending_since, last_change, claimed_at, notified_at (NULL = notification still to send), notified_event (episode + event last sent); **evaluator shard**: lease epoch, evaluated-through window end
+- **alert_state**: (rule_id, label set) PK, state (ok / pending / firing / resolved / no_data), pending_since
 - **channel**: channel_id PK, type, target
 
 **Used by the deep dives**
@@ -59,6 +59,8 @@ Auth: API keys for agents; user session for the UI
 - **label index** (in the TSDB): label=value → series_ids
 - **rollup**: (series_id, resolution 5 min / 1 h, bucket_start) → min, max, sum, count, last, increase (counters and histogram buckets)
 - **silence**: silence_id PK, matchers, until, created_by
+- **alert_state outbox fields** (DD4): last_change, claimed_at, notified_at (NULL = notification still to send), notified_event (episode + event last sent)
+- **evaluator shard** (DD4): lease epoch, evaluated-through window end
 
 ## Part 2 · Design, step by step
 

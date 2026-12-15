@@ -50,11 +50,10 @@ Auth: company admins, as the app already does
 **Core**
 
 - **employee** (existing row): name, title, department, manager, salary; becomes a cache of history for today (DD1)
-- **employee_history** (existing table, reused): one row per field change: field, new_value, effective_date, status (PENDING / APPLIED / CANCELLED / FAILED), created_by, created_at, cancelled_by, cancelled_at; DDL in DD1
+- **employee_history** (existing table, reused): one row per field change: field, new_value, effective_date, revision (a server sequence taken after locking the employee row, never a client clock; DD1), status (PENDING / APPLIED / CANCELLED / FAILED), created_by, created_at, cancelled_by, cancelled_at; DDL in DD1
 
 **Used by the deep dives**
 
-- **revision** (DD1): a server sequence, taken after locking the employee row; never a client clock
 - **outbox row** (DD2): one per applied change, keyed by the change id, written in the change's transaction
 
 ## Part 2 · Design, step by step

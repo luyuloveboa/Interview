@@ -35,14 +35,14 @@ Below the line: training the ranking model, full-text search, breaking-news push
 - GET /topics/{topic_id}?region=&lang=&cursor= → same shape, not personalized
 - GET /stories/{story_id} → all coverage, grouped by publisher
 - POST /me/topics {topic_id, follow / unfollow} · POST /me/feedback {story_id, click / hide / less_like_this}
-- Publishers: POST /publisher/articles {url, title, published_at, ...} with an API key → 202 (push); register feed URLs or opt out in a publisher console
+- Publishers: POST /publisher/articles {url, title, published_at, ...} with an API key → 202 (push); opt out in a publisher console
 
 ### Entities
 
-- **source** (Postgres): source_id, publisher_id, kind (feed / api / page), url, host, interval, next_poll_at, lease_seq, etag, last_modified, last_item_at, error_count, status
-- **publisher** (Postgres): publisher_id, domains, authority (0–1), opt_out
-- **article** (key-value store): article_id = first 16 bytes of SHA-256(normalized URL), url, publisher_id, title, summary, image_url, published_at, language, topics, entities, content_hash, simhash, embedding (256 × fp16), dup_of, story_id; text in object storage
-- **story** (same store): story_id = article_id of its first article, language, regions (from publisher countries and place entities), lead_article_id, topics, first_seen, updated_at; **story_member** rows (story_id, article_id)
+- **source** (Postgres): source_id, publisher_id, kind (feed / api / page), url, host, interval, next_poll_at, lease_seq, etag, last_modified, status
+- **publisher** (Postgres): publisher_id, country, authority (0–1), opt_out
+- **article** (key-value store): article_id = first 16 bytes of SHA-256(normalized URL), url, publisher_id, title, summary, image_url, published_at, language, topics, entities, simhash, embedding (256 × fp16), dup_of, story_id; text in object storage
+- **story** (same store): story_id = article_id of its first article, language, regions (from publisher countries and place entities), lead_article_id, topics, updated_at; **story_member** rows (story_id, article_id)
 - **topic list** (Redis): toplist:{lang, region, topic}:{version} → top 500 entries (story_id, score, lead publisher_id), by score; pointer :current → version
 - **feed snapshot** (Redis, TTL 30 min): snap:{user_id}:{snap_id} → 200 story ids
 - **user_state** (key-value store): user_id, region, language, followed topics, topic weights, last 500 clicked or hidden story ids
@@ -108,7 +108,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** one clusterer per language reads articles in Kafka order; it drops copies by SimHash, then joins the article to a story by its nearest neighbours; it is the only writer of story membership, with its state in memory, snapshotted
 
-- **Copies:** content_hash catches exact copies. SimHash is 64 bits over word 3-grams, and copies differ in ≤ 3 bits. Split into 4 bands of 16 bits, at least one band then matches exactly, so we look up 4 buckets and check the full distance. A copy gets dup_of = the earliest article and joins its story ("also in N sources")
+- **Copies:** SimHash is 64 bits over word 3-grams; exact copies match fully and edited copies differ in ≤ 3 bits. Split into 4 bands of 16 bits, at least one band then matches exactly, so we look up 4 buckets and check the full distance. A copy gets dup_of = the earliest article and joins its story ("also in N sources")
 - **Stories:** for a non-copy, find the 10 nearest articles by embedding among the last 72 h of the language (in-memory graph indexes, one per 6 h). Join the story most neighbours above cosine 0.80 belong to if it shares a named entity and was updated in the last 48 h; else start a story with story_id = this article_id. The lead article is the member with the highest publisher authority
 - **One writer, replayable:** one consumer decides everything for a language, in order, with no locks. It upserts article.story_id, then a story_member row. Its state (SimHash bands, kNN indexes, article → story table) is snapshotted every 10 min to object storage with the Kafka offset; a new owner loads it and replays from that offset. Before deciding, it reads the article row: one that already has a story_id (the dead owner's write) keeps it, re-upserts its member row and is loaded into state, so a replay never moves an article or adds it to a second story
 

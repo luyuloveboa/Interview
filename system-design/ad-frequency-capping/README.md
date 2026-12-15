@@ -33,13 +33,12 @@ Below the line: targeting, auction and pacing, budgets, billing and reporting (s
 - POST /ad-decisions {viewer_id, device, content_id, break: slots and durations} → ads [{creative url, beacon url with signed token}] (internal, from the player or our ad stitcher)
 - GET /beacons/impression?t={signed token} → 204 (the player sends it when the ad starts)
 - PUT /cap-rules/{level}/{entity_id} [{max, window}] → saved; live within a minute
-- GET /viewers/{viewer_id}/counts (support and debugging)
 
 ### Entities
 
-- **Ad order** (SQL DB): advertiser (category_id) → campaign → line item (targeting, price, flight dates) → creative (video, duration)
+- **Ad order** (SQL DB): advertiser (category_id) → campaign → line item (targeting, flight dates) → creative (video, duration)
 - **cap_rule** (SQL DB): rule_id, level (line_item / campaign / advertiser / category), entity_id, max, window (calendar day, or rolling N days)
-- **Impression event:** impression_id, viewer_id, line_item_id, campaign_id, advertiser_id, category_id, local_day, played_at
+- **Impression event:** impression_id, viewer_id, line_item_id, campaign_id, advertiser_id, category_id, local_day
 - **Viewer record** (counter store): viewer_id → for each key (level, entity_id), counts per local day for the last 30 days
 
 ## Part 2 · Design, step by step
@@ -130,7 +129,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the ad order tree is the source of truth in the SQL DB, but the ad server works from an in-memory snapshot in which every line item carries its four keys and the flattened list of cap rules from itself and all its parents; the one counter read starts at request start, in parallel with targeting, with a hard timeout
 
-- **Ad order model:** advertiser (category_id) → campaign (dates, budget) → line item (targeting, price, flight, status) → creatives. Caps live in cap_rule rows that point at any level; a category cap applies across every advertiser in that category
+- **Ad order model:** advertiser (category_id) → campaign (dates, budget) → line item (targeting, flight, status) → creatives. Caps live in cap_rule rows that point at any level; a category cap applies across every advertiser in that category
 - **Flatten:** the snapshot builder reads changed rows every 15 s and, for each active line item, writes {four keys, rules: [(key, max, window)]}; a line item under a campaign capped at 10 per 14 days and its own 3 per day carries both rules. Ad servers load the new version and swap it in atomically, so a request sees one consistent version; a new cap is live within \~1 min and uses counts already there, because counts are kept per key, not per rule
 - **Parallel read:** viewer_id is known at request start, so the read of the viewer record (\~1 ms typical, \~5 ms p99 in-region) runs while targeting picks the \~200 candidates (\~20 ms); by the time candidates are ready, the counts usually are too
 - **Evaluate:** for each candidate, sum the needed buckets and compare with each rule: \~200 candidates × \~4 rules = \~800 checks in memory, well under 1 ms

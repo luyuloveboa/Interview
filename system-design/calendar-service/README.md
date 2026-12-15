@@ -33,7 +33,7 @@ Below the line: calendar sharing and delegation, rooms, working hours, search, a
 
 ### API
 
-- POST /calendars/{id}/events {title, start, end, time_zone, location?, description?, rrule?, attendees, reminders?} → {event_id, version}
+- POST /calendars/{id}/events {title, start, end, time_zone, location?, rrule?, attendees, reminders?} → {event_id, version}
 - PATCH /events/{id} {changes, version, scope: this / following / all, original_start?} → {version} or 409 · DELETE /events/{id}?scope=&original_start=
 - PUT /events/{id}/rsvp {response, time_version, original_start?, seen_start?} → 200 or 409 (the time changed, look again)
 - GET /users/me/events?from=&to= → instances in the window with my RSVP
@@ -44,11 +44,15 @@ Below the line: calendar sharing and delegation, rooms, working hours, search, a
 All on Postgres; the key columns and indexes are in DD1.
 
 - **user**, **calendar** (owner, primary or not)
-- **event**: organizer's calendar, title, location, span (time range), time zone, rrule, busy, cancelled, version, time_version; origin_event_id and origin_version on a mirror of another org's event (DD3)
+- **event**: organizer's calendar, title, location, span (time range), time zone, rrule, busy (false = show as free), cancelled, version, time_version
 - **attendee**: (event, email), user_id if one of our users, rsvp, the time_version it answers, reminder offsets, a copy of the span
-- **occurrence**: one row per instance (a single event has one): original start, actual range, cancelled, modified, title override
+- **occurrence**: one row per instance (a single event has one): original start, actual range, cancelled, modified
 - **occurrence_rsvp**: an attendee's answer (by email) for one instance only
+
+Used by the deep dives (DD3):
+
 - **outbox**: (event_id, version, kind) rows written in the edit's transaction
+- **event mirror columns**: origin_event_id and origin_version on a mirror of another org's event
 
 ## Part 2 · Design, step by step
 

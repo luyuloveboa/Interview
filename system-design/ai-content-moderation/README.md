@@ -46,7 +46,7 @@ Auth: internal service credentials; reviewers by SSO with role-based access to s
 
 **Core**
 
-- **item**: item_id, author, type, text, media (+ perceptual hashes), surface, visibility (held / visible / limited / removed), reach so far, latest scores (kept by the Decision engine)
+- **item**: item_id, author, type, text, media (+ perceptual hashes), surface, visibility (held / visible / limited / removed), reach so far, reports so far (deduplicated by reporter), latest scores (kept by the Decision engine)
 - **policy**: policy_id, version, severity, thresholds per region and surface
 - **decision**: decision_id, item_id, policy@version, source (hash, model@version + score, reviewer), action, time
 
@@ -54,7 +54,6 @@ Auth: internal service credentials; reviewers by SSO with role-based access to s
 
 - **hash bank** (DD1, DD3): perceptual hashes (PDQ for images, TMK+PDQF for video) and text fingerprints of known violating content, one bank per policy, each with its action (block, or send to review)
 - **review task** (DD2): item, suspected policy, priority (expected harm), queue (language, policy, sensitivity), assignee
-- **report** (DD3): item_id, reporter, reason; deduplicated per item
 - **appeal** (DD3): decision_id, author's text, second reviewer, outcome
 
 ## Part 2 · Design, step by step

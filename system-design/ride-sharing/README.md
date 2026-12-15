@@ -45,7 +45,7 @@ Auth: OAuth tokens for riders and drivers; a driver's socket is authenticated wh
 
 **Core**
 
-- **ride** (Ride DB): ride_id PK, city, rider_id, driver_id, status, pickup, destination, quote (price, surge), offered_driver_id, offer_expires_at, lease_until, fare, created_at
+- **ride** (Ride DB): ride_id PK, city, rider_id, driver_id, status, pickup, destination, quote (price, surge), lease_until, fare, created_at
 - **driver** (Ride DB): driver_id PK, city, vehicle, current_ride_id (NULL when free), offered_ride_id, offer_until
 - **driver location**: driver_id → lat, lng, heading, status, ts (a Postgres row at first; Redis in DD1)
 
@@ -116,8 +116,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** Dispatch offers one driver at a time; Ride service makes every offer and accept a conditional UPDATE in Ride DB
 
-- Offer (same-city drivers only): UPDATE driver SET offered_ride_id = r, offer_until = now() + 10 s WHERE id = d AND current_ride_id IS NULL AND (offer_until IS NULL OR offer_until < now()), and in the same transaction UPDATE ride SET offered_driver_id = d, offer_expires_at = now() + 10 s WHERE status = matching AND previous offer expired; 0 rows → roll back, next driver
-- Accept: UPDATE ride SET status = accepted, driver_id = d WHERE id = r AND status = matching AND offered_driver_id = d AND offer_expires_at > now(), plus driver.current_ride_id = r, in one transaction: 1 row → confirmed, 0 → "offer expired"
+- Offer (same-city drivers only): UPDATE driver SET offered_ride_id = r, offer_until = now() + 10 s WHERE id = d AND current_ride_id IS NULL AND (offer_until IS NULL OR offer_until < now()); 0 rows → next driver. The offer lives only on the driver row
+- Accept, in one transaction: UPDATE ride SET status = accepted, driver_id = d WHERE id = r AND status = matching, and UPDATE driver SET current_ride_id = r WHERE id = d AND offered_ride_id = r AND offer_until > now(): both match → confirmed, either 0 rows → roll back, "offer expired"
 - Decline or 10 s timeout → next of the \~5 candidates; then re-query and continue; no accept in 2 min → no_driver, rider told
 - Rider cancel is the same kind of conditional UPDATE, so cancel and accept can't both win
 
@@ -127,7 +127,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose one offer at a time with conditional UPDATEs because the database picks the single winner, it's durable, and drivers aren't spammed. Offering 2–3 drivers at once with the same accept UPDATE is better when acceptance is low; I'd switch if median time to accept passed \~30 s.
 
-**In the interview:** "I offer one driver at a time, for 10 seconds, so drivers aren't spammed, and the database picks the winner. The offer is a conditional UPDATE on the driver row, only if they have no ride and no live offer, plus one on the ride row, in one transaction; zero rows means roll back and try the next driver. Accept sets the ride to accepted only if it's still matching, offered to this driver and not expired, and sets the driver's current ride in the same transaction: one row means confirmed, zero means 'offer expired'. Rider cancel is the same kind of update, so cancel and accept can't both win. If a Dispatch instance dies, another claims its rides when their 15-second lease expires. I'd offer two or three drivers at once if median time to accept passed 30 seconds. Here I'd do the math: 1k requests a second at peak, about two offers and one accept each, is 3k transactions a second plus 3k lease renewals, fine for Postgres."
+**In the interview:** "I offer one driver at a time, for 10 seconds, so drivers aren't spammed, and the database picks the winner. The offer is a conditional UPDATE on the driver row, only if they have no ride and no live offer; zero rows means try the next driver. Accept, in one transaction, sets the ride to accepted only if it's still matching, and sets the driver's current ride only if that driver's offer is for this ride and not expired: both rows mean confirmed, zero means 'offer expired'. Rider cancel is the same kind of update, so cancel and accept can't both win. If a Dispatch instance dies, another claims its rides when their 15-second lease expires. I'd offer two or three drivers at once if median time to accept passed 30 seconds. Here I'd do the math: 1k requests a second at peak, about two offers and one accept each, is 3k transactions a second plus 3k lease renewals, fine for Postgres."
 
 ### Step 3 · DD3 Peaks: surge per cell, batches, airport queues
 

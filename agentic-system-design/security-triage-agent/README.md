@@ -36,15 +36,16 @@ Below the line: writing the detection rules themselves, long-term anomaly baseli
 - GET /v1/cases?state=&severity= · GET /v1/cases/{case_id} → signals, verdict, summary, evidence, agent trajectory
 - POST /v1/cases/{case_id}:verdict {disposition, severity, note} (analyst label)
 - POST /v1/cases/{case_id}/actions {action, target} → pending · POST /v1/actions/{action_id}:approve | :reject
-- PUT /v1/tenants/{tenant_id}/suppressions {rule_id, match} (known benign, e.g. a scanner's IP)
 
 ### Entities
 
-- **event** (log, then log store): tenant_id, event_time, ingest_time, source_type, normalized fields (user, src_ip, dst_ip, host, action, outcome, process, command_line), raw
+- **event** (log, then log store): event_id, tenant_id, event_time, source_type, normalized fields (user, src_ip, dst_ip, host, action, outcome, process, command_line)
 - **signal** (cases DB): signal_id = hash(rule_id, tenant_id, entity, window_start) PK, rule_id, rule severity, entity, event ids, case_id
-- **case** (cases DB): case_id, tenant_id, entity_key, grouping_open, state (open / triaging / waiting_analyst / auto_closed / closed), priority, agent tier, lease (owner, epoch, expires_at), budget used, rerun flag, verdict (severity, disposition, confidence, summary, evidence ids)
+- **case** (cases DB): case_id, tenant_id, entity_key, state (open / triaging / waiting_analyst / auto_closed / closed), priority, lease (owner, epoch, expires_at), budget used, rerun flag, verdict (severity, disposition, confidence, summary, evidence ids)
 - **agent step** (cases DB): (case_id, run_epoch, seq) → tool, args, result (inline ≤ 8 KB, else object store handle), tokens
 - **action** (cases DB): action_id, case_id, type, target, state (proposed / approved / done / failed / rejected), approver; action_id doubles as the idempotency key
+
+DD2 adds grouping_open (for the one open case per entity) and the agent tier (small / big) to case.
 
 ## Part 2 · Design, step by step
 
@@ -108,7 +109,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** signals are grouped into cases in the cases DB, which is also the triage queue; triage workers run one budgeted agent loop per case, small model first
 
-- **Grouping:** a signal joins the open case for (tenant, entity_key) (partial unique index on grouping_open, cleared 24 h after the last signal), else opens one. A new rule or higher severity requeues a triaged case; a case mid-triage gets a rerun flag that its verdict write rechecks, so no signal is closed unseen. Tenant suppressions drop known-benign matches here
+- **Grouping:** a signal joins the open case for (tenant, entity_key) (partial unique index on grouping_open, cleared 24 h after the last signal), else opens one. A new rule or higher severity requeues a triaged case; a case mid-triage gets a rerun flag that its verdict write rechecks, so no signal is closed unseen
 - **Priority, cap and claim:** priority = rule severity × asset criticality × entity risk. Each tenant gets 50 triaged cases/day; high and critical rules skip the cap. A case still waiting after 15 min goes to analysts marked untriaged, never dropped. Workers claim with FOR UPDATE SKIP LOCKED and a fenced 60 s lease renewed every 20 s; one tenant may hold at most 10% of running slots
 - **Tools and budget:** search_logs (≤ 7 days, ≤ 50 rows), entity_profile (a query over the entity's last 30 days), related_signals, threat_intel (feeds ingested as a source), asset_info. Each step is appended to agent steps first, so a crash replays it. Small tier: 10 steps, 80k tokens; big tier: 25 steps, 400k tokens
 - **Verdict and tiers:** the run ends only through submit_verdict; code checks each evidence id came from a tool in this case, and the write is conditional on the lease epoch. Low confidence, suspicious or malicious escalates to the big model, which starts from the small model's steps; a big run out of budget writes needs_human

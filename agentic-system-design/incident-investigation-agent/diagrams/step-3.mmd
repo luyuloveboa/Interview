@@ -1,7 +1,7 @@
 flowchart LR
 AL[Alerting: fires alert webhooks] -- "alerts" --> IS[Incident service: groups alerts into incidents]
 IS -- "opened; closed with root cause" --> API[Investigation API: feedback, approve]
-API -- "insert, feedback, proposals" --> DB[(Jobs DB: runs, past incidents, proposals, feedback)]
+API -- "insert, feedback, proposals" --> DB[(Jobs DB: runs, past incidents, proposals, hypothesis feedback)]
 API -- "dependency graph" --> OB[Observability stores: metrics, logs, deploys, catalog]
 W[Workers x3: no write creds, results as data, replay gate job] -- "claim sev2+ first, evidence, past-incident rows" --> DB
 W -- "LLM calls" --> LLM[LLM gateway]

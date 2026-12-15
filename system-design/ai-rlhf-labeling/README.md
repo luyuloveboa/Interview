@@ -49,15 +49,14 @@ Auth: SSO for researchers and employees; vendor labelers via their own IdP, scop
 **Core**
 
 - **campaign**: campaign_id, prompt_set@version, models, task_type, rubric@version, requirements, overlap_rate, status
-- **task**: task_id, campaign_id, item_id (prompt hash), response ids, display order, labels_needed, open_slots, language, skill, priority, severity, sensitive category (DD4)
+- **task**: task_id, campaign_id, item_id (prompt hash), response ids, labels_needed, open_slots, language, skill, priority, severity, sensitive category (DD4), gold flag + expert_answer (DD2; gold tasks are their own pool, no open_slots)
 - **response** (DD3): response_id, prompt_id, model checkpoint hash, sampling settings + seed, system prompt version, text
-- **label** (append-only): label_id, task_id, labeler_id, values, rubric version, time_spent, created_at
+- **label** (append-only): label_id, task_id, labeler_id, values, display order (the shuffled order this labeler saw), rubric version, time_spent, created_at
 - **labeler**: labeler_id, languages, skills, clearance + opted-in categories, vendor, trust score per skill
 
 **Used by the deep dives**
 
 - **assignment** (DD1): (labeler_id, item_id) UNIQUE → task_id, lease_until, status
-- **gold item** (DD2): task with an expert answer, per skill and language; own pool, no open_slots
 - **dataset version** (DD3): name, v, parent, manifest path in S3, content hash, filter policy
 - **exposure** (DD4): (labeler_id, day) → sensitive tasks seen, per category
 

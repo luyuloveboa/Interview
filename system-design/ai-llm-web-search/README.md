@@ -44,8 +44,7 @@ Auth: internal only (mTLS from the assistant runtime), which passes the org's sa
 
 **Core**
 
-- **page** (cache): normalized URL → clean text (zstd), title, published_at, content_hash, ETag / Last-Modified, fetched_at, TTL class, status (ok / 404 / paywalled / blocked)
-- **source_id** = hash(normalized URL): the same page keeps the same id across calls
+- **page** (cache): normalized URL (source_id = its hash, so the same page keeps the same id across calls) → clean text (zstd), title, published_at, ETag / Last-Modified, fetched_at, TTL class, status (ok / 404 / paywalled / blocked)
 - **passage**: (source_id, start, end) char offsets into the page text; computed per call, not stored
 
 **Used by the deep dives**

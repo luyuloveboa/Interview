@@ -36,10 +36,9 @@ Below the line: rewards for top reviewers, photos, moderation and spam, search, 
 ### Entities
 
 - **review** (Postgres, sharded by restaurant_id): review_id (embeds the shard), restaurant_id, dish_id, author_id, rating, text, created_at, up, down, score (= up − down), version (bumped on each count update)
-- **vote** (Postgres): (review_id, user_id) PK, value (+1 / −1, 0 once removed), created_at, updated_at; on the restaurant's shard, moved to the voter's shard in DD3
-- **vote_delta** (same shard as the vote): id, review_id, d_up, d_down, batch_seq (DD3); consumed by the aggregator
-- **applied_seq** (review shard, DD3): vote_shard PK, last_applied_seq, so a cross-shard count batch applies once
-- **Redis**: review rows with counts; ranked snapshots per list (DD2)
+- **vote** (Postgres): (review_id, user_id) PK, value (+1 / −1, 0 once removed), created_at; on the restaurant's shard, moved to the voter's shard in DD3
+
+Internal, in the deep dives: vote_delta rows (DD1) and a last_applied_seq per vote shard (DD3)
 
 ## Part 2 · Design, step by step
 
@@ -77,7 +76,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the vote transaction writes the vote row and a delta row only; an aggregator folds deltas into the counts once a second in one transaction; Redis caches the counts and is never the only copy
 
-- **Vote:** one transaction on the restaurant's shard: SELECT value ... FOR UPDATE on (review_id, user_id) and update it; with no row, INSERT ... ON CONFLICT DO NOTHING, and if another device won that race, redo the locked update; then a vote_delta row with new − old. Up to down gives (−1, +1); remove sets value to 0 (keeping the row and created_at) and writes −old; the same vote again gives (0, 0) and writes nothing, so a retry is harmless. The row lock on (review, user) serializes two devices. Voting on your own review is rejected. Every shard commits to a synchronous standby before acking, so a failover never drops an acknowledged vote
+- **Vote:** one transaction on the restaurant's shard: SELECT value ... FOR UPDATE on (review_id, user_id) and update it; with no row, INSERT ... ON CONFLICT DO NOTHING, and if another device won that race, redo the locked update; then a vote_delta row (review_id, d_up, d_down) with new − old. Up to down gives (−1, +1); remove sets value to 0 (keeping the row and created_at) and writes −old; the same vote again gives (0, 0) and writes nothing, so a retry is harmless. The row lock on (review, user) serializes two devices. Voting on your own review is rejected. Every shard commits to a synchronous standby before acking, so a failover never drops an acknowledged vote
 - **Aggregator:** per shard, every second, one transaction reads up to 10k deltas (FOR UPDATE SKIP LOCKED), sums them per review, updates up, down and score, and deletes those deltas. Deltas and counts commit together, so each vote is counted exactly once, and a review getting 5k votes/s has its row written once a second
 - **Cache:** Redis holds review rows with counts (TTL 10 min). Each count update bumps a version on the row, and every Redis write of counts is a set-if-newer on it (small Lua script). After each commit the aggregator writes the new counts this way even if the key is missing, so a miss that read an older row from a replica (at most \~1 s behind) can never leave an old count behind; a key with counts but no text fills the text from a replica (text never changes)
 

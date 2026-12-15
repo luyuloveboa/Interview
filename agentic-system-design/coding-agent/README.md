@@ -40,7 +40,6 @@ Below the line: answering PR review comments (a new task on the PR branch), inte
 - **task** (jobs DB, SQL): task_id PK, requester, repo, base_commit, issue text, state (queued / running / needs_human / pr_open / failed / cancelled), lease_owner, lease_epoch, lease_expires_at, budgets and usage, sandbox_session_id, workspace_hash (hash of the diff against base_commit, new files included), summary, pr_url
 - **event** (jobs DB, partitioned by day): (task_id, seq) PK, type (model_output / tool_call / tool_result / test_result / note / finish / pr_started / pr_done), payload inline ≤ 8 KB else a blob uri, tokens
 - **blob** (object store): full test logs, large tool outputs, diff checkpoints, dependency snapshots
-- **dependency snapshot** (sandbox, DD3): (repo, image, lockfile hash) → snapshot id; **test baseline** (jobs DB, DD3): (repo, base_commit) → tests already failing or flaky
 
 ## Part 2 · Design, step by step
 
@@ -132,7 +131,7 @@ Repo files, issue text and test output come back as tool results, so they can't 
 - **One VM per task, from a snapshot:** 4 vCPU, 8 GB, kept for the task (builds are incremental) and destroyed at its end, each command capped at 15 min. Snapshots are keyed by (repo, image, lockfile hash): a miss installs through the package mirror in \~3–5 min, runs a warm-up build and snapshots disk and memory; a hit restores in \~2 s
 - **Code in, secrets out:** the sandbox's setup step, outside the VM, fetches the base commit with a read-only token and gives the VM a copy-on-write clone with only that history. No GitHub token or model key enters the VM, and its only network route is our package mirror, which serves vetted packages and logs every request. Tests that need real secrets are skipped and listed in the PR
 - **Test parsing:** setup detects the runner (pytest, jest, go test, cargo, maven) and run_tests adds a JUnit XML or JSON reporter; the worker parses passed, failed and errored tests with messages. No report → exit code plus the last 100 lines
-- **Baseline:** cached per (repo, base_commit); on a miss the worker runs the relevant tests in a second clone of the base commit while the loop starts, rerunning each failure once to mark flaky ones. Finish (DD1) needs no new failures against it; the repo's own CI on the PR is the full gate
+- **Baseline:** a jobs DB row per (repo, base_commit) listing tests already failing or flaky; on a miss the worker runs the relevant tests in a second clone of the base commit while the loop starts, rerunning each failure once to mark flaky ones. Finish (DD1) needs no new failures against it; the repo's own CI on the PR is the full gate
 
 **Size:** 1,800 VMs at peak × 8 GB = 14.4 TB of memory; CPU is busy \~6 of 15 min, so 1,800 × 0.4 × 4 ≈ 2,900 vCPUs; memory binds, so with \~25% headroom \~40 hosts of 96 cores and 512 GB, a slice of the sandbox fleet. Snapshots: \~3,000 repos × 3 lockfile versions × \~4 GB ≈ 36 TB in the object store; \~90% of tasks hit
 

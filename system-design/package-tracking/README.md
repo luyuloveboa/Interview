@@ -35,15 +35,13 @@ Below the line: order details (items, prices), push notifications ("out for deli
 
 - GET /mailboxes/me/shipments → {shipments: [{shipment_id, carrier, number, merchant, stage, last_event {text, city, time}, eta, updated_at, message_id, carrier_url}]}
 - POST /mailboxes/me/shipments/{shipment_id}:hide
-- In: mailbox change events {mailbox_id, message_id, type: added / labels changed / deleted / mailbox deleted; for added, sender domain and subject, which sync and search already use}
-- In: POST /carrier-hooks/{carrier} (signed by the carrier) {number, events}
-- Out: carrier lookup (batches of numbers where the carrier allows) and webhook subscribe / unsubscribe
+- POST /carrier-hooks/{carrier} (signed by the carrier) {number, events}
 
 ### Entities
 
 - **user_shipment** (mailbox metadata DB, on the mailbox's own shard): (mailbox_id, carrier, number) PK, confidence (high / medium), merchant, message_ids, hidden, state (pending / active / delivered / exception / returned / not found), status copy (stage, last event, eta), tracking_version, terminal_at
-- **tracking** (Tracking DB, Postgres, 4 shards by hash(carrier, number)): (carrier, number) PK, found (unknown / yes / no), stage, events (≤ 30, time-sorted, no names or street), eta, version, fanout_pending, next_poll_at, webhook (none / subscribed), last_change_at, terminal_at
-- **watch** (same shard as its tracking row): (carrier, number, mailbox_id) PK, created_at
+- **tracking** (Tracking DB, Postgres, 4 shards by hash(carrier, number)): (carrier, number) PK, found (unknown / yes / no), stage, events (≤ 30, time-sorted, no names or street), eta, version, next_poll_at, webhook (none / subscribed), terminal_at (+ fanout_pending, see DD2)
+- **watch** (same shard as its tracking row): (carrier, number, mailbox_id) PK
 
 ## Part 2 · Design, step by step
 
@@ -83,7 +81,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** a new consumer group on the existing change feed validates candidates by format, check digit and context; the carrier confirms each one
 
-- **Off the path:** the extractor reads the change feed like sync and search do, after the message is committed, so delivery gets +0 ms and an extractor outage only delays shipments. Spam is skipped. A header prefilter (sender domain in a list of \~50k merchants and carriers, or shipping words in the subject) keeps \~3% of mails for a body fetch from the blob store
+- **Off the path:** the extractor reads the change feed like sync and search do, after the message is committed, so delivery gets +0 ms and an extractor outage only delays shipments. Spam is skipped. Each added-mail event already carries the sender domain and subject (sync and search use them), so a header prefilter (sender domain in a list of \~50k merchants and carriers, or shipping words in the subject) keeps \~3% of mails for a body fetch from the blob store
 - **Formats, check digits, context:** one rule per carrier format: length, alphabet, prefix and check digit. A random string passes a mod-10 check 10% of the time, so a match also needs context: high = a link to that carrier's tracking page with the number in it, or the carrier's name within 200 characters; medium = a shipping word nearby. If a format fits two carriers, each becomes its own pending row and the lookup decides
 - **Confirmation:** the extractor writes the user_shipment row as pending on the mailbox's shard, then, in one transaction in the tracking DB, upserts the tracking row (found = unknown, due now) and the watch and reads the row; the upsert locks the tracking row, as the merge and the delete of an unwatched row do, so a change can't slip between the read and the watch, and a watch never points at a deleted row; if it is already found, the extractor copies its status when newer than its tracking_version. A later change reaches the row by fan-out (DD2) and an earlier one is in that read, so nothing is missed. Lookup: found → active; not found → retried every 6 h for 48 h (labels reach carriers late), then deleted. High-confidence rows show at once as "Checking with carrier"; medium ones only once found
 - **Idempotent:** writes are upserts and offsets commit after them, so a replayed event changes nothing; a mailbox's events are handled in feed order

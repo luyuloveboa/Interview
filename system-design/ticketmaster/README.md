@@ -35,7 +35,7 @@ Out of scope: resale and transfers, refunds, dynamic pricing, recommendations, v
 - GET /events/{id} → event, venue, performers, price tiers (view an event)
 - GET /events/search?q=&city=&near=&from=&to=&category=&cursor= → events, next_cursor (search)
 - GET /events/{id}/seats → seats left per section + seat map (available / held / sold)
-- POST /bookings/hold {event_id, seat_ids or section + count} + Idempotency-Key → booking_id, seats, expires_at (15 min)
+- POST /bookings/hold {event_id, seat_ids or section + count} + Idempotency-Key → booking_id, seats, expires_at (15 min); a repeat with the same key and request returns that booking, a different request gets 422
 - POST /bookings/{booking_id}/confirm {payment_token} → status (confirmed / pending / failed)
 - GET /bookings/{booking_id} → status, tickets (e.g. after a payment timeout)
 
@@ -52,7 +52,7 @@ Auth: user session; hold and confirm need a logged-in user (and, for hot events,
 - **event**: event_id PK, venue_id FK, performer_ids, name, category, start_time, on_sale_at, price_tiers, status, updated_at
 - **venue**: venue_id PK, name, city, geo, seat map (sections, rows, seats)
 - **ticket**: (event_id, seat_id) PK, section, price_tier, status (available / held / sold), booking_id, hold_expires_at
-- **booking**: booking_id PK, event_id, user_id FK, seat_ids, total, status (held / paying / confirmed / failed / expired), expires_at, idempotency_key (UNIQUE (user_id, key); a repeat with the same request returns that booking, a different one gets 422), payment_id, payment_status (none / charged / declined / refunded)
+- **booking**: booking_id PK, event_id, user_id FK, seat_ids, total, status (held / paying / confirmed / failed / expired), expires_at, idempotency_key (UNIQUE per user_id), payment_id
 
 **Used by the deep dives**
 

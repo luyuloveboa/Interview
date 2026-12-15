@@ -32,15 +32,16 @@ Below the line: chat, ratings, spectators, detailed anti-bot systems
 
 - POST /matchmaking {mode, room_code?} → {race_id, server_url, token}
 - WebSocket wss://{server}/race/{race_id}?token=…
-  - server → client: {race: passage, players, start_at (server time)}, {positions: [player, chars_correct, wpm], ack: signed (chars, last_stamp, log_hash) for this player} every 100 ms, {result}
-  - client → server: {ping} (clock sync), {keys: [(char, ms_since_start)], last_tick_id, wait_ms} every 100 ms, {resume: full keystroke log + last signed ack}
+  - server → client: {race: passage, players, start_at (server time)}, {positions: [player, chars_correct, wpm]} every 100 ms, {result}
+  - client → server: {ping} (clock sync), {keys: [(char, ms_since_start)]} every 100 ms, {resume: full keystroke log}
+  - ticks and key batches also carry the latency fields of DD2; each tick carries the player's signed ack, and resume sends the last one back (DD3)
 - GET /players/{id}/history · GET /leaderboard?period=day
 
 ### Entities
 
 - **race** (Redis while running, written at start and on reassignment): race_id, passage_id, players, start_at, server_id, epoch
 - **result** (Postgres): (race_id, player_id) PK, epoch, finish_ms, wpm, accuracy, flagged
-- **passage**: passage_id, text, length
+- **passage**: passage_id, text
 
 ## Part 2 · Design, step by step
 

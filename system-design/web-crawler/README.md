@@ -30,7 +30,7 @@ Out of scope: processing the text (e.g. training), non-text data (images, video)
 
 - Input: a list of seed URLs, inserted like any discovered URL
 - Output: extracted text in S3, in \~100 MB+ JSONL files written by the parsers; each URL row records its (file, offset) (DD4)
-- Frontier message {url, depth, attempt}; parse event = the S3 event for raw/{url_hash}; the parser reads url and depth from the object's metadata
+- Frontier: URLs (with depth and attempt) waiting to be fetched (SQS in DD1, per-host Redis queues from DD2); parse event = the S3 event for raw/{url_hash}; the parser reads url and depth from the object's metadata
 
 ### Entities
 

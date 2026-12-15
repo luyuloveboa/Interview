@@ -32,16 +32,14 @@ Below the line: the vision model's training, saved logins across sessions, sched
 ### API
 
 - POST /sessions {task, start_url?, idempotency_key} → {session_id, allowed_domains}
-- GET /sessions/{id}/events (SSE; Last-Event-ID resumes) → steps (thumbnail, action, one-line narration), confirmation and takeover requests, done
+- GET /sessions/{id}/events (SSE; Last-Event-ID resumes) → steps (thumbnail, action, one-line narration), confirmation and takeover requests, done (links to the exported files and the report)
 - GET /sessions/{id}/live → WebRTC view of the VM screen; with takeover held, also sends the user's mouse and keyboard
-- POST /sessions/{id}/confirmations/{cid} {approve | deny}, POST /sessions/{id}/takeover {start | end}, POST /sessions/{id}:cancel
-- GET /sessions/{id}/outputs → exported files and the report
+- POST /sessions/{id}/steps/{step_no}/confirm {approve | deny}, POST /sessions/{id}/takeover {start | end}, POST /sessions/{id}:cancel
 
 ### Entities
 
-- **session** (sessions DB, SQL): session_id PK, user_id, idempotency_key (unique per user), task, allowed_domains, state (queued / running / waiting_for_user / done / failed / cancelled), vm_id, lease_owner, lease_epoch, lease_expires_at, cancel_requested, plan, budget used (steps, tokens, time)
-- **step** (sessions DB): (session_id, step_no) PK, frame_id, screenshot uri, tree uri, action JSON, risk class, status (intent / done / failed), result (screen changed, error), tokens
-- **confirmation**: cid, session_id, step_no, target description, form values hash, decision, decided_at
+- **session** (sessions DB, SQL): session_id PK, user_id, idempotency_key (unique per user), task, allowed_domains, state (queued / running / waiting_for_user / done / failed / cancelled), vm_id, lease_owner, lease_epoch, lease_expires_at, cancel_requested, budget used (steps, tokens, time)
+- **step** (sessions DB): (session_id, step_no) PK, frame_id, screenshot uri, tree uri, action JSON, risk class, status (intent / done / failed), result (screen changed, error), tokens; for a gated step also decision, form values hash, decided_at
 - **blob** (object store): screenshots, trees, downloaded and exported files (all encrypted per session, deleted after 30 days)
 
 ## Part 2 · Design, step by step

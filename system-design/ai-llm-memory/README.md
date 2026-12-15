@@ -48,7 +48,7 @@ Auth: session token → user_id
 
 - **message** (Chat DB, DynamoDB): PK user_id, SK conv#conv_id#seq, role, text, created_at
 - **conversation**: PK user_id, SK conv#conv_id, scope (global or project_id), last_seq
-- **memory**: PK user_id, SK mem#memory_id, text (one sentence), kind (fact / preference / plan), source_conv_ids, version, updated_at
+- **memory**: PK user_id, SK mem#memory_id, text (one sentence), source_conv_ids, version, updated_at
 - **user meta**: PK user_id, SK meta, memory_enabled
 
 **Used by the deep dives**

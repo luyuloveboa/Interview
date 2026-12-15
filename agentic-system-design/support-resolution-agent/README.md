@@ -38,12 +38,11 @@ Below the line: the helpdesk UI human agents use, outbound campaigns, languages 
 
 ### Entities
 
-- **conversation** (Postgres): conversation_id, tenant_id, channel, customer_id (verified), state (bot / pending_human / human / closed), summary, turn and tool budgets used, lease as in Durable Answer Agent
-- **event** (Postgres, partitioned by day): (conversation_id, seq) → role, text, cited (doc_id, version), tool call and result (large results by handle); the log a worker replays
+- **conversation** (Postgres): conversation_id, tenant_id, channel, customer_id (verified), state (bot / pending_human / human / closed), summary, handoff reason and helpdesk ticket id, human outcome (from the helpdesk, a label for evaluation), turn and tool budgets used, lease as in Durable Answer Agent
+- **event** (Postgres, partitioned by day): (conversation_id, seq) → role, text, cited (doc_id, version), tool call and result (large results by handle), handoff (the code-filled facts); the log a worker replays
 - **doc_version** (Postgres): (tenant_id, doc_id, version), content hash, audience, effective_from / effective_to, status (indexing / live / superseded); its chunks (heading path, text, embedding) live in the search index
 - **tool**, **policy** (Postgres): per-tenant catalog and declarative limits (refund cap, days since charge, refunds per customer per 90 days)
 - **action** (Postgres): (conversation_id, action_id), tool, args hash, idempotency key, status (proposed / confirmed / executing / succeeded / failed / unknown), result
-- **handoff**: conversation_id, reason, facts, summary, helpdesk ticket id, human outcome (later a label for evaluation)
 
 ## Part 2 · Design, step by step
 
@@ -136,7 +135,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** 1.25M handoffs/day, one LLM call each. A global change: 500 tenants × 300 cases × 3 runs = 450k conversations × \~15 LLM calls ≈ 7M calls, run off-peak in \~2 h
 
-**When things fail:** helpdesk API down → the handoff row waits in Postgres and is retried; the customer gets an email follow-up. Escalation rate up > 5 points for a tenant in a day → alert, usually a broken tool
+**When things fail:** helpdesk API down → the handoff waits in Postgres (no ticket id yet) and is retried; the customer gets an email follow-up. Escalation rate up > 5 points for a tenant in a day → alert, usually a broken tool
 
 **Trade-off:** I chose rules over a learned confidence score, because tenants can read them and they work from day one. Once a tenant has \~10k labeled conversations, a classifier on outcomes tunes escalation better.
 

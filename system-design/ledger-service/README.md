@@ -20,7 +20,7 @@ Core requirements (assumed; confirm with the interviewer):
 4. History is immutable: corrections are reversing transactions, and every posting records who posted it and why
 5. Reconcile daily against processor settlement files and bank statements
 
-Below the line: the payment flow (see Payment), fee and pricing logic, FX rate sourcing, merchant statements and tax reports, moving a merchant between shards
+Below the line: opening accounts (POST /accounts), the payment flow (see Payment), fee and pricing logic, FX rate sourcing, merchant statements and tax reports, moving a merchant between shards
 
 ### Non-functional requirements
 
@@ -32,22 +32,25 @@ Below the line: the payment flow (see Payment), fee and pricing logic, FX rate s
 
 ### API
 
-- POST /transactions {idempotency_key, owner_id, type, entries: [{account, amount, currency}], external_ref?, metadata?, allow_negative?} → {txn_id, status: posted / pending}; 422 unbalanced; 409 key reused with a different body; 409 insufficient_funds
+- POST /transactions {idempotency_key, owner_id, type, entries: [{account, amount, currency}], external_ref?} → {txn_id, status: posted / pending}; 422 unbalanced; 409 key reused with a different body; 409 insufficient_funds
 - POST /transactions/{txn_id}/reverse {idempotency_key, reason} → {txn_id} of the reversing transaction
 - GET /accounts/{id}/balance?as_of= → {balance, currency, as_of} · GET /accounts/{id}/entries?from=&to=&cursor= · GET /transactions/{txn_id}
-- POST /accounts {owner_id, type, currency, floor} → account_id
 - In: processor settlement files and bank statements, daily
 
 ### Entities
 
-- **account** (on its owner's shard): account_id (embeds the shard), owner_id (a merchant, or platform), type (available, pending, reserve, fee_revenue, processor_fees, processor_receivable, fx_position, fx_rounding, transfer, cash_in_transit, suspense), currency, normal side (debit / credit), floor (0, −limit, or none), status (open / frozen / closed)
-- **balance** (same shard): account_id PK, balance, updated_at
-- **transaction** (same shard, insert-only): txn_id PK (time-ordered, embeds the shard), unique (client_id, owner_id, idempotency_key), request_hash, type, external_ref, reverses_txn_id (unique, so a transaction is reversed at most once), metadata (FX rate, reason), client_id, principal, posted_at. No status column: the row is never updated
+- **account** (on its owner's shard): account_id (embeds the shard), owner_id (a merchant, or platform), type (available, pending, reserve, fee_revenue, processor_receivable), currency, floor (0, −limit, or none), status (open / frozen / closed)
+- **balance** (same shard): account_id PK, balance
+- **transaction** (same shard, insert-only): txn_id PK (time-ordered, embeds the shard), unique (client_id, owner_id, idempotency_key) where client_id is the posting caller, request_hash, type, external_ref, reverses_txn_id (unique, so a transaction is reversed at most once), reason (for a reversal), posted_at. No status column: the row is never updated
 - **entry** (same shard, insert-only): entry_id, txn_id, account_id, amount (signed integer minor units, debit +, credit −), currency, posted_at; index (account_id, posted_at) including amount
+
+Used by the deep dives:
+
+- **more platform account types:** transfer (DD1 cross-shard), fx_position and fx_rounding (DD1), cash_in_transit and suspense (DD3)
 - **unrolled** (same shard): entry_id PK, account_id, amount: entries not yet folded into their balance (DD2)
-- **transfer** (home shard): transfer_id (= txn_id), legs with their shards, state (pending / posted / reversed)
-- **balance_snapshot** (same shard): (account_id, hour_end) PK, balance
-- **recon_item** (table on shard 0): (processor, external_ref) PK, txn_id, ledger amount, file amount, state (open / matched / break)
+- **transfer** (home shard): transfer_id (= txn_id), legs with their shards, state (pending / posted / reversed) (DD1)
+- **balance_snapshot** (same shard): (account_id, hour_end) PK, balance (DD3)
+- **recon_item** (table on shard 0): (processor, external_ref) PK, txn_id, ledger amount, file amount, state (open / matched / break) (DD3)
 
 ## Part 2 · Design, step by step
 
@@ -110,7 +113,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** only entries that lower a floored account lock the balance row; the rest are appended and folded in each second
 
-- **Rule:** per transaction, compute each account's net effect. A net decrease on an account with a floor (available, pending, reserve) takes the lock. Everything else (a merchant credit, every platform entry, since platform accounts have no floor) is inserted into entries and into the small unrolled table, never touching the balance row. Chargebacks and processor fees may pass allow_negative, because the money already left
+- **Rule:** per transaction, compute each account's net effect. A net decrease on an account with a floor (available, pending, reserve) takes the lock. Everything else (a merchant credit, every platform entry, since platform accounts have no floor) is inserted into entries and into the small unrolled table, never touching the balance row. Chargebacks and processor fees may go below the floor (a per-client setting), because the money already left
 - **Exact check:** SELECT the balance row FOR UPDATE, then SUM the account's unrolled rows (only credits); if balance + unrolled − amount ≥ floor, update the balance, else roll back with 409 insufficient_funds. Two refunds serialize on the lock and the second sees the first. The lock is the last statement before COMMIT and accounts are locked in account_id order, so locks are short and can't deadlock
 - **Roller:** every second the shard worker takes a batch of a few hundred accounts with unrolled rows and, in one transaction, locks their balance rows in account_id order, deletes their unrolled rows with DELETE … RETURNING and adds exactly the sums deleted, so each entry is counted once; a hot platform row is written once a second instead of 110 times
 - **Reads and batches:** current balance = balance + SUM(unrolled), one exact query on the primary; only dashboard list and history views read the async replica. A marketplace paying 100k sellers posts 100 transactions of one debit and 1,000 credits each: 100 locks instead of 100k
@@ -133,7 +136,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** insert-only tables; the shard worker closes each hour into snapshots, an export and a chained hash; open receivable items sit in a table on shard 0, not a new database
 
-- **Immutable, never backdated:** the ledger's DB role has no UPDATE or DELETE on transactions and entries, and a trigger refuses both; only an archive role deletes rows older than 13 months, once their hour's export and digest have verified. A mistake is fixed with POST /reverse; the unique reverses_txn_id makes a second reversal fail and return the first. posted_at comes from the shard's clock at insert and a business date is only metadata, so a balance once read never changes
+- **Immutable, never backdated:** the ledger's DB role has no UPDATE or DELETE on transactions and entries, and a trigger refuses both; only an archive role deletes rows older than 13 months, once their hour's export and digest have verified. A mistake is fixed with POST /reverse; the unique reverses_txn_id makes a second reversal fail and return the first. posted_at comes from the shard's clock at insert and a business date never sets it, so a balance once read never changes
 - **Hour close and as-of reads:** the worker closes hour H once safe_time (the start of the shard's oldest open transaction) is past H, so nothing can still commit into it. From the replica it (1) writes a snapshot per account touched: previous snapshot + the hour's sum; (2) exports the hour to the object store; (3) writes SHA-256 of the hour's entries, chained to the previous hour's digest, under object lock (write-once, 7 years). Balance at T = latest snapshot ≤ T + the account's entries in (snapshot, T] from the (account_id, posted_at) index, or from that hour's export once the rows are past 13 months
 - **Reconciliation:** processor-facing transactions carry external_ref and post to processor_receivable; the hour close upserts those entries as open recon_item rows on shard 0. Daily, shard 0's worker bulk-loads the settlement file and matches on (processor, external_ref); matched items get one settlement transaction per shard, processor and currency with key = (file id, shard, currency), and the bank deposit for that file must equal its cash_in_transit total. Unmatched after 3 days or a different amount → suspense account, flagged for ops; in the file but not ours → the owning caller re-posts with its usual key
 

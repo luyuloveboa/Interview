@@ -34,18 +34,17 @@ Below the line: alert rules and paging, the observability stores themselves, wri
 
 - POST /investigations {incident_id, trigger: alert | ticket | manual} → investigation_id (called by the incident service's webhook; one per incident)
 - GET /investigations/{id} → phase, hypotheses with evidence links, proposals
-- POST /investigations/{id}:deepen, POST /investigations/{id}:rerun
-- POST /investigations/{id}/feedback {hypothesis_id, label: right | wrong | helpful | not_helpful, note}
+- POST /investigations/{id}:run {mode: deepen | rerun}
+- POST /investigations/{id}/feedback {hypothesis_id, label: right | wrong | helpful | not_helpful}
 - POST /proposals/{id}:approve | :reject (the caller's identity is the approver)
 
 ### Entities
 
-- **investigation** (jobs DB, SQL): investigation_id PK, incident_id + run_no unique, service_id, sev, phase (first_pass / deep / done), state, lease fields, budget used, ticket comment_id, linked_to (the incident that explains this one)
-- **step** (jobs DB): (investigation_id, seq) → tool or LLM call, args hash, evidence_id; replayed after a crash
-- **evidence**: evidence_id, investigation_id, tool, args, time range, summary (≤ 2k tokens), artifact uri (full result in the object store), deep link to the same query in the observability UI
-- **hypothesis**: id, text, status (possible / likely / rejected), evidence_ids, rank
+- **investigation** (jobs DB, SQL): investigation_id PK, incident_id + run_no unique, service_id, sev, phase (first_pass / deep / done), state, lease fields, budget used (DD1 adds linked_to and the ticket comment_id)
+- **step** (jobs DB; a tool step's result is its evidence): (investigation_id, seq) PK = evidence_id, tool or LLM call, args, args hash, time range, summary (≤ 2k tokens), artifact uri (full result in the object store), deep link to the same query in the observability UI; replayed after a crash
+- **hypothesis**: id, text, status (possible / likely / rejected), evidence_ids, rank, feedback label, labeled_by
 - **proposal**: proposal_id, action (rollback / config revert / flag off), target id, precondition (current version), state (proposed / approved / rejected / expired / done / failed), approver, expires_at
-- **past incident** (jobs DB with a vector column): incident_id, service, alert, confirmed root cause, mitigation, embedding; **feedback**: run, hypothesis, label, user
+- **past incident** (jobs DB with a vector column): incident_id, service, alert, confirmed root cause, mitigation, embedding
 
 ## Part 2 · Design, step by step
 
@@ -107,7 +106,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** observability data is huge, the stores are stressed exactly during incidents, teams' data has different access rules, an uncited claim is useless at 3 am, and incidents repeat but the agent forgets them
 
-**Changed:** the agent calls \~10 read-only tools through a library in the worker that validates, bounds and summarizes each call, keeps the full result in the object store behind a handle, and records an evidence row with a deep link; closed incidents with a human-confirmed root cause go into a past-incidents table with a vector column in the jobs DB
+**Changed:** the agent calls \~10 read-only tools through a library in the worker that validates, bounds and summarizes each call, keeps the full result in the object store behind a handle, and records the evidence on the step row with a deep link; closed incidents with a human-confirmed root cause go into a past-incidents table with a vector column in the jobs DB
 
 - **Tools and citations:** metrics_query, log_patterns, log_search, trace_exemplars, deploys, config_changes, dependencies, similar_incidents, runbook, read_artifact; no tool writes anything. Arguments are checked against each tool's JSON schema; a 403 becomes evidence ("no access to X"). Every result gets an evidence_id and a deep link to the same query in the UI; a code check drops a finding with no valid citation
 - **Bounded queries, small results:** every query is clamped to 6 h around the incident start (24 h for deploys and config), plus the same window a day earlier. Metrics come back as numbers computed in code (baseline vs now, change points, top 5 series), logs as the top 20 patterns with 3 sample lines, anything else cut at 2k tokens; the model pages through the full result with read_artifact. Each store allows 20 concurrent agent queries in its low-priority class, so humans' dashboards win during an outage
@@ -135,7 +134,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Allowlisted proposals:** rollback a deploy, revert a config change, turn off a flag; each target must be an id that the deploys or config tool returned in this run, with a precondition (the version the service runs now) and a 30-min expiry
 - **One-click approve:** our API checks the proposal is still open, then calls the deploy tool with the approver's token, proposal_id as the idempotency key and the expected current version. The deploy tool checks the approver's rights and that version itself as it starts its staged rollback, so a deploy that lands in between fails the rollback instead of undoing the wrong thing. The agent holds no write credentials
 - **Untrusted text:** tool results enter the prompt marked as data, and log samples are templated and cut at 300 characters. With no write tools, injected text can at most mislead a finding that a human reviews; posts strip URLs other than our deep links, @mentions and secrets
-- **Feedback and replay gate:** helpful / not helpful and per-hypothesis right / wrong buttons land in the feedback table. \~1,000 past sev2+ incidents with confirmed root causes are replayed from recorded tool results, with memory search hiding the incident and anything newer; an LLM judge, calibrated on 200 human-judged pairs, scores top-3 hit rate. A release may not drop top-3 by more than 2 points, raise the false-confident rate, or raise cost per run by more than 20%
+- **Feedback and replay gate:** helpful / not helpful and right / wrong buttons set the label and labeled_by on that hypothesis. \~1,000 past sev2+ incidents with confirmed root causes are replayed from recorded tool results, with memory search hiding the incident and anything newer; an LLM judge, calibrated on 200 human-judged pairs, scores top-3 hit rate. A release may not drop top-3 by more than 2 points, raise the false-confident rate, or raise cost per run by more than 20%
 
 **Size:** \~40% of sev2+ are caused by a change, so \~80 proposals/day. A full replay: 1,000 × \~300k tokens = 300M tokens, about 1.3 days of production use, run on each prompt or model change (\~weekly)
 

@@ -40,9 +40,9 @@ Below the line: free-text and map search, ranking and personalization, rate plan
 
 ### Entities
 
-- **hotel, room_type** (Postgres catalog): hotel_id, city_id, geo, stars, amenities, partner_id, mode (pooled / allotment), time zone; room_type_id, hotel_id, max_occupancy
+- **hotel, room_type** (Postgres catalog): hotel_id, city_id, stars, amenities, partner_id, mode (pooled / allotment), time zone; room_type_id, hotel_id, max_occupancy
 - **inventory** (Postgres, sharded by hotel_id): (hotel_id, room_type_id, night) PK, night in the hotel's local date; partner_avail, partner_as_of, unreflected, held, price, stop_sell. available = partner_avail − unreflected − held (never shown below 0)
-- **booking** (same shard): booking_id PK (prefixed with hotel_id, so confirm, GET and cancel route to the shard), user_id, hotel_id, room_type_id, checkin, checkout, rooms, total (locked at hold), status (held / paying / confirmed / failed / expired / cancelled), expires_at, idempotency_key (unique per user), partner_ts, payment_status
+- **booking** (same shard): booking_id PK (prefixed with hotel_id, so confirm, GET and cancel route to the shard), user_id, hotel_id, room_type_id, checkin, checkout, rooms, total (locked at hold), status (held / paying / confirmed / failed / expired / cancelled), expires_at, idempotency_key (unique per user), payment_status
 - **booking_night** (same shard): (hotel_id, room_type_id, night, booking_id) PK, rooms, ack_ts (null in allotment mode), reflected; partial index on reflected = false AND ack_ts not null
 - **availability index** (in memory on every search node): per room type 365 cells {available, price, stop_sell}, plus hotel attributes per city
 

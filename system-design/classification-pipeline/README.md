@@ -44,8 +44,8 @@ Below the line: human review of flagged rows, fine-tuning the embedding model pe
 - **job** (SQL DB): job_id, project_id, (customer_id, idempotency_key) unique, input uri, pinned versions, row_count, state (validating / running / done / failed / cancelled), rows_done, output uri
 - **chunk** (SQL DB): (job_id, chunk_no) PK, byte range, state (pending / leased / done), epoch, lease_until, not_before, attempts, failures, result uri
 - **chunk result file** (object store): one row per input row: row_no, category, confidence, source, needs_review, error, optional embedding
-- **LLM result cache** (key-value store): (project, categories version, prompt version, head version, hash of row text) → validated LLM answer
-- **LLM spend counters** (key-value store, replicated): per project and per job, incremented as each LLM call returns
+
+The LLM result cache and spend counters (key-value store) are internal to DD2.
 
 ## Part 2 · Design, step by step
 

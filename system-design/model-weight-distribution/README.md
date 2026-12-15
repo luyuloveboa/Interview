@@ -33,8 +33,7 @@ Below the line: loading weights into GPUs and shifting traffic (that is a rollou
 
 **Core**
 
-- POST /artifacts {uri, manifest_uri} → artifact_id (the checkpoint writer's manifest; the service checks and signs it)
-- POST /distributions {artifact_id, targets: {cluster, labels}, priority} → dist_id
+- POST /distributions {uri, manifest_uri, targets: {cluster, labels}, priority} → {dist_id, artifact_id} (registers the checkpoint on first use: the service checks and signs the checkpoint writer's manifest)
 - GET /distributions/{id} → state, per DC: staged / total, ETA, failed machines with reasons
 - POST /distributions/{id}:pause · :resume · :cancel
 
@@ -49,7 +48,7 @@ Below the line: loading weights into GPUs and shifting traffic (that is a rollou
 **Core** (Distribution DB = Postgres in the coordinator)
 
 - **artifact**: artifact_id PK, source uri, total size, piece size, manifest (files: path, size, offset in the piece stream; pieces: index, size, sha256), signature
-- **distribution**: dist_id PK, artifact_id, target selector, priority, state (running / paused / cancelled / done), created_at
+- **distribution**: dist_id PK, artifact_id, target selector, priority, state (running / paused / cancelled / done)
 - **node_progress**: (dist_id, node_id) PK, dc, rack, pieces_have, state (pending / downloading / staged / failed / cancelled), error
 
 **In memory, per DC (tracker)**

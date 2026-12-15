@@ -33,19 +33,18 @@ Below the line: AI review and search over the documents, real-time co-editing, r
 ### API
 
 - POST /workspaces · POST /folders {parent_id, name} · GET /folders/{id}/children?cursor= → only items the caller may see, with the caller's role on each
-- POST /uploads {folder_id, name, size} → {upload_id, part URLs} · GET /uploads/{id} → parts received, fresh URLs for the rest · POST /uploads/{id}/complete → {file_id, version}
-- GET /files/{id}/content?version= (download role, Range supported) · GET /files/{id}/pages/{n} (view role: a rendered, watermarked page)
-- POST /nodes/{id}/grants {principal, role, expires_at} · DELETE /grants/{id} · POST /nodes/{id}/links {role, expires_at, emails} → link URL
-- GET /audit?node=&actor=&from=&to= (firm admins) · POST /audit/exports {workspace_id, from, to}
+- POST /uploads {folder_id, name, size, upload_id?} → {upload_id, part URLs}; with the upload_id of a dropped upload it returns the parts received and fresh URLs for the rest · POST /uploads/{id}/complete → {file_id, version}
+- GET /files/{id}/content?version= (download role, Range supported; the view role gets rendered, watermarked pages instead)
+- POST /nodes/{id}/grants {principal, role, expires_at} · DELETE /grants/{id}; principal = link {emails?} → a share link URL
+- GET /audit?node=&actor=&from=&to= (firm admins; the same query exports a range)
 
 ### Entities
 
 - **node** (SQL DB, sharded by tenant_id): node_id, tenant_id, workspace_id, parent_id, kind (workspace / folder / file), name, restricted (inheritance stops here), current_version, deleted_at
-- **grant** (same shard): grant_id, node_id, principal (user / group / guest / link), role (view < download < edit < manage), expires_at, created_by; indexed by node_id and by principal
+- **grant** (same shard): grant_id, node_id, principal (user / group / guest / link; a link is the SHA-256 of its token plus any required emails), role (view < download < edit < manage), expires_at, created_by; indexed by node_id and by principal
 - **group_member** and **wall** (same shard): user → groups; (workspace_id, user_id) excluded from a matter
 - **version** (same shard): (file node_id, version) → blob_id, size, uploaded_by, state (processing / ready)
 - **blob** (same shard): blob_id, content_key = HMAC(tenant secret, SHA-256 of the file), unique per tenant; data key wrapped by the tenant key; size; ref rows from versions
-- **link**: link_id, SHA-256 of the token, grant_id, required emails
 - **session** (SQL DB): SHA-256 of the session id, user or guest, expires_at
 - **audit event** (log, then archive): event_id, tenant_id, actor, action, node, version, decision and reason, IP, at
 
@@ -89,7 +88,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Tree and role:** workspace, folders and files are nodes with parent_id, all on the firm's shard. A grant gives a principal (user, group, guest or link) a role: view < download < edit < manage. My effective role is the highest unexpired grant on the node and its ancestors for me and my groups, stopping at the nearest restricted folder. A wall row for (workspace, user) beats everything, even a firm-wide group. Expiry is a filter on expires_at > now(), so a grant ends to the second with no job
 - **Queries:** for one file, a recursive query walks parent_id up (≤ 20 levels) and joins grants for the caller's principals; one round trip, \~2–5 ms. A listing computes the folder's role once, then one more query reads the children with any grants of their own for the caller: 2 queries whatever the folder size, and a guest sees only what was shared with them
-- **Outside parties:** a guest is an account with a verified email; a share link is a 128-bit random token (only its hash is stored) tied to one grant, with a required expiry and optional recipient emails who must enter a one-time code. Guests start at view, since a downloaded file can't be recalled
+- **Outside parties:** a guest is an account with a verified email; a share link is a 128-bit random token (only its hash is stored, as the principal of one grant), with a required expiry and optional recipient emails who must enter a one-time code. Guests start at view, since a downloaded file can't be recalled
 
 **Size:** \~2.2B nodes (\~500 B), \~2.5B versions (\~200 B) and 200M grants ≈ 1.6 TB of rows, \~3 TB with indexes, over 32 shards ≈ 100 GB each; the biggest firms get a shard of their own. Peak 10k requests/s × \~4 indexed queries = 40k queries/s, \~1.25k per shard
 
@@ -109,7 +108,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** presigned part uploads to a staging prefix; an ingest worker hashes, dedups within the firm and encrypts each new blob under a data key wrapped by the firm's key
 
-- **Upload and complete:** POST /uploads checks edit on the folder and returns presigned PUT URLs (1 h) for 8 MB parts under a staging/ prefix; a 5 GB file is 640 parts. After a drop, GET /uploads/{id} gives fresh URLs for the missing parts. Complete re-checks edit, then inserts the version (processing) and a job row in one transaction, keyed by upload_id so a retry returns the same file; workers claim jobs with SKIP LOCKED and a lease, so no queue is needed. A lifecycle rule aborts part uploads never completed after 1 day; a completed upload's staged object is deleted by the worker only after ingest, so a long key service outage loses nothing
+- **Upload and complete:** POST /uploads checks edit on the folder and returns presigned PUT URLs (1 h) for 8 MB parts under a staging/ prefix; a 5 GB file is 640 parts. After a drop, POST /uploads with the same upload_id gives fresh URLs for the missing parts. Complete re-checks edit, then inserts the version (processing) and a job row in one transaction, keyed by upload_id so a retry returns the same file; workers claim jobs with SKIP LOCKED and a lease, so no queue is needed. A lifecycle rule aborts part uploads never completed after 1 day; a completed upload's staged object is deleted by the worker only after ingest, so a long key service outage loses nothing
 - **Ingest:** the worker streams the file once: SHA-256 and encryption in 8 MB segments (AES-256-GCM, so range reads decrypt only what they need) with a fresh data key. Then it looks up content_key = HMAC(firm secret, SHA-256) in the firm's blob table: a hit adds a ref row to that blob and deletes the new object; a miss inserts the blob row with the data key wrapped by the firm key; then the version is ready. The server hashes every byte itself, so nobody can claim a hash to get a blob they never had
 - **Firm key:** it never leaves the HSM; the key service unwraps data keys only for ingest and downloads. A firm that leaves, or pulls its key, makes all its blobs unreadable at once (crypto-shredding)
 - **Delete:** a version's ref is removed; a sweeper cron in the ingest workers frees a blob with zero refs for 30 days, as in Image Sharing; the sweeper and a dedup hit lock the same blob row, so a hit links only a live blob

@@ -47,15 +47,14 @@ Auth: SSO for researchers; training jobs use service credentials
 
 **Core**
 
-- **suite**: suite_id, version, dataset (content hash), template version, sampling settings, grader (image digest + config)
+- **suite**: suite_id, version, dataset (content hash), template version, sampling settings, grader (exact / regex, code tests in a sandbox, or a judge model pinned to a version; image digest + config)
 - **run**: run_id, model (checkpoint hash or endpoint version), suites@versions, seed, status, manifest (all of the above, frozen)
 - **sample result** (Postgres row): (run_id, suite, sample_id, i) → output ref, grade, grader explanation, tokens, latency
 
 **Used by the deep dives**
 
 - **work item** (DD1, DD3): one (run, suite, sample, i), type generate or grade
-- **generation cache** (DD1): hash(model@version, prompt, sampling, seed, i) → output
-- **grader** (DD3): exact / regex, code tests in a sandbox, or a judge model pinned to a version
+- **generation cache** (DD1): hash(model@version, prompt, sampling, seed, i) → the output's S3 content-hash path
 - **gate** (DD4): release → required suites, allowed regression and absolute floor per suite, baseline run
 
 ## Part 2 · Design, step by step

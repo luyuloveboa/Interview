@@ -47,16 +47,13 @@ Auth: user session; uploads need a logged-in user; private videos need a signed 
 
 **Core**
 
-- **user**: user_id, name (the uploader)
-- **video**: video_id PK, uploader_id, title, description, visibility (public / unlisted / private), status (uploading / processing / ready / failed), upload_id, raw_key, manifest_key, thumbnail_key, duration, created_at
+- **video**: video_id PK, uploader_id, title, description, visibility (public / unlisted / private), status (uploading / processing / ready / failed), upload_id, raw_key, manifest_key, thumbnail_key
 - **raw file**: the original upload in S3 (multipart, one object per video)
 
 **Used by the deep dives**
 
-- **segment** (DD2, DD3): a 2 s piece of one rendition (e.g. 720p H.264), starting on a keyframe; its own small fMP4 object in S3 (after one init segment per rendition)
-- **rendition**: one resolution × bitrate × codec of the whole video
+- **segment** (DD2, DD3): a 2 s piece of one rendition (one resolution × bitrate × codec, e.g. 720p H.264), starting on a keyframe; its own small fMP4 object in S3 (after one init segment per rendition)
 - **manifest** (DD3): HLS/DASH playlists: the master lists renditions, each media playlist lists that rendition's segments
-- **processing job** (DD2): the workflow state for one video: which tasks are done
 
 ## Part 2 · Design, step by step
 

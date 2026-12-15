@@ -37,7 +37,7 @@ Below the line: the model itself, training, editing an existing video, billing
 
 ### Entities
 
-- **job** (Postgres): job_id PK, user_id, idempotency_key (unique per user), tier, shape (seconds, resolution → GPUs, est. GPU-seconds), state (queued / running stage X / done / failed / cancelled), priority, submitted_at, attempt (fencing token), failures (job's own errors, fail at 3), checkpoint uri, output uri
+- **job** (Postgres): job_id PK, user_id, idempotency_key (unique per user), tier, shape (seconds, resolution → GPUs, est. GPU-seconds), state (queued / running stage X / done / failed / cancelled), submitted_at, attempt (fencing token), failures (job's own errors, fail at 3), checkpoint uri, output uri
 - **user_usage** (scheduler memory, rebuilt from job rows indexed by user_id, state): user_id → running jobs, recent GPU-seconds
 - **node** (scheduler memory, rebuilt from heartbeats): node_id, free GPUs, model loaded, health
 
@@ -102,7 +102,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** queues per tier with shares, a cap on running jobs per user, backfill for packing, and admission control at submit
 
-- **Per-user cap:** free users run 1 job at a time, paid 5, enterprise by contract; more jobs wait in the user's own list and don't enter the scheduler's queue until a slot frees. The scheduler counts running jobs and recent GPU-seconds per user in memory, rebuilt from the jobs table, so no separate counter can leak
+- **Per-user cap:** free users run 1 job at a time, paid 5, enterprise by contract; more jobs wait in the user's own list (just their job rows in state queued, oldest first; no separate table) and don't enter the scheduler's queue until a slot frees. The scheduler counts running jobs and recent GPU-seconds per user in memory, rebuilt from the jobs table, so no separate counter can leak
 - **Tiers:** the scheduler keeps a queue per tier and gives GPUs by share (enterprise 50%, paid 40%, free 10% of GPU-seconds); a tier that uses less leaves its share to the others and takes it back by preemption (DD3). Unused share passes down the tiers in order (enterprise, then paid, then free); free keeps a 10% floor plus whatever is left. A tier's share means its share after this: with enterprise at 20%, paid's share is 40% + 30% = 70% and free's is 10%, so paid at 60% with free at 20% is below its share and can preempt free. Inside a tier, the user with the fewest recent GPU-seconds goes first
 - **Packing:** when an 8-GPU job is next but no node has 8 free GPUs, the scheduler reserves the node that will free up soonest and meanwhile backfills small jobs that will finish before then. An 8-GPU job of a tier running below its share gets a node within \~15–50 s (15 s before preempting, then up to 30 s for 1-GPU user jobs to finish): the scheduler picks a node whose 4- and 8-GPU jobs are all from tiers running above their share or the lowest tier, preempts them and any lowest-tier work there (DD3) and lets its 1-GPU user jobs finish (≤ 30 s); if no node qualifies, it falls back to reserving the node that frees up soonest. A free 8-GPU job waiting more than 2 min gets a node drained for it
 - **Admission control:** the API estimates wait time from the tier's queue length in GPU-seconds divided by the tier's current GPU rate. Free requests whose estimate is above 15 min are turned away with "high demand, try later" instead of waiting; paid requests always queue and get an estimate

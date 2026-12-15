@@ -43,7 +43,7 @@ Auth: none; creates are rate-limited per IP
 
 **Core**
 
-- **url**: short_code PK, long_url, id (UNIQUE; NULL for custom aliases, and NULLs don't collide), created_at, expires_at, status (active / disabled)
+- **url**: short_code PK, long_url, expires_at, status (active / disabled)
 
 **Used by the deep dives**
 

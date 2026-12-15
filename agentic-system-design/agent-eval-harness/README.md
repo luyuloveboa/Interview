@@ -39,7 +39,7 @@ Below the line: building the agents, online A/B tests with users, the human-rati
 
 ### Entities
 
-- **task** (Postgres + object store): task_id@version, instructions, env spec and snapshot id, tool set with recordings, checker (image digest), safety rules, oracle solution, tags, status (active / quarantined)
+- **task** (Postgres + object store): task_id@version, instructions, env spec and snapshot id, tool set with recordings, checker (image digest), safety rules, oracle solution, status (active / quarantined)
 - **agent version**: hash of image digest, prompt, model version, tool config
 - **eval run**: run_id, team, suite@version, agent version, baseline version, attempts per task, budgets, cost_cap, cost so far, priority, state
 - **attempt** (Postgres, the queue): (run_id, task, i), cache key, state, lease_owner, lease_expires_at, outcome, safety verdict, judge scores, steps, tokens, cost, stop reason, trajectory uri, final-state uri

@@ -51,8 +51,7 @@ Auth: tenant API keys; files and batches belong to one tenant
 
 **Used by the deep dives**
 
-- **shard** (DD1): PK batch_id, SK shard_id; LSI (batch_id, status); up to \~1k requests of one batch, the unit a worker leases; status (open / leased / done / cancelled / expired), deadline, lease (worker, epoch, expires_at), result chunks written, succeeded / failed counters
-- **claim index** (DD1, DD3): GSI (status, deadline) over shards, alongside the LSI; workers claim earliest deadline first
+- **shard** (DD1): PK batch_id, SK shard_id; LSI (batch_id, status); claim index GSI (status, deadline), so workers claim earliest deadline first (DD1, DD3); up to \~1k requests of one batch, the unit a worker leases; status (open / leased / done / cancelled / expired), deadline, lease (worker, epoch, expires_at), result chunks written, succeeded / failed counters
 - **ledger entry** (DD4): (batch_id, custom_id) → tokens charged, written once
 
 ## Part 2 · Design, step by step

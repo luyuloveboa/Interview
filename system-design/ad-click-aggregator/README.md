@@ -43,7 +43,7 @@ Auth: the click URL carries a signed impression; metrics need an advertiser sess
 **Core**
 
 - **ad**: ad_id PK, advertiser_id, target_url
-- **click**: impression_id (unique per ad shown), ad_id, cookie_id, timestamp, IP, user agent, valid, invalid_reason
+- **click** (event on Kafka from DD1, archived to S3 from DD2; a Click DB row only in Step 0): impression_id (unique per ad shown), ad_id, timestamp, IP, user agent, valid, invalid_reason
 - **click counts**: (ad_id, minute) PK, clicks, invalid_clicks, version (highest wins; batch beats stream) (1 h and 1 d are summed from minutes at query time)
 
 **Used by the deep dives**
