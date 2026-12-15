@@ -1,22 +1,19 @@
 flowchart LR
-CH[Code host: repos, PRs] -- "ref updates, PR events" --> EL[(Event log: kept 7 days)]
-EL --> TR[Trigger service: record event, then plan]
+CH[Code host: repos, PRs] -- "ref updates, PR events" --> EL[(Code host event log: kept 7 days)]
+EL --> TR[Trigger service: record, plan, move DAG, outbox poller]
 TR -- "read YAML at sha" --> CH
-TR -- "one txn: run + all jobs" --> PG[(Postgres: runs, jobs, host leases, secrets)]
+TR -- "one txn: run + all jobs; run lock" --> PG[(Postgres: runs, jobs, host leases, secrets)]
 US[User] -- "runs, logs" --> API[API servers: runs, cancel]
 API --> PG
-PG -- "poll changes by updated_at" --> DSP[Dispatcher per pool: tenant queues, fair share]
+PG -- "poll changes by updated_at" --> DSP[Dispatcher per pool: tenant queues, fair share, 30 s autoscaling loop]
 DSP -- "assign, lease, sweep" --> PG
-RN[Host agents: lease every 10 s, 40 slots] -- "heartbeat, free slots" --> DSP
+RN[Host agents: lease every 10 s, 40 slots] -- "heartbeat, held jobs" --> DSP
 DSP -- "job, attempt n; cancels" --> RN
+DSP -- "add or drain hosts" --> RN
 RN -- "logs at end, artifacts" --> OBJ[(Object store)]
-RN -- "job done, attempt n" --> DAG[DAG updater: run lock, conditional update]
-DAG -- "unblock dependents" --> PG
-PG -- "outbox" --> ST[Status publisher: in order per run]
-ST -- "commit status" --> CH
-AS[Autoscaler: runnable jobs + 10% headroom] -- "running + allowed queued" --> PG
-AS -- "add or drain hosts" --> RN
+RN -- "job done, attempt n" --> TR
+TR -- "commit status, in order per run" --> CH
 classDef new stroke:#f60,stroke-width:3px
-class PG,DSP,RN,AS new
+class PG,DSP,RN new
 classDef ext fill:#fff,stroke:#8c8c8c
-class CH,US ext
+class CH,US,EL ext

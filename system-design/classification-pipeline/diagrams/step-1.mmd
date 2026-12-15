@@ -1,15 +1,13 @@
 flowchart LR
-CL[Client] -- "POST /v1/classify" --> API[API servers]
+CL[Client] -- "POST /v1/classify" --> API[API servers: classifier head in-process]
 CL -- "upload CSV, POST /v1/jobs" --> API
 API -- "rows, wait at most 5 ms" --> EMB[Real-time embedding pool: fixed, 6 GPUs]
 API -- "jobs" --> DB[(SQL DB: projects, jobs, chunks, results)]
-W[Batch workers: fair share by customer] -- "claim chunk, write results" --> DB
-W -- "full batches of 256, length-sorted" --> BP[Batch embedding pool: autoscaled 2-20 GPUs]
-API -- "embeddings" --> HEAD[Classifier head: per project, on CPU]
-W -- "embeddings" --> HEAD
+W[Batch workers: head in-process] -- "claim chunk, write results" --> DB
+W -- "full batches of 256" --> BP[Batch embedding pool: autoscaled 2-20 GPUs]
 API -- "below threshold: free text" --> LLM[LLM provider]
 W -- "below threshold: free text" --> LLM
 classDef new stroke:#f60,stroke-width:3px
-class EMB,DB,W,BP,HEAD new
+class API,EMB,DB,W,BP new
 classDef ext fill:#fff,stroke:#8c8c8c
 class CL,LLM ext

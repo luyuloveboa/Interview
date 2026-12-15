@@ -1,0 +1,10 @@
+flowchart LR
+U[User / AI agent: code, files] -- "exec, files" --> API[Execution API: auth, route by session]
+API -- "run in session" --> W[Worker hosts: host agent, Firecracker microVM per session, limits per exec and VM]
+IMG[(Images: S3 + host NVMe)] -- "images" --> W
+W -- "opt-in egress, tap device" --> EP[Egress proxy: allowlist, bandwidth caps, logged]
+EP --> NET[Internet: allowlisted hosts]
+classDef new stroke:#f60,stroke-width:3px
+class W,EP new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,IMG,NET ext

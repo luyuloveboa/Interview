@@ -2,11 +2,14 @@ flowchart LR
 BR[Browser] -- "*.ide.example" --> GW[Gateway: auth, route lookup, wake on connect]:::new
 BR -- "*.preview-ide.example" --> GW
 GW -- "ws_id → host_id, cached 10 s" --> PG[(Workspace DB)]
-GW -- "WebSocket / HTTP" --> HO[Host: idle detector]:::new
-GW -- "stopped? start" --> CP[Control plane: scheduler, 10% headroom]:::new
+GW -- "WebSocket / HTTP" --> HO[Host: microVMs, idle detector]:::new
+GW -- "stopped? start" --> CP[Control plane: scheduler, 10% headroom, host fencing, GC cron]:::new
 CP --> PG
 CP --> HO
-HO --> LD[Lazy loader] --> S3[(Chunk store)]
+HO --> LD[Lazy loader]
+LD --> NV[(Local NVMe chunk cache)]
+LD -- "chunks, manifests" --> S3[(Chunk store)]
+LD -- "commit if epoch matches" --> CP
 classDef new stroke:#f60,stroke-width:3px
 class GW,HO,CP new
 classDef ext fill:#fff,stroke:#8c8c8c

@@ -1,0 +1,10 @@
+flowchart LR
+CL[Client: view, reserve, pay] -- "view, reserve, pay" --> GW[API gateway: auth]
+GW --> SS[Sale service: Lua pop, then row update]
+SS -- "conditional update" --> DB[(Sale DB: Postgres, 10k unit rows, unique holder)]
+SS -- "Lua" --> RD[(Redis: free list)]
+SS -- "pay" --> PP[Payment provider: third party]
+classDef new stroke:#f60,stroke-width:3px
+class SS,DB,RD new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,PP ext

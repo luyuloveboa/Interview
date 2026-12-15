@@ -1,7 +1,6 @@
 flowchart LR
 ORD[Order service] -- "events, at least once" --> LOG[(Event log: keyed by courier)]
-LOG --> EARN[Earnings service: dedup, recompute day, diff]
-RULES[(Pay rules: versioned by day)] --> EARN
+LOG --> EARN[Earnings service: dedup, recompute day, diff, pay rules by day]
 EARN -- "event, day, delta: one txn" --> DB[(Ledger DB: events, ledger, 4 shards)]
 EARN -- "missing order after 30 min" --> ORD
 EARN -- "push day total" --> APP[Courier app]
@@ -9,11 +8,7 @@ APP -- "earnings, cash out" --> API[API servers]
 API -- "read replica" --> DB
 API -- "send money" --> PS[External payment service]
 CRON[Monday cron: pay every balance] --> PS
-LOG -- "archive" --> OBJ[(Object store: raw events)]
-CHK[Nightly recompute: last 7 days] -- "compare archive" --> OBJ
-CHK -- "compare stored events" --> DB
-CHK -- "re-publish missing" --> LOG
 classDef new stroke:#f60,stroke-width:3px
-class LOG,EARN,RULES,DB,OBJ,CHK new
+class LOG,EARN,DB new
 classDef ext fill:#fff,stroke:#8c8c8c
-class APP,PS ext
+class ORD,APP,PS ext

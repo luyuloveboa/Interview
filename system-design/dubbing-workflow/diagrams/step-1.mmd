@@ -1,12 +1,11 @@
 flowchart LR
-ED[Editor browser: editors, reviewers, actors] -- "edit, upload take" --> API[Edit service: new version + flag dependents]
-API -- "one txn, up to 20 rows" --> DB[(SQL per project: versions, cells, change log)]
-DB -- "outbox: voice or glossary" --> FAN[Fan-out worker: flag cells in 500s]
-FAN --> DB
+ED[Editor browser: editors, reviewers, actors] -- "edit, upload take" --> API[Edit service: new version + flag dependents, outbox loop]
+API -- "one txn, up to 20 rows" --> DB[(SQL per project: versions, cells, change log, outbox)]
+API -- "outbox: voice change, flag in 500s" --> DB
 API -- "stale machine outputs" --> W[Pipeline worker: ASR, MT, TTS, mix]
 W -- "new draft versions" --> API
 W --> OS[(Object store: clips, tracks)]
 classDef new stroke:#f60,stroke-width:3px
-class API,DB,FAN new
+class API,DB new
 classDef ext fill:#fff,stroke:#8c8c8c
 class ED ext

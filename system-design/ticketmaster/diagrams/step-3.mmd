@@ -1,0 +1,16 @@
+flowchart LR
+CL[Client: web / app, browse, search, book] -- "pages, details, seat map" --> CDN[CDN: pages, event details, stale-while-revalidate]
+CL --> GW[API gateway: auth, rate limit]
+CDN -- "miss" --> EV[Event service: pages, search, purges CDN on change]
+GW -- "search" --> EV
+GW -- "seats, hold, confirm" --> BK[Booking service: SKIP LOCKED hold, confirm, reconciler 1 min]
+EV -- "events, venues" --> PG[(Postgres primary + sync standby: tickets held / sold, bookings)]
+EV -- "index after commit, query" --> ES[(Elasticsearch: one doc per event)]
+EV -- "badges" --> RD[(Redis: seat states per event)]
+BK -- "claim seats, 15 min hold" --> PG
+BK -- "seat states" --> RD
+BK -- "charge once, key booking_id" --> PAY[Payment provider: Stripe / Adyen]
+classDef new stroke:#f60,stroke-width:3px
+classDef ext fill:#fff,stroke:#8c8c8c
+class CDN,RD new
+class CL,PAY ext

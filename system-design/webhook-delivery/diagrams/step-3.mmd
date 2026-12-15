@@ -1,25 +1,21 @@
 flowchart LR
 SVC[Internal services: outbox + relay] -- "event_id, acks=all" --> EK[Kafka events topic: by account]
 EK --> FO[Fan-out: cached subscriptions]
-FO -- "registry change stream" --> PG[(Postgres registry: endpoints, encrypted secrets)]
+FO -- "registry change stream" --> PG[(Postgres: registry, encrypted secrets, pending rows)]
 FO -- "event + delivery rows" --> LOG[(Cassandra: events, every attempt 30 d)]
 FO -- "one per endpoint" --> DK[Kafka deliveries topic: by endpoint]
-DK --> W[Delivery workers: HMAC sign each attempt]
+DK --> W[Delivery workers: HMAC sign, fixed IPs, no private ranges]
 W -- "secret, cached" --> PG
 W -- "decrypt on cache miss" --> KMS[KMS: envelope keys]
-W -- "signed POST" --> EG[Egress proxies: fixed IPs, no private ranges]
-EG --> EP[Customer endpoints]
+W -- "signed POST" --> EP[Customer endpoints]
 W -- "code, latency, 1 KB response" --> LOG
-W -- "failed, overflow, breaker: park" --> RS[(Retry store: Postgres, endpoint health)]
-POL[Retry poller: probes, healthy only, disable] -- "due rows, lease" --> RS
-POL -- "re-produce, one window" --> DK
-POL -- "failing 3 days: disable" --> PG
-POL -- "email the owner" --> NS[Notification system]
-CU[Customer dashboard] -- "log, replay, rotate" --> API[Webhook API: log, replay jobs, rotate]
-API -- "rotate secret" --> PG
+W -- "failed, overflow, breaker: park" --> PG
+W -- "healthy only, one window, rate cap" --> DK
+W -- "failing 3 days: email the owner" --> NS[Notification system]
+CU[Customer dashboard] -- "log, replay, rotate" --> API[Webhook API: log, range replay, rotate]
+API -- "rotate secret, replay: pending rows" --> PG
 API -- "read attempts" --> LOG
-API -- "replay: pending rows" --> RS
 classDef new stroke:#f60,stroke-width:3px
-class PG,LOG,W,KMS,EG,API new
+class PG,LOG,W,KMS,API new
 classDef ext fill:#fff,stroke:#8c8c8c
-class EP,CU ext
+class EP,CU,NS,KMS ext

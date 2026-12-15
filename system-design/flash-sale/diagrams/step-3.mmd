@@ -1,0 +1,13 @@
+flowchart LR
+CL[Client: view, reserve, pay] -- "item page, status" --> CDN[CDN: static page, status JSON 1 s]
+CL -- "reserve, pay" --> GW[API gateway: per-user, per-IP limits, token bucket per sale]
+CDN -- "miss" --> GW
+GW --> SS[Sale service: sweeper, webhooks, reconciliation, sold-out flag]
+SS -- "conditional update" --> DB[(Sale DB: unit rows + expiry index)]
+SS -- "Lua; re-add released units" --> RD[(Redis: free list)]
+SS -- "intent, capture, cancel" --> PP[Payment provider: third party]
+PP -- "signed webhook" --> SS
+classDef new stroke:#f60,stroke-width:3px
+class SS,DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,PP ext

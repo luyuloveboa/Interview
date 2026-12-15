@@ -1,0 +1,12 @@
+flowchart LR
+CL[Client: board, clock, sends moves] -- "HTTP" --> GWY[API gateway: match, ranks, auth, rate limit]
+CL -- "WebSocket: moves" --> GS[Game service: validates moves, relays to opponent]
+GWY -- "match" --> MM[Matchmaking: pairs by rating]
+GWY -- "ranks" --> RS[Rating service: ratings, leaderboard]
+MM -- "rating" --> RS
+MM -- "create game" --> GDB[(Game DB: Postgres, games, moves)]
+GS -- "save move" --> GDB
+GS -- "ended" --> RS
+RS -- "SQL" --> RDB[(Rating DB: Postgres, players, ratings)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

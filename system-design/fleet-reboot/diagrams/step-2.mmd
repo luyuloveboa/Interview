@@ -1,9 +1,7 @@
 flowchart LR
-OP[Operator] -- "POST /rollouts: waves, limits" --> CTL[Controller: state machine, deadline per state]
-CTL -- "task rows" --> DB[(SQL DB: rollouts, machine tasks)]
-PL[Planner: sliding window per cluster] -- "recount, admit under budgets" --> DB
-PL -- "in repair, reservations" --> INV[(Inventory: repair status, reservations)]
-GATE[Wave gate: over 3% failed pauses] -- "pause or next wave" --> PL
+OP[Operator] -- "POST /rollouts: waves, limits" --> CTL[Controller: planner, gate, state machine with deadlines]
+CTL -- "row lock, admit, task rows" --> DB[(SQL DB: rollouts, machine tasks)]
+CTL -- "in repair, reservations" --> INV[(Inventory: repair status, reservations)]
 CTL -- "cordon, drain with grace" --> SCH[Job scheduler]
 SCH -- "checkpoint, requeue" --> M[GPU machines: node agent, A/B boot slots]
 CTL -- "install spare slot, reboot, verify" --> M

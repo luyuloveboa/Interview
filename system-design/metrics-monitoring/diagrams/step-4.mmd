@@ -1,0 +1,18 @@
+flowchart LR
+AG[Agents 500k hosts: batch 5 s, disk buffer, retry] -- "push" --> ING[Ingestion service: rate and new-series caps]
+ING -- "produce, acks=all" --> K[Kafka: points by series_id, RF 3]
+K -- "consume" --> TS[(TSDB shards x3: head, compaction after late window)]
+TS -- "blocks, 5 min and 1 h rollups" --> S3[(Block store: S3, raw + rollups)]
+UI[Dashboard UI: charts, alert rules] -- "dashboards, rules" --> API[API service: dashboards, rules]
+API -- "query" --> Q[Querier: picks resolution by range]
+Q -- "last 2 h" --> TS
+Q -- "blocks, rollups" --> S3
+API -- "save rule" --> RDB[(Rule DB: Postgres, alert_state = outbox)]
+AE[Alert evaluators x50 shards: leader + standby, watermark, notify loop] -- "rule queries every 10 s" --> Q
+AE -- "CAS on lease epoch; claim, mark" --> RDB
+AE -- "consumer lag watermark" --> K
+AE -- "send with dedup key" --> PR[Providers: email, Slack, PagerDuty]
+classDef new stroke:#f60,stroke-width:3px
+class AE,RDB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class AG,UI,PR ext

@@ -1,0 +1,17 @@
+flowchart LR
+CL[Client: counts down, snaps to server times] -- "HTTP" --> GWY[API gateway: match, ranks, auth, rate limit]
+CL -- "WebSocket to owner" --> GS[Game server: one actor per game, owns clocks, ply = next]
+GS -- "lease" --> ET[(Game ownership: etcd, shard to server, epoch)]
+GWY -- "join, long-poll" --> MM[Matchmaking: owner from cached shard map, returns its address]
+MM -- "shard map" --> ET
+GWY -- "ranks" --> RS[Rating service: ratings, leaderboard]
+MM -- "rating" --> RS
+MM -- "join, sweep, claim pair" --> RD[(Redis: match queue, sorted set per time control)]
+MM -- "create game + active_game rows" --> GDB[(Game DB: Postgres, games, moves, active_game)]
+GS -- "save move" --> GDB
+GS -- "ended" --> RS
+RS -- "SQL" --> RDB[(Rating DB: Postgres, players, ratings)]
+classDef new stroke:#f60,stroke-width:3px
+class CL,GS,ET,MM new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

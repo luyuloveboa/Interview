@@ -1,21 +1,19 @@
 flowchart LR
-SCH[Scheduler: lease due sources every 1 s] -- "SKIP LOCKED, lease_seq" --> DB[(Postgres: sources, publishers)]
-SCH -- "fetch tasks, Kafka keyed by host" --> F[Fetchers: one owner per host, robots, 304s]
+F[Fetchers: lease loop, one owner per host, enrich] -- "lease due sources, SKIP LOCKED" --> DB[(Postgres: sources, publishers)]
+F -- "fetch tasks keyed by host" --> K[Kafka: fetch tasks by host, articles by language]
+K -- "tasks for my hosts" --> F
 F -- "conditional GET, 1 s gap" --> PUB[Publisher sites: feeds, APIs, pages]
 PUB -- "push: API, feed hub" --> F
 F -- "new interval, etag if lease_seq" --> DB
-F -- "claim URL in url_seen" --> KV[(Key-value store: articles, stories, members)]
-F -- "new items" --> RAW[Kafka: raw articles]
-RAW --> EN[Enrich workers: language, topics, SimHash, embedding]
-EN -- "own columns only" --> KV
-EN -- "article text" --> OS[(Object storage: text, clusterer snapshots)]
-EN -- "Kafka keyed by language" --> CL[Story clusterer: one per language, SimHash, kNN]
+F -- "new articles keyed by language" --> K
+F -- "enriched article row" --> KV[(Key-value store: articles, stories, members)]
+F -- "article text" --> OS[(Object storage: text, clusterer snapshots)]
+K -- "articles of my language" --> CL[Story clusterer: one per language, SimHash, kNN]
 CL -- "dup_of, story_id, member" --> KV
 CL -- "state + offset every 10 min" --> OS
-CL -- "story changed" --> SK[Kafka: story updates]
 APP[App] -- "GET /feed, /topics, /stories" --> API[Feed API]
 API -- "ORDER BY time, OFFSET n" --> KV
 classDef new stroke:#f60,stroke-width:3px
-class KV,OS,CL,SK new
+class K,KV,OS,CL new
 classDef ext fill:#fff,stroke:#8c8c8c
 class PUB,APP ext

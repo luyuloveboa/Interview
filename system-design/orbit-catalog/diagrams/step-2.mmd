@@ -1,17 +1,15 @@
 flowchart LR
-SEN[Sensors at sites: GPS-disciplined clocks] -- "measurements, time quality" --> GW[Site gateway: tracklet ids, 14-day journal]
-GW -- "batches over mTLS, newest lane first" --> ING[Ingest API: insert if absent, ack after commit]
-ING -- "acked ids" --> GW
-ING -- "state new" --> PG[(Postgres + sync standby: tracklets, objects, fit queue, history)]
-CAL[Calibration job: daily bias from reference sats] -- "degraded sensors, dirty objects" --> PG
+SEN[Sensors at sites: GPS-disciplined clocks] -- "measurements, time quality" --> GW[Site gateway: random ids, 14-day journal]
+GW -- "batches over mTLS, newest first" --> API[API: insert if absent, ack after commit; reads]
+API -- "acked ids" --> GW
+API -- "state new" --> PG[(Postgres + sync standby: tracklets, objects, fit queue, history)]
+PL[Planner worker: daily calibration cron] -- "degraded sensors, dirty objects" --> PG
 PG -- "change feed by catalog_seq" --> AW[Association workers: catalog in memory, sieve, gate]
 AW -- "claim new; match + dirty row" --> PG
-FW[Orbit fitters: re-fit window from stored set] -- "claim dirty; orbit, version check" --> PG
-LK[UCT linker, single: new objects, maneuvers] -- "uct to associated" --> PG
+FW[Orbit fitters: re-fit from stored set; leased linker job] -- "claim dirty; orbit, version check; new objects" --> PG
 TSK[Tasker: daily plan] -- "plans" --> SEN
-USR[Operators, screening] -- "GET objects" --> API[Catalog API]
-API --> PG
+USR[Operators, screening] -- "GET objects" --> API
 classDef new stroke:#f60,stroke-width:3px
-class PG,AW,FW,LK new
+class PG,AW,FW new
 classDef ext fill:#fff,stroke:#8c8c8c
 class SEN,USR ext

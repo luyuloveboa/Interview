@@ -1,14 +1,12 @@
 flowchart LR
-FE[Browser SPA: collapsed docs, token count worker] -- "save draft, check missing hashes" --> API[API servers: confirm uploads, part cache]
+FE[Browser SPA: hashes docs, uploads missing parts] -- "save draft, check missing hashes" --> API[API servers: confirm uploads, part cache, weekly blob GC]
 FE -- "presigned PUT, missing parts only" --> OBJ[(Object store: parts and outputs over 16 KB)]
-API -- "draft row, versions, small blobs" --> PG[(Postgres: drafts, versions, blobs, share links)]
-API -- "parts by hash, long outputs" --> OBJ
+API -- "draft row, versions, small blobs, GC mark" --> PG[(Postgres: drafts, versions, blobs, share links)]
+API -- "parts by hash, long outputs, GC sweep" --> OBJ
 API -- "stream" --> GW[LLM gateway: org limits, metering]
 GW --> M[Model APIs]
 V[Viewer with share token] -- "read-only, fork" --> API
-GC[Blob GC: weekly mark and sweep] --> PG
-GC --> OBJ
 classDef new stroke:#f60,stroke-width:3px
-class FE,API,OBJ,PG,GC new
+class FE,API,OBJ,PG new
 classDef ext fill:#fff,stroke:#8c8c8c
 class FE,M,V ext

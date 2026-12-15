@@ -1,15 +1,11 @@
 flowchart LR
-CL[Client] -- "submit, poll progress" --> API[API servers: validate pipelines]
-API -- "batch row, split into tasks" --> PG[(Postgres x4 shards: batches, tasks, progress)]
-W[Workers: lease, 48 GB memory admission] -- "lease, finish if attempt matches" --> PG
-W -- "header bytes" --> PR[Header probe: estimate peak memory]
-PR -- "over 100 MP or 4 GB: fail" --> W
-W -- "fork, pipes" --> SB[Sandboxed child per task: cgroup, no network]
+CL[Client] -- "submit, poll progress" --> API[API servers: validate pipelines, sweeper loop every 5 s]
+API -- "batch row; requeue expired, finalize" --> PG[(Postgres x4 shards: batches, tasks, chunk progress)]
+W[Workers: header probe, 48 GB memory admission, sandboxed child per task] -- "lease, finish if attempt matches" --> PG
 W -- "read input, HEAD or PUT by hash" --> OBJ[(Object store: content-addressed outputs)]
-SW[Sweeper: every 5 s] -- "requeue expired, finalize batches" --> PG
-SW -- "results file" --> OBJ
-SW -- "webhook, at least once" --> CL
+API -- "results file" --> OBJ
+API -- "webhook, at least once" --> CL
 classDef new stroke:#f60,stroke-width:3px
-class W,PR,SB new
+class W new
 classDef ext fill:#fff,stroke:#8c8c8c
 class CL ext

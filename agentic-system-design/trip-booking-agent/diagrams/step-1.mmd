@@ -1,10 +1,9 @@
 flowchart LR
-U[User: chat, tap Approve] -- "chat" --> CS[Planner: LLM loop, read tools only]
+U[User: chat, tap Approve] -- "chat" --> CS[Planner: read tools, search library, quote code]
 CS -- "LLM calls" --> LLM[LLM provider]
-CS -- "search only" --> P[Partner APIs: airlines, hotels]
-CS -- "propose_itinerary handles" --> QS[Quote builder: total in code, 15 min expiry]
-QS -- "quote row" --> DB[(SQL DB: chats, quotes, bookings)]
-CS -- "save chat" --> DB
+CS -- "cached search, 5 to 15 min TTL" --> RD[(Redis cache: results by handle)]
+CS -- "search only, 4 s deadline" --> P[Partner APIs: airlines, hotels]
+CS -- "chat, quote rows" --> DB[(SQL DB: chats, quotes, bookings)]
 U -- "Approve: quote_id + hash" --> BA[Booking API: checks quote, inserts booking]
 BA -- "booking row" --> DB
 DB -- "approved bookings" --> BW[Booking workers: only write credentials]
@@ -12,6 +11,6 @@ BW -- "traveler ids" --> V[(Traveler vault: passport details)]
 BW -- "book" --> P
 BW -- "authorize, capture" --> PSP[Payment provider]
 classDef new stroke:#f60,stroke-width:3px
-class CS,QS,DB,BA,BW,V new
+class CS,RD,DB,BA,BW,V new
 classDef ext fill:#fff,stroke:#8c8c8c
 class U,LLM,P,PSP ext

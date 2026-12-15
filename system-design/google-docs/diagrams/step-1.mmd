@@ -1,0 +1,9 @@
+flowchart LR
+CL[Client: one op in flight, transforms incoming ops] -- "HTTP: create, open" --> DS[Document service: create, open, ACL check]
+DS --> DDB[(Document DB: Postgres, docs + ACLs)]
+CL -- "op + base_rev, cursors" --> COL[Collaboration service: OT sequencer, cursors coalesced in memory]
+COL -- "append (rev)" --> OPLOG[(Op log: every edit, in order)]
+classDef new stroke:#f60,stroke-width:3px
+class CL,COL new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

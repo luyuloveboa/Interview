@@ -1,0 +1,8 @@
+flowchart LR
+CL[Clients: SDK, apps] -- "runs, events" --> AS[Agent service: runs the loop in-process]
+AS -- "save" --> PG[(Postgres: runs, messages)]
+AS -- "model calls" --> LLM[LLM Gateway: models, prompt cache]
+AS -- "tool calls" --> TB[Tool backends: sandboxes, web, customer APIs]
+classDef new stroke:#f60,stroke-width:3px
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,LLM,TB ext

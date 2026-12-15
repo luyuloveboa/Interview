@@ -5,9 +5,7 @@ API -- "ORDER BY score or created_at, OFFSET" --> PG
 AGG[Count aggregator: per shard, every 1 s] -- "sum deltas, update counts, delete" --> PG
 AGG -- "new counts, set-if-newer" --> RC[(Redis: review rows with counts)]
 API -- "reviews with counts, miss to replica" --> RC
-RWD[Monthly reward job: on shard replicas] -- "count eligible upvotes" --> PG
-RWD -- "payout, key author + month" --> PAY[Payment service]
 classDef new stroke:#f60,stroke-width:3px
-class PG,AGG,RC,RWD new
+class PG,AGG,RC new
 classDef ext fill:#fff,stroke:#8c8c8c
-class CL,PAY ext
+class CL ext

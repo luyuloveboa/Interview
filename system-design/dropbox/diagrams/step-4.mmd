@@ -1,0 +1,16 @@
+flowchart LR
+CL[Client: uploads changed chunks, cursor per namespace] -- "metadata, shares, GET /changes" --> GW[API gateway: auth, rate limit]
+GW -- "upload-urls, download-urls, changes" --> FS[File service: membership check, share task, outbox relay]
+FS -- "copy rows, flip location, relay outbox" --> DB[(Metadata DB: members both ways, change log)]
+FS -- "signed URLs after membership check" --> CL
+CL -- "chunks" --> ED[Edge network: CloudFront, S3 accel]
+ED -- "chunks" --> S3[(Blob store: S3, one object per chunk)]
+S3 -- "chunk landed" --> FS
+FS -- "zero refs after 30 days: delete" --> S3
+FS -- "publish: namespace changed" --> RD[(Registry: Redis pub/sub by namespace)]
+RD -- "hints" --> NS[Notification service: WebSocket per device]
+NS -- "WebSocket hint" --> CL
+classDef new stroke:#f60,stroke-width:3px
+class FS,DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

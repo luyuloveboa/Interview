@@ -1,0 +1,10 @@
+flowchart LR
+CL[Client: web / app, browse, search, book] --> GW[API gateway: auth, rate limit]
+GW -- "view, search" --> EV[Event service: event pages, SQL LIKE search]
+GW -- "book" --> BK[Booking service: picks seats, charges]
+EV -- "events, venues" --> PG[(Postgres: events, venues, tickets, bookings)]
+BK -- "hold, confirm" --> PG
+BK -- "charge" --> PAY[Payment provider: Stripe / Adyen]
+classDef new stroke:#f60,stroke-width:3px
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,PAY ext

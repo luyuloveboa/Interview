@@ -1,16 +1,11 @@
 flowchart LR
-CL[Puzzle app or user] -- "POST grid + clues" --> API[API servers: solve inside the request]
+CL[Puzzle app or user] -- "POST grid + clues" --> API[API servers: candidates, bitset index, DFS fill search with top 20 fills]
 API -- "best fill + confidence per entry" --> CL
-API -- "all clues, one batch" --> CAND[Candidate library: ranked answers per slot]
-CAND -- "lookup, fill on miss" --> RC[(Redis: clue candidate cache)]
-CAND -- "exact clue match counts" --> PG[(Postgres: past clues and answers)]
-CAND -- "clue batch on miss" --> GPU[Clue model on GPUs: top 200 per clue]
-WL[(Word list: rebuilt daily with new answers)] -- "built daily" --> IDX[Pattern index: bitset per length, position, letter]
-API -- "grid, givens, candidates" --> SRCH[Fill search: propagate, fewest-live slot, LDS]
-SRCH -- "live sets: AND bitsets" --> IDX
-SRCH -- "full fill beats 20th best" --> BEST[Top 20 full fills: bound, confidence]
-BEST -- "deadline or no gain" --> API
+API -- "lookup, fill on miss" --> RC[(Redis: clue candidate cache)]
+API -- "exact clue match counts" --> PG[(Postgres: past clues and answers)]
+API -- "clue batch on miss" --> GPU[Clue model on GPUs: top 200 per clue]
+OBJ[(Object store: word list, rebuilt daily)] -- "load list, build index" --> API
 classDef new stroke:#f60,stroke-width:3px
-class API,SRCH,BEST new
+class API new
 classDef ext fill:#fff,stroke:#8c8c8c
 class CL ext

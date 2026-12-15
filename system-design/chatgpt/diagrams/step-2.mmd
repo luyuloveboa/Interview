@@ -1,0 +1,18 @@
+flowchart LR
+C[Client: web / mobile, POST to send, SSE to receive] -- "send" --> GW[API gateway (Envoy): auth, JWT to user_id, requests per minute]
+GW --> Chat[Chat service: reserves tokens after building context]
+Chat -- "input check" --> Mod[Moderation: input before GPU, output every ~32 tokens]
+Chat -- "save, load history" --> DB[(Conversation DB: Cassandra, checkpoints every ~2 s)]
+Chat -- "reserve / settle by generation_id" --> R[(Redis: stream buffer, token buckets, queues)]
+Chat -- "enqueue" --> Sch[GPU scheduler: queue by model + priority, admit by KV-cache memory]
+Sch -- "queues" --> R
+Sch -- "place, cancel" --> GPU[GPU model pools: vLLM, large + small fallback]
+GPU -- "output check" --> Mod
+GPU -- "checked text only: checkpoint + final, tokens" --> DB
+GPU -- "XADD checked steps, ID = offset" --> R
+R -- "XREAD from Last-Event-ID" --> SG[Streaming gateway: Go, SSE, checks stream token]
+SG -- "SSE" --> C
+classDef new stroke:#f60,stroke-width:3px
+class GW,Chat,R,Sch,GPU new
+classDef ext fill:#fff,stroke:#8c8c8c
+class C ext

@@ -2,21 +2,14 @@ flowchart LR
 CL[Puzzle app or user] -- "POST /solves" --> API[API servers: puzzle_key, lookup, enqueue, SSE]
 API -- "server-sent events" --> CL
 API -- "lookup solution; poll latest fill" --> RC[(Redis: candidates, solutions, latest fill)]
-API -- "miss: insert or join open job" --> PG[(Postgres: past clues, solve jobs with lane)]
-PUB[Publisher upload before release] -- "pre-solve, batch lane" --> PG
-PG -- "lease: SKIP LOCKED, interactive first" --> W[Solver workers: lease, 4 seeds per job]
-W -- "all clues, one batch" --> CAND[Candidate library: ranked answers per slot]
-CAND -- "lookup, fill on miss" --> RC
-CAND -- "exact clue match counts" --> PG
-CAND -- "clue batch on miss" --> GPU[Clue model on GPUs: top 200 per clue]
-WL[(Word list: rebuilt daily with new answers)] -- "built daily" --> IDX[Pattern index: bitset per length, position, letter]
-W -- "4 searches on 4 cores" --> SRCH[Fill search: propagate, fewest-live slot, LDS]
-SRCH -- "live sets: AND bitsets" --> IDX
-SRCH -- "full fill beats 20th best" --> BEST[Shared top 20 fills: across 4 seeds]
-BEST -- "each better fill" --> W
-W -- "latest fill, solution: compare-and-set" --> RC
-W -- "final solution" --> OBJ[(Object store: solutions)]
+API -- "miss: insert or join open job" --> PG[(Postgres: past clues, solve jobs)]
+PG -- "lease: SKIP LOCKED, oldest first" --> W[Solver workers: candidates, bitset index, fill search, 4 seeds per job]
+W -- "exact clue match counts" --> PG
+W -- "clue batch on miss" --> GPU[Clue model on GPUs: top 200 per clue]
+W -- "candidate cache; latest fill, solution: compare-and-set" --> RC
+W -- "final solution" --> OBJ[(Object store: word list, solutions)]
+OBJ -- "load word list" --> W
 classDef new stroke:#f60,stroke-width:3px
-class API,RC,PG,PUB,W,BEST,OBJ new
+class API,RC,PG,W,OBJ new
 classDef ext fill:#fff,stroke:#8c8c8c
-class CL,PUB ext
+class CL ext

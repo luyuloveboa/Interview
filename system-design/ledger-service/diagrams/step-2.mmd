@@ -1,16 +1,12 @@
 flowchart LR
 C[Callers: outbox, same key, batch posts] -- "POST /transactions, idempotency key" --> API[Ledger API: lock only floored decreases]
 API -- "owner to shard, cached" --> DIR[(Directory: merchant to shard)]
-API -- "locked check or unrolled append" --> PG[(Postgres x32 shards: balances, entries, unrolled)]
-PG -- "commit waits for either standby" --> SB[(2 standbys per shard: other zones)]
-PG -- "outbox: pending transfer" --> TW[Transfer worker: cross-shard leg 2]
-TW -- "leg 2, key = txn_id + leg" --> PG
-RO[Roller per shard: every second] -- "delete unrolled, add sums" --> PG
-PG -- "async replication" --> RR[(Read replica per shard: lagging)]
+API -- "locked check or unrolled append" --> PG[(Postgres x32 shards: balances, entries, unrolled; standbys, async replica)]
+PG -- "pending transfers, unrolled rows" --> SW[Shard worker: leg 2, roller every second]
+SW -- "leg 2, delete unrolled and add sums" --> PG
 D[Merchant dashboard] -- "balance, entries" --> API
-API -- "list and history views" --> RR
 FIN[Finance: compare totals with processor report] --> PG
 classDef new stroke:#f60,stroke-width:3px
-class C,API,PG,RO,RR new
+class C,API,PG,SW new
 classDef ext fill:#fff,stroke:#8c8c8c
 class FIN ext

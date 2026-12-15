@@ -1,26 +1,17 @@
 flowchart LR
-CL[Client app] -- "POST /uploads, complete" --> API[API servers: sign URLs, share links, purge]
-CL -- "PUT parts, presigned, resumable" --> STG[(Staging bucket: staging/upload_id)]
+CL[Client app] -- "POST /uploads, complete" --> API[API servers: sign URLs, purge, CDN origin resizes on demand]
+CL -- "PUT parts, presigned, resumable" --> OS[(Object store: staging, blobs, renditions by blob)]
 API -- "job keyed by upload_id" --> Q[Processing queue]
-Q --> W[Workers: hash, phash, 256 + 1080 px renditions]
-W -- "read canonical bytes" --> STG
-W -- "hash to blob, add ref" --> BDB[(Blob DB: by hash, refs, phash)]
-W -- "new blob + renditions" --> OS[(Object store: blobs, renditions by blob)]
-W -- "own library by band keys" --> DB[(SQL database: images + delete outbox)]
-W -- "public images, 66 keys" --> NDX[(Public near-dup index: 2 x 32-bit bands)]
-W -- "match known-bad" --> MOD[(Known-bad list: moderation)]
-API -- "mark deleted + unref" --> DB
-API -- "made public or private" --> NDX
+Q --> W[Workers: hash, phash, renditions, outbox relay, 35-day sweeper]
+W -- "staged bytes, new blob + renditions, delete swept bytes" --> OS
+W -- "blob + ref, unref, refcount, sweep" --> DB[(SQL database: images + delete outbox, blobs + refs)]
+API -- "mark deleted + unref outbox" --> DB
 V[Viewer] -- "get signed URL, share token" --> API
 V -- "/i/ public, /p/ signed" --> CDN[CDN: keyed by image, signature on /p/]
 API -- "purge on delete or private" --> CDN
-CDN -- "miss" --> IMG[Image service: image to blob, resize on demand]
-IMG -- "visibility, blob_id" --> DB
-IMG --> OS
-GC[Ref jobs: outbox relay, audit, 35-day sweeper] -- "read outbox, audit refs" --> DB
-GC -- "unref, refcount, deleting" --> BDB
-GC -- "delete bytes" --> OS
+CDN -- "miss: image to blob, resize" --> API
+API -- "renditions" --> OS
 classDef new stroke:#f60,stroke-width:3px
-class API,W,OS,DB,CDN,IMG,GC new
+class API,W,OS,DB,CDN new
 classDef ext fill:#fff,stroke:#8c8c8c
 class CL,V,CDN ext

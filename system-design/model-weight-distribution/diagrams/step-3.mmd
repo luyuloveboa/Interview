@@ -10,6 +10,7 @@ RS --> LF[Leaves]
 AG[Agent: verify each piece, persist bitmap, endgame, atomic rename]:::new
 AG --- RS
 AG --- LF
+AG -. "announce / peers, caps" .-> TR
 AG -- "staged / failed" --> CO
 classDef new stroke:#f60,stroke-width:3px
 class TR,AG,CO new

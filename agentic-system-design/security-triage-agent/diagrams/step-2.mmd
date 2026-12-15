@@ -2,18 +2,14 @@ flowchart LR
 COL[Tenant collectors] -- "POST /ingest" --> ING[Ingest API: per-tenant quota, normalize]
 ING -- "key = tenant + entity" --> LOG[(Log: partitioned, 3 days)]
 LOG --> SP[Stream processor x8: rules, detectors, RocksDB]
-SP -- "checkpoint every 60 s" --> OS[(Object store)]
-LOG -- "loader" --> LS[(Log store: logs, profile and intel tables)]
+SP -- "checkpoint every 60 s" --> OS[(Object store: checkpoints, large tool results)]
+LOG -- "loader" --> LS[(Log store: logs and intel, 30 days)]
 SP -- "signals, idempotent upsert" --> DB[(Cases DB: cases = triage queue, agent steps)]
-SCH[Batch jobs: hourly late rules, nightly profiles] -- "query, write tables" --> LS
-SCH -- "signals" --> DB
-W[Triage workers: agent loop per case, budget] -- "claim SKIP LOCKED, fenced writes" --> DB
-W -- "small model, big on escalation" --> LLM[LLM gateway: small and big models]
-W -- "read-only tool calls" --> TS[Tool server: search_logs, profiles, intel]
-TS -- "query" --> LS
-TS -- "related signals" --> DB
+W[Triage workers: agent loop per case, budget, tool library] -- "claim SKIP LOCKED, fenced writes" --> DB
+W -- "small model, big on escalation" --> LLM[LLM API: small and big models]
+W -- "read-only tools: search, profile, intel" --> LS
 DB -- "verdicts, untriaged overflow" --> AQ[Analyst console: cases by severity]
 classDef new stroke:#f60,stroke-width:3px
-class LS,DB,SCH,W,LLM,TS,AQ new
+class OS,LS,DB,W,AQ new
 classDef ext fill:#fff,stroke:#8c8c8c
-class COL ext
+class COL,LLM ext

@@ -1,12 +1,11 @@
 flowchart LR
 APP[Web and mobile apps] -- "views, edits, RSVP, free/busy" --> API[Calendar API: routes by org, expands rule past horizon]
-API -- "org to shard, cached" --> DIR[(Shard directory: org to shard)]
 API -- "rule edit: upsert instances" --> PG[(Postgres shards x16: + rrule, occurrences 12 months)]
-MAT[Materializer per shard: extend to 13 months] -- "series under 11 months" --> PG
+WK[Shard worker: materializer loop] -- "extend series under 11 months to 13" --> PG
 API -- "invite and update emails, inside the request" --> MAIL[Email sender]
 CRON[Reminder cron, every minute] -- "scan upcoming events" --> PG
 CRON --> PUSH[Push and email]
 classDef new stroke:#f60,stroke-width:3px
-class API,PG,MAT new
+class API,PG,WK new
 classDef ext fill:#fff,stroke:#8c8c8c
 class APP ext

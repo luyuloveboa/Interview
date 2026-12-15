@@ -1,0 +1,7 @@
+flowchart LR
+CL[Client: polls every minute] -- "upload, download, share" --> GW[API gateway: auth, rate limit]
+GW --> FS[File service: bytes in and out]
+FS -- "metadata, share rows" --> DB[(Metadata DB: files, shares)]
+FS -- "whole file bytes" --> S3[(Blob store: S3)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

@@ -1,0 +1,7 @@
+flowchart LR
+C[Client: web / mobile, request and reply share one connection] -- "request + tokens, one connection" --> GW[API gateway (Envoy): auth, TLS, JWT to user_id]
+GW --> Chat[Chat service: owner check, saves + loads chats, context within token budget]
+Chat -- "save, load history" --> DB[(Conversation DB: Cassandra, key conversation_id + bucket)]
+Chat -- "history + prompt" --> LLM[LLM inference: vLLM on Kubernetes]
+classDef ext fill:#fff,stroke:#8c8c8c
+class C ext

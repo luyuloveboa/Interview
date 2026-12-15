@@ -1,0 +1,10 @@
+flowchart LR
+M[Merchant server: makes intent with secret key] -- "create intent, Idempotency-Key" --> GW[API gateway: Envoy, API key to merchant_id]
+C[Client app: sends raw card, insecure] -- "confirm, Idempotency-Key" --> GW
+GW --> PS[Payment service: idempotency, intent CAS, one attempt per PSP call]
+PS -- "record + CAS + attempt in one transaction" --> DB[(Payment DB: Aurora PostgreSQL, intents, attempts, idempotency records, ledger)]
+PS -- "attempt_id = PSP idempotency key" --> PSP[PSP: external processor]
+classDef new stroke:#f60,stroke-width:3px
+class PS,DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class M,C,PSP ext

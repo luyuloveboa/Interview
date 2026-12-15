@@ -1,0 +1,8 @@
+flowchart LR
+CL[Client: view, reserve, pay] -- "view, reserve, pay" --> GW[API gateway: auth]
+GW --> SS[Sale service: view, reserve, pay]
+SS -- "lock row, insert" --> DB[(Sale DB: Postgres, sale row, holds)]
+SS -- "pay" --> PP[Payment provider: third party]
+classDef new stroke:#f60,stroke-width:3px
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,PP ext

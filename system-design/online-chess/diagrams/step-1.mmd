@@ -1,0 +1,15 @@
+flowchart LR
+CL[Client: board, clock, sends moves] -- "HTTP" --> GWY[API gateway: match, ranks, auth, rate limit]
+CL -- "WebSocket: moves" --> GS[Game service: validates moves, relays to opponent]
+GWY -- "join, long-poll" --> MM[Matchmaking: leader per time control, Lua claim]
+GWY -- "ranks" --> RS[Rating service: ratings, leaderboard]
+MM -- "rating" --> RS
+MM -- "join, sweep, claim pair" --> RD[(Redis: match queue, sorted set per time control)]
+MM -- "create game + active_game rows" --> GDB[(Game DB: Postgres, games, moves, active_game)]
+GS -- "save move" --> GDB
+GS -- "ended" --> RS
+RS -- "SQL" --> RDB[(Rating DB: Postgres, players, ratings)]
+classDef new stroke:#f60,stroke-width:3px
+class MM,RD,GDB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

@@ -1,18 +1,16 @@
 flowchart LR
-CH[Code host: repos, PRs] -- "ref updates, PR events" --> EL[(Event log: kept 7 days)]
-EL --> TR[Trigger service: record event, then plan]
+CH[Code host: repos, PRs] -- "ref updates, PR events" --> EL[(Code host event log: kept 7 days)]
+EL --> TR[Trigger service: record, plan, move DAG, outbox poller]
 TR -- "read YAML at sha" --> CH
-TR -- "one txn: run + all jobs" --> PG[(Postgres: events, runs, jobs, outbox, secrets)]
+TR -- "one txn: run + all jobs; run lock" --> PG[(Postgres: events, runs, jobs, outbox, secrets)]
 US[User] -- "runs, logs" --> API[API servers: runs, cancel]
 API --> PG
 PG -- "queued jobs" --> Q[(One FIFO queue)]
 Q --> RN[Runner machines: containers, long-lived]
 RN -- "logs at end, artifacts" --> OBJ[(Object store)]
-RN -- "job done, attempt n" --> DAG[DAG updater: run lock, conditional update]
-DAG -- "unblock dependents" --> PG
-PG -- "outbox" --> ST[Status publisher: in order per run]
-ST -- "commit status" --> CH
+RN -- "job done, attempt n" --> TR
+TR -- "commit status, in order per run" --> CH
 classDef new stroke:#f60,stroke-width:3px
-class EL,TR,API,PG,DAG,ST new
+class EL,TR,API,PG new
 classDef ext fill:#fff,stroke:#8c8c8c
-class CH,US ext
+class CH,US,EL ext

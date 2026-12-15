@@ -1,20 +1,18 @@
 flowchart LR
 CAR[Car logger: 64 MB chunks, sha256, event markers] -- "swap drive, minutes" --> RACK[Depot upload rack: drives stay docked]
-RACK -- "manifest: which chunks missing?" --> ING[Ingest service: bitmap, events first]
-ING -- "bitmaps; segment tasks, events flagged" --> DB[(Relational DB: bitmaps, tasks per segment, stage, version)]
+RACK -- "manifest: which chunks missing?" --> API[Control API: ingest bitmap, events first, scoped reprocess]
+API -- "bitmaps; segment tasks, events flagged" --> DB[(Relational DB: bitmaps, tasks per segment, stage, version)]
 RACK -- "PUT chunk + sha256" --> OS[(Object store: raw chunks, versioned outputs)]
-OS -- "write event: hash matched" --> ING
-ING -- "all bits set: wipe drive" --> RACK
+OS -- "write event: hash matched" --> API
+API -- "all bits set: wipe drive" --> RACK
 DB -- "lease, flagged first" --> GPU[GPU workers: decode + perception, 1,000 GPUs]
-DB -- "lease" --> CPU[CPU workers: index, mine, publish, sweeper]
+DB -- "lease" --> CPU[CPU workers: index, mine, publish, cleanup]
 OS -- "segment byte range" --> GPU
 GPU -- "labels at version + attempt key" --> OS
-CPU -- "read labels, write outputs" --> OS
-CPU -- "publish search rows" --> DB
-ENG[Engineer] -- "POST /reprocess" --> BF[Reprocess API: scoped backfill, promote on eval]
-BF -- "tasks at new version, low priority" --> DB
+CPU -- "read labels, write outputs and search row files" --> OS
+ENG[Engineer] -- "POST /reprocess" --> API
 ENG -- "SQL" --> DB
 classDef new stroke:#f60,stroke-width:3px
-class DB,OS,GPU,CPU,BF new
+class API,DB,OS,GPU,CPU new
 classDef ext fill:#fff,stroke:#8c8c8c
 class ENG ext

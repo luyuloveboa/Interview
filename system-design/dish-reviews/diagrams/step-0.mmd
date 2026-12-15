@@ -2,6 +2,5 @@ flowchart LR
 CL[Client app] -- "write review, vote, list" --> API[API servers]
 API -- "vote: upsert vote row, update review counts" --> PG[(Postgres: reviews with counts, votes)]
 API -- "ORDER BY score or created_at, OFFSET" --> PG
-JOB[Month-end SQL] --> PG
 classDef ext fill:#fff,stroke:#8c8c8c
 class CL ext

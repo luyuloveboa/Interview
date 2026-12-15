@@ -1,22 +1,18 @@
 flowchart LR
 AL[Alerting: fires alert webhooks] -- "alerts" --> IS[Incident service: groups alerts into incidents]
-IS -- "incident opened" --> API[Investigation API: links storms, stores feedback]
-API -- "insert, feedback" --> DB[(Jobs DB: runs, evidence, past incidents, feedback)]
+IS -- "opened; closed with root cause" --> API[Investigation API: feedback, approve]
+API -- "insert, feedback, proposals" --> DB[(Jobs DB: runs, past incidents, proposals, feedback)]
 API -- "dependency graph" --> OB[Observability stores: metrics, logs, deploys, catalog]
-W[Workers x3: code first pass, budgeted agent loop] -- "claim sev2+ first, lease" --> DB
+W[Workers x3: no write creds, results as data, replay gate job] -- "claim sev2+ first, evidence, past-incident rows" --> DB
 W -- "LLM calls" --> LLM[LLM gateway]
-W -- "read-only tool calls" --> TL[Tool library: schemas, time bounds, caps, 2k summary]
-TL -- "team read-scope token" --> ID[Identity service: token exchange]
-TL -- "bounded, low-priority queries" --> OB
-TL -- "full results by handle" --> OS[(Object store: artifacts)]
-TL -- "evidence, similar incidents" --> DB
-TL -- "runbook from alert link" --> RB[Runbook wiki: via enterprise search]
-IS -- "closed: root cause" --> IX[Indexer job: confirmed root causes only]
-IX -- "row + embedding" --> DB
-W -- "rollback, on its own" --> DT[Deploy tool: rollback API]
-W -- "cited findings" --> TK[Incident ticket and channel: responders]
-TK -- "right / wrong, helpful" --> API
+W -- "team read-scope token" --> ID[Identity service: token exchange]
+W -- "bounded, low-priority queries" --> OB
+W -- "full and recorded results" --> OS[(Object store: artifacts)]
+W -- "runbook from alert link" --> RB[Runbook wiki: page linked from the alert]
+W -- "findings, proposal" --> TK[Incident ticket and channel: responders]
+TK -- "on-call approves, feedback" --> API
+API -- "as approver, key = proposal_id, expected version" --> DT[Deploy, config, flag tools: staged rollback]
 classDef new stroke:#f60,stroke-width:3px
-class API,DB,RB,IX new
+class API,DB,W,DT new
 classDef ext fill:#fff,stroke:#8c8c8c
-class TK ext
+class AL,LLM,OB,ID,RB,TK ext

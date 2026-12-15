@@ -1,0 +1,12 @@
+flowchart LR
+CL[Client: view, reserve, pay] -- "item page, status" --> CDN[CDN: static page, status JSON 1 s]
+CL -- "reserve, pay" --> GW[API gateway: per-user, per-IP limits, token bucket per sale]
+CDN -- "miss" --> GW
+GW --> SS[Sale service: account rules, local sold-out flag]
+SS -- "conditional update" --> DB[(Sale DB: Postgres, 10k unit rows, unique holder)]
+SS -- "Lua" --> RD[(Redis: free list)]
+SS -- "pay" --> PP[Payment provider: third party]
+classDef new stroke:#f60,stroke-width:3px
+class CDN,GW,SS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,PP ext

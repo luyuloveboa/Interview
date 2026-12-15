@@ -1,0 +1,15 @@
+flowchart LR
+AG[Agents 500k hosts: batch 5 s, disk buffer, retry] -- "push" --> ING[Ingestion service: rate and new-series caps]
+ING -- "produce, acks=all" --> K[Kafka: points by series_id, RF 3]
+K -- "consume" --> DB[(Time-series DB: drops series over limit)]
+UI[Dashboard UI: charts, alert rules] -- "dashboards, rules" --> API[API service: dashboards, rules]
+API -- "query" --> QS[Query service: runs queries]
+QS -- "query" --> DB
+API -- "save rule" --> RDB[(Rule DB: Postgres, rules, alert state)]
+AE[Alert evaluator: every rule once a minute] -- "rule queries" --> QS
+AE -- "rules, state, channels" --> RDB
+AE -- "send" --> PR[Providers: email, Slack, PagerDuty]
+classDef new stroke:#f60,stroke-width:3px
+class ING,K,DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class AG,UI,PR ext

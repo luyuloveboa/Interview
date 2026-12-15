@@ -1,21 +1,19 @@
 flowchart LR
 SVC[Internal services: outbox + relay] -- "event_id, acks=all" --> EK[Kafka events topic: by account]
 EK --> FO[Fan-out: cached subscriptions]
-FO -- "registry change stream" --> PG[(Postgres registry: endpoints, subscriptions)]
+FO -- "registry change stream" --> PG[(Postgres: registry, pending rows, endpoint health)]
 FO -- "event + delivery rows" --> LOG[(Cassandra: events, deliveries)]
 FO -- "one per endpoint" --> DK[Kafka deliveries topic: by endpoint]
-DK --> W[Delivery workers: window, breaker per endpoint]
+DK --> W[Delivery workers: window, breaker per endpoint, probes]
 W -- "async POST, 10 s timeout" --> EP[Customer endpoints]
 W -- "result" --> LOG
-W -- "failed, overflow, breaker: park" --> RS[(Retry store: Postgres, endpoint health)]
-POL[Retry poller: probes, healthy only, disable] -- "due rows, lease" --> RS
-POL -- "re-produce, one window" --> DK
-POL -- "failing 3 days: disable" --> PG
-POL -- "email the owner" --> NS[Notification system]
+W -- "failed, overflow, breaker: park" --> PG
+W -- "healthy only, one window, rate cap" --> DK
+W -- "failing 3 days: email the owner" --> NS[Notification system]
 CU[Customer dashboard] -- "endpoints, delivery log, replay" --> API[Webhook API]
 API --> PG
 API --> LOG
 classDef new stroke:#f60,stroke-width:3px
-class W,RS,POL,NS new
+class PG,W,NS new
 classDef ext fill:#fff,stroke:#8c8c8c
-class EP,CU ext
+class EP,CU,NS ext

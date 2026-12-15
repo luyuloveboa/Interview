@@ -1,0 +1,20 @@
+flowchart LR
+M[Merchant server: makes intent with secret key] -- "create intent, Idempotency-Key" --> GW[API gateway: Envoy, API key to merchant_id]
+C[Client app: card iframe on the PCI zone domain] -- "encrypted card, pk_ key" --> TOK[Tokenization: PCI zone, card to single-use token]
+C -- "confirm with token, client_secret" --> GW
+GW --> PS[Payment service: idempotency, intent CAS, 20 s timeout and breaker]
+PS -- "state + webhook_delivery row in one transaction" --> DB[(Payment DB: Aurora PostgreSQL, intents, attempts, idempotency records, ledger, webhook_delivery outbox)]
+PS -- "token to pm_id" --> TOK
+TOK -- "store card" --> VAULT[(Card vault: PCI zone, encrypted PAN, CVC until auth, KEK in KMS)]
+PS -- "pm_id only, attempt_id key" --> PX[PCI proxy: PCI zone, pm_id to card, PSP domains only]
+PX -- "read card" --> VAULT
+PX -- "card, attempt_id key" --> PSP[PSP: external processor]
+PSP -- "signed webhooks: 3DS, late results" --> PS
+WK[Payment worker: resend within 15 min, 5-min sweep, 3DS expiry, merchant webhooks] -- "claim due rows, SKIP LOCKED" --> DB
+WK -- "resend, same key" --> PX
+WK -- "status lookup, cancel, mTLS" --> PSP
+WK -- "signed webhooks, backoff up to 3 days" --> M
+classDef new stroke:#f60,stroke-width:3px
+class WK,PS,DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class M,C,PSP ext

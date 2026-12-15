@@ -1,0 +1,12 @@
+flowchart LR
+U[Users: post, report, appeal] -- "post, report" --> PS[Post service: publish items, hold media until checked]
+PS -- "check" --> SC[Sync checks: hash match, fast filters]
+SC -- "match" --> HB[(Hash banks: known bad + confirmed removals)]
+PS -- "items" --> K[Content events: Kafka]
+K -- "score" --> CE[Classifier ensemble: per-policy models, LLM if uncertain]
+PS -- "reports" --> RQ[Report queue: first come, first served]
+RQ -- "confirmed removal hashes" --> HB
+classDef new stroke:#f60,stroke-width:3px
+class PS,SC,HB,K,CE new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U ext

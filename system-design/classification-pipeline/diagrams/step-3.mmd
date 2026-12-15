@@ -1,21 +1,19 @@
 flowchart LR
-CL[Client] -- "POST /v1/classify" --> API[API servers: idempotent job create]
+CL[Client] -- "POST /v1/classify" --> API[API servers: idempotent job create, head, LLM router]
 CL -- "upload by signed URL" --> OS[(Object store: input, chunk files, output)]
 CL -- "POST /v1/jobs + idempotency key" --> API
 API -- "rows, wait at most 5 ms" --> EMB[Real-time embedding pool: fixed, 6 GPUs]
 API -- "create job once, page results" --> DB[(SQL DB: jobs, 1k-row chunks, epoch, lease)]
-W[Batch workers: split, lease, commit on epoch] -- "lease chunk, commit if epoch mine" --> DB
-W -- "read byte range, write file per epoch" --> OS
-W -- "full batches of 256, length-sorted" --> BP[Batch embedding pool: autoscaled 2-20 GPUs]
-API -- "embeddings" --> HEAD[Classifier head: per project, on CPU]
-W -- "embeddings" --> HEAD
-API -- "unsure rows, 2.5 s cap" --> R[LLM router: schema check, breakers, quota]
-W -- "unsure rows" --> R
-R -- "cache first, spend +=" --> C[(Key-value store: result cache, spend counters)]
-R -- "JSON enum of categories" --> LLM[LLM provider A]
-R -- "breaker open or invalid" --> PB[LLM provider B]
-ASM[Assembler: committed chunks in order] -- "stream output CSV" --> OS
+W[Batch workers: split, fair-share lease, commit on epoch, assemble] -- "lease chunk, commit if epoch mine" --> DB
+W -- "read byte range, write file per epoch, output CSV" --> OS
+W -- "full batches of 256" --> BP[Batch embedding pool: autoscaled 2-20 GPUs]
+API -- "cache first, spend +=" --> C[(Key-value store, replicated: result cache, spend counters)]
+W -- "cache first, spend +=" --> C
+API -- "unsure rows, 2.5 s cap" --> LLM[LLM provider A]
+W -- "unsure rows" --> LLM
+API -- "breaker open or invalid" --> PB[LLM provider B]
+W -- "breaker open or invalid" --> PB
 classDef new stroke:#f60,stroke-width:3px
-class API,OS,DB,W,ASM new
+class API,OS,DB,W new
 classDef ext fill:#fff,stroke:#8c8c8c
 class CL,LLM,PB ext

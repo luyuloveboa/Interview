@@ -1,26 +1,17 @@
 flowchart LR
-CL[Client: firm user or outside guest] -- "list, share, POST /uploads, complete" --> API[API servers: opaque session, primary reads, no cache]
-CL -- "PUT 8 MB parts, resumable" --> STG[(Staging bucket: deleted after ingest)]
-API -- "version + job row, one txn" --> DB[(SQL DB by tenant: grants, versions, audit outbox)]
-WK[Ingest workers: hash, scan, encrypt, dedup] -- "claim job, SKIP LOCKED" --> DB
-WK -- "read parts" --> STG
-WK -- "wrap new data key" --> KS[Key service: per-firm key in HSM]
-WK -- "encrypted object" --> OBJ[(Object store: encrypted blobs, one per content)]
-SW[Sweeper: zero refs 30 days, orphans 1 day] -- "free blobs" --> OBJ
-SW -- "lock blob row" --> DB
-CL -- "download or view" --> DP[Download pool: stream, re-check, watermark]
-DP -- "re-check each segment, each second" --> DB
-DP -- "unwrap data key" --> KS
-DP -- "read 8 MB segments" --> OBJ
-API -- "lookup every request" --> SES[(Session store: server-side)]
-DP -- "session check" --> SES
+CL[Client: firm user or outside guest] -- "list, share, upload, download or view" --> API[API servers: sessions, primary reads, download role re-checks]
+CL -- "PUT 8 MB parts, resumable" --> OBJ[(Object store: staging prefix, encrypted blobs)]
+API -- "session, grants, version + job, audit outbox" --> DB[(SQL DB by tenant: grants, sessions, audit outbox)]
+API -- "stream 8 MB segments" --> OBJ
+API -- "unwrap data key" --> KS[Key service: per-firm key in HSM]
+WK[Workers: ingest, sweeper, audit relay and batcher] -- "claim jobs; read outbox" --> DB
+WK -- "staged parts, encrypted blobs" --> OBJ
+WK -- "wrap new data key" --> KS
 API -- "read event, ack before answer" --> LOG[(Audit log: append-only, 3 zones)]
-DP -- "start and end events" --> LOG
-DB -- "outbox relay: changes" --> LOG
-LOG --> AW[Audit writer: per firm per hour]
-AW -- "hash-chained batches, 7 years" --> ARC[(Audit archive: write-once)]
-AW -- "who opened what" --> AQ[(Audit query store: last year hot)]
+WK -- "relay change events" --> LOG
+LOG -- "batcher reads" --> WK
+WK -- "hash-chained hourly batches, 7 years" --> ARC[(Audit archive: write-once, searched per firm)]
 classDef new stroke:#f60,stroke-width:3px
-class API,DB,DP,SES,LOG,AW,ARC,AQ new
+class API,DB,WK,LOG,ARC new
 classDef ext fill:#fff,stroke:#8c8c8c
 class CL ext

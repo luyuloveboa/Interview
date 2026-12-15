@@ -1,22 +1,14 @@
 flowchart LR
-LW[Lawyer UI] -- "upload, start review" --> API[API servers: decisions, overlap lock]
-API --> OS[(Object store: files, prompts, outputs)]
-API --> PAR[Parser: clauses, offsets, flags planted instructions]
-PAR -- "embed each clause once" --> EMB[Embedding model]
-PAR --> DB[(Relational DB: clauses, findings, anchored edits)]
-W[Rule workers: one leased task per rule] -- "lease task" --> DB
-W -- "rule + about 2k clause tokens" --> GW[Model gateway: per-firm token quota]
-GW -- "large model; small for missing check" --> LLM[Large model]
-W -- "JSON: verdict, quotes, edits" --> VAL[Validator: schema, exact quotes, re-check]
-VAL -- "invalid: retry once with error" --> W
-VAL -- "re-check rule, edit applied" --> GW
-VAL -- "anchored findings" --> DB
+LW[Lawyer UI] -- "upload, start review" --> API[API servers: parse, decide with overlap check, export tracked changes]
+API -- "files, exports" --> OS[(Object store: files, prompts, outputs, exports)]
+API -- "clauses, 50 rule tasks" --> DB[(Relational DB: clauses, findings, anchored edits, audit events)]
+API -- "embed each clause once" --> GW[Model gateway: per-firm token quota]
+W[Rule workers: leased task, validate quotes, re-check edit] -- "lease task, anchored findings + audit" --> DB
+W -- "JSON verdict, quotes, edits; re-check" --> GW
+W -- "full prompts, outputs" --> OS
+GW -- "large model; small for missing check; embeddings" --> LLM[Model provider: large, small, embedding models]
 LW -- "accept, reject or modify each edit" --> API
-API --> DB
-API -- "append every step" --> AUD[(Audit log: append-only events)]
-API -- "export" --> EXP[Exporter: accepted edits as tracked changes]
-EXP --> OS
 classDef new stroke:#f60,stroke-width:3px
-class API,OS,PAR,DB,VAL,AUD,EXP new
+class API,OS,DB,W new
 classDef ext fill:#fff,stroke:#8c8c8c
-class LW ext
+class LW,LLM ext

@@ -1,6 +1,6 @@
 flowchart LR
-U[Users: define and schedule] -- "workflows, schedules" --> API[API servers: cancel, retry, backfill]
-API -- "retry, backfill under the workflow lock; cancel under the run lock" --> DB[(Postgres: counters per task and run)]
+U[Users: define and schedule] -- "workflows, schedules" --> API[API servers: cancel, backfill]
+API -- "backfill under the workflow lock; cancel under the run lock" --> DB[(Postgres: counters per task and run)]
 DB -- "quorum commit" --> SB[(2 sync standbys: failover in 30-60 s)]
 S[Scheduler x3: trigger, reaper, sweeper] -- "runs; leases; stuck runs" --> DB
 W[Worker pools: by task type] -- "result + counters, one transaction" --> DB

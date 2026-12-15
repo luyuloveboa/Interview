@@ -4,7 +4,7 @@
 
 Whiteboard (Claude artifact): https://claude.ai/artifact/T3dQ2KL7kQJNqupt78zHaK · PDF: [ai-agent-platform.pdf](ai-agent-platform.pdf)
 
-> Part 2 · Design: stateless workers drive each run from a durable event log, tool calls carry idempotency keys and wait for approvals without holding a worker, and context is kept small and cache-friendly
+> Part 2 · Design: stateless workers drive each run from a durable event log that clients also stream from, tool calls carry idempotency keys and wait for approvals without holding a worker, and context is kept small and cache-friendly
 
 ## Part 1 · Requirements, API and data model
 
@@ -79,35 +79,33 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problems:**
 
-1. A run lives in one process: a crash or deploy loses it mid-step, and restarting from the last save repeats tool calls that already happened
+1. A run lives in one process: a crash or deploy loses it mid-step, restarting from the last save repeats tool calls, a client can't reconnect elsewhere, and one tenant's thousand runs can take all model capacity
 2. A tool call can be sent twice (timeouts, retries), and a run waiting hours for an approval pins a process and its memory
 3. Each step resends the whole growing conversation: it overflows the context window, and paying for 20k+ tokens a step dominates cost
-4. A client tied to one process can't reconnect elsewhere, and one tenant's thousand runs can take all model capacity
 
 **Next:** each deep dive fixes one problem; new or changed components get an orange outline
 
-### Step 1 · DD1 Durable runs: event log + stateless workers
+### Step 1 · DD1 Durable runs: event log, stateless workers and live streaming
 
-![Step 1 · DD1 Durable runs: event log + stateless workers](diagrams/step-1.png)
+![Step 1 · DD1 Durable runs: event log, stateless workers and live streaming](diagrams/step-1.png)
 
-#### DD1 · A run outlives any machine
+#### DD1 · A run outlives any machine, and clients follow it anywhere
 
-**Problem:** a run that lasts minutes or hours can't depend on one process staying up
+**Problem:** a run that lasts minutes or hours can't depend on one process staying up, a client must follow it across workers without gaps, and one tenant's burst must not starve the rest
 
-**Changed:** a run is an append-only event log; stateless workers lease runs and rebuild them from it
+**Changed:** a run is an append-only event log; stateless workers lease runs and rebuild them from it; each committed event is also pushed to a per-run stream in the platform's existing Redis, which the Run API serves over SSE
 
-- Run store: (run_id, seq) → event in DynamoDB, plus a run item with the lease (worker, epoch, expires_at). Each write checks my epoch is current and seq n is new, so a worker that lost its lease is fenced out
-- Hot path: a worker claims the lease (epoch + 1, \~60 s, renewed every \~20 s) and loops through steps; \~4 writes per step keeps overhead < 100 ms
-- Wake-up: the Run API sends an SQS message on run create and every inbox write (dropped if the lease is held); a sweeper re-queues runs with an expired lease or a lost send
-- Rebuild = replay: model outputs and tool results come from the log, so replay is deterministic and free; a run is \~120 events, one Query
-- Inbox: approvals, messages and cancel wait in a per-run inbox; the worker moves them into the log between steps. After releasing its lease it re-reads the inbox once and requeues the run if it isn't empty
-- Size: \~1k steps/s peak × \~4 events ≈ 4k writes/s of \~5 KB; \~1k runs per async worker → \~20–40 workers
+- **Log and lease:** (run_id, seq) → event in DynamoDB, plus a run item with the lease (worker, epoch, expires_at). A worker claims it (epoch + 1, \~60 s, renewed every \~20 s); each write checks the epoch is current and seq n is new, so a worker that lost its lease is fenced out. Rebuild = replay: model outputs and tool results come from the log, so replay is deterministic and free (\~120 events, one Query)
+- **Wake-up and inbox:** the Run API sends an SQS message on run create and every inbox write (approvals, messages, cancel); the worker moves inbox items into the log between steps, and after releasing its lease re-reads the inbox once and re-queues the run if it isn't empty. A sweeper in the workers re-queues runs with an expired lease or a lost send. SQS is a fair queue grouped by tenant, and the LLM Gateway's per-tenant token quotas park an over-limit run instead of holding a worker
+- **Live stream:** after each committed write the worker XADDs the event with its seq to the run's Redis stream (last \~1k events); any API server tails it with SSE id = seq. On a reconnect or seq gap it reads the Run store by seq first. Token chunks (\~100 ms) carry no id and are never replayed; the model_output event has the full text
 
-**When things fail:** a worker dies → its lease expires in \~60 s, the sweeper re-queues the run, another worker replays it; a model call in flight is made again
+**Size:** \~1k steps/s peak × \~4 events ≈ 4k writes/s of \~5 KB, < 100 ms per step; \~1k runs per async worker → \~20–40 workers. Stream: \~20k active runs, \~25% in a model call × \~10 chunks/s ≈ 50k XADD/s peak → \~3–5 shards of the existing Redis
 
-**Trade-off:** I chose a DynamoDB log + SQS + a sweeper: services we already run, one write path, free replay. Temporal is better with many workflow types, timers and signals; I'd switch if we start rebuilding its features by hand.
+**When things fail:** a worker dies → its lease expires in \~60 s, the sweeper re-queues the run, another worker replays it; a model call in flight is made again. A worker dies between commit and XADD, or Redis is lost → the API fills the gap from the Run store; only token chunks are lost
 
-**In the interview:** "A run is an append-only event log in DynamoDB plus a run item with a lease. A worker claims the lease by bumping the epoch; every append checks that its epoch is current and the sequence is new, so a worker that lost its lease is fenced out. Replay is deterministic and free because model outputs and tool results come from the log. The Run API sends an SQS wake-up on create and on every inbox write, and a sweeper re-queues runs with expired leases or lost sends. I chose DynamoDB, SQS and a sweeper over Temporal because we already run them; I'd switch if we started rebuilding timers and signals by hand. If a worker dies, its lease expires in about 60 seconds and another worker replays; only the in-flight model call is redone. Here I'd do the math: 1k steps a second at peak times 4 events is 4k writes a second, and at 1k runs per worker, 20k active runs need 20 to 40 workers."
+**Trade-off:** I chose a DynamoDB log + SQS + a sweeper, with the worker pushing to Redis after commit: services we already run, one writer per run, free replay. Temporal is better with many workflow types, timers and signals; I'd switch if we start rebuilding its features by hand.
+
+**In the interview:** "A run is an append-only event log in DynamoDB plus a run item with a lease. A worker claims the lease by bumping the epoch, and every append checks the epoch and sequence, so a stale worker is fenced out. Replay is deterministic and free because model outputs and tool results come from the log. The Run API sends an SQS wake-up on create and on every inbox write, and a sweeper re-queues runs with expired leases. After each commit the worker pushes the event with its seq to a Redis stream served over SSE; on a reconnect or gap the API reads the log by seq. I chose this over Temporal because we already run these services; I'd switch if we rebuilt timers and signals by hand. Here I'd do the math: 1k steps a second at peak times 4 events is 4k writes a second, and at 1k runs per worker, 20k active runs need 20 to 40 workers."
 
 ### Step 2 · DD2 Tools: side effects once, approvals that wait
 
@@ -119,15 +117,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** a Tool gateway every tool call goes through: idempotency, permissions, risk policy
 
-- The worker appends tool_call_started with key = hash(run_id, step, call index), then tool_call_result; its conditional append fences a stale worker. On replay, started without a result is the danger case
-- Keyed tools (Idempotency-Key header) and read-only ones are just retried. A logged tool_call_result is returned, not re-run; a sandbox call restores the snapshot id in the last committed tool_call_result (files in S3) and records its new id in its own result, so a retry starts from the same state. Others: ask a status endpoint, else record unknown: risky → a human, else the model sees "outcome unknown"
-- Permissions: short-lived credentials scoped to the run's tools; code runs in a fresh Firecracker sandbox per call
-- Approvals: risky by tool, or any send/pay/delete after untrusted web content entered the context (the prompt-injection defense). The worker appends approval_requested with an argument hash and releases its lease; first of approve, deny or \~24 h timeout (sweeper) wins; only the tenant's approvers decide
-- **When things fail:** a tool times out → keyed: retry; not keyed: check status or ask; never a silent repeat
+- **Started, then result:** the worker appends tool_call_started with key = hash(run_id, step, call index), then tool_call_result; its conditional append fences a stale worker. On replay, a logged result is returned, not re-run; started without a result is the danger case
+- **Keyed, unkeyed, unknown:** keyed tools (Idempotency-Key header) and read-only ones are just retried. Others: ask the tool's status endpoint, else record unknown: risky → a human, else the model sees "outcome unknown"
+- **Approvals that release the lease:** risky tools (and any send, pay or delete after untrusted web content entered the context) need approval. The worker appends approval_requested with an argument hash and releases its lease; first of approve, deny or a \~24 h timeout (sweeper) wins; only the tenant's approvers decide. Credentials are short-lived and scoped to the run's tools, and code runs in a fresh sandbox per call
+
+**When things fail:** a tool times out → keyed: retry; not keyed: check status or ask; never a silent repeat
 
 **Trade-off:** I chose to stop on an unknown outcome: a payment sent twice is worse than a paused run, and most tools are read-only or keyed. Automatic retries are better when every tool dedups on a key; I'd enable them per tool as owners add key support.
 
-**In the interview:** "Every tool call goes through a Tool gateway. The worker appends tool_call_started with a key hashed from run id, step and call index, then the result. A logged result is returned, never re-run. Read-only and keyed tools just retry. For any other tool I ask its status endpoint, and if there isn't one I record unknown: a risky tool goes to a human, otherwise the model sees 'outcome unknown'. I chose stopping over automatic retries because a payment sent twice is worse than a paused run; I'd enable retries per tool as owners add key support. Approvals cover risky tools, plus any send, pay or delete after untrusted web content entered the context, which is my injection defense. The worker appends approval_requested and releases its lease; approve, deny or a 24-hour timeout wins first. Here I'd do the math: with about 20k runs active at peak, runs waiting up to a day must not pin workers, and releasing the lease makes a wait cost one stored event."
+**In the interview:** "Every tool call goes through a Tool gateway. The worker appends tool_call_started with a key hashed from run id, step and call index, then the result, and its conditional append fences a stale worker. On replay a logged result is returned, never re-run. Read-only and keyed tools just retry. For any other tool I ask its status endpoint, and if there isn't one I record unknown: a risky tool goes to a human, otherwise the model sees 'outcome unknown'. I chose stopping over automatic retries because a payment sent twice is worse than a paused run; I'd enable retries per tool as owners add key support. For a risky tool the worker appends approval_requested and releases its lease, and approve, deny or a 24-hour timeout wins first. Here I'd do the math: with about 20k runs active at peak, runs waiting up to a day must not pin workers, and releasing the lease makes a wait cost one stored event."
 
 ### Step 3 · DD3 Context: fit the window, hit the cache
 
@@ -139,36 +137,16 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the worker keeps the prompt append-only between compactions, so the prompt cache covers almost all of it, and moves large outputs to S3
 
-- Layout: system prompt + tools → summary of older steps → later steps → new input. Each step only appends, so \~85% of input is cached (\~10% of the fresh price): \~4× cheaper
-- Compaction: past \~70% of the window, one cheap call summarizes the older half into a context_summary event: one cache miss per compaction, not per step; replay rebuilds the same prompt
-- Large outputs: a tool result over \~4k tokens goes to S3; the prompt gets the first part plus a handle, and a read_blob tool pages the rest
-- Guards: the budget is checked before every model call; the same (tool, args) pair 3 times in a row (model text ignored) stops the run as a loop
-- Size: \~30M model calls/day × \~20k tokens ≈ 600B input tokens a day, \~85% from cache
+- **Layout:** system prompt + tools → summary of older steps → later steps → new input. Each step only appends, so \~85% of input is cached (\~10% of the fresh price): \~4× cheaper
+- **Compaction:** past \~70% of the window, one cheap call summarizes the older half into a context_summary event: one cache miss per compaction, not per step; replay rebuilds the same prompt
+- **Large outputs:** a tool result over \~4k tokens goes to S3; the prompt gets the first part plus a handle. The budget is checked before every model call
+
+**Size:** \~30M model calls/day × \~20k tokens ≈ 600B input tokens a day, \~85% from cache
 
 **When things fail:** the summarizer call fails → keep the steps and retry next step; a truly full window stops the run with a clear error
 
 **Trade-off:** I chose summarizing the older half: the prompt stays append-only, it's one cheap call, and the log keeps everything. Retrieval over past steps is better for runs of hundreds of steps needing exact old details; I'd add it if models keep re-fetching facts the summary dropped.
 
-**In the interview:** "I keep the prompt append-only between compactions so the prompt cache covers almost all of it: system prompt and tools, then a summary of older steps, then later steps, then the new input. Past about 70% of the window, one cheap call summarizes the older half into a context_summary event, so there's one cache miss per compaction, not per step. A tool result over about 4k tokens goes to S3; the prompt gets the first part plus a handle, and a read_blob tool pages the rest. I chose summarizing over retrieval across past steps because the prompt stays append-only and the log keeps everything; I'd add retrieval if models kept re-fetching facts the summary dropped. If the summarizer fails I retry next step; a truly full window stops the run with a clear error. Here I'd do the math: 30M model calls a day at about 20k tokens is 600B input tokens; with 85% cached at a tenth of the price, that's about 4 times cheaper."
+**In the interview:** "I keep the prompt append-only between compactions so the prompt cache covers almost all of it: system prompt and tools, then a summary of older steps, then later steps, then the new input. Past about 70% of the window, one cheap call summarizes the older half into a context_summary event, so there's one cache miss per compaction, not per step, and replay rebuilds the same prompt. A tool result over about 4k tokens goes to S3, and the prompt gets the first part plus a handle. I chose summarizing over retrieval across past steps because the prompt stays append-only and the log keeps everything; I'd add retrieval if models kept re-fetching facts the summary dropped. If the summarizer fails I retry next step; a truly full window stops the run with a clear error. Here I'd do the math: 30M model calls a day at about 20k tokens is 600B input tokens; with 85% cached at a tenth of the price, that's about 4 times cheaper."
 
-### Step 4 · DD4 Live streaming and fair sharing
-
-![Step 4 · DD4 Live streaming and fair sharing](diagrams/step-4.png)
-
-#### DD4 · Many tenants, one fleet
-
-**Problem:** clients must follow a run across workers without gaps, and one tenant's burst must not starve the rest
-
-**Changed:** the worker also pushes each event to a per-run stream in the platform's existing Redis cluster, which the API serves over SSE; queues and the LLM Gateway share capacity per tenant
-
-- Streaming: after each committed write the worker XADDs the event (with its seq) to the run's stream (last \~1k events). Any API server tails it; SSE id = seq, and on a reconnect or seq gap it reads the Run store by seq first
-- Tokens: best-effort \~100 ms chunks in the same stream carry no SSE id and are never replayed; a reconnect replays committed events from its last seq, and the model_output event carries the full text to re-render
-- Fair queueing: one SQS fair queue, MessageGroupId = tenant_id, so a tenant's backlog doesn't delay others' messages; a worker claiming a run over its tenant's cap on running runs returns it with a delay
-- Model capacity: the LLM Gateway enforces per-tenant tokens/min; a run over its limit is parked and re-queued with backoff, not held on a worker
-- Size: \~20k active runs, \~25% in a model call × \~10 chunks/s ≈ 50k XADD/s peak → \~3–5 shards of the existing Redis cluster
-
-**When things fail:** a worker dies between commit and XADD, or Redis is lost → the API fills the gap from the Run store (only chunks lost); a tenant at its limit slows, others don't
-
-**Trade-off:** I chose the worker pushing to Redis after each commit: one writer per run, no extra service, and the Run store fills any gap. A CDC relay (DynamoDB Streams → Redis) is better with many writers per run; I'd switch if gap reads became a real load.
-
-**In the interview:** "After each commit, the worker XADDs the event with its seq to a per-run stream in our existing Redis cluster, and any API server tails it over SSE with the seq as the event id. On a reconnect, a seq gap or a lost Redis, the API reads the Run store by seq first, so only token chunks are lost. Those go in the same stream every 100 ms but carry no id and are never replayed; the final model_output event has the full text. I chose the worker pushing after commit over a CDC relay because there's one writer per run; I'd switch if gap reads became real load. For fairness, SQS is a fair queue grouped by tenant, a run over its tenant's cap goes back with a delay, and the LLM Gateway enforces tokens per minute. Here I'd do the math: 20k active runs, about 25% in a model call, at 10 chunks a second is 50k XADDs a second, so 3 to 5 shards."
+**If there's time:** sandbox snapshots restored on retry; a loop guard (same tool and args 3 times stops the run); a read_blob tool to page large outputs; per-tenant caps on running runs

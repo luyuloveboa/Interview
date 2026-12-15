@@ -1,0 +1,17 @@
+flowchart LR
+AG[Agents 500k hosts: batch 5 s, disk buffer, retry] -- "push" --> ING[Ingestion service: rate and new-series caps]
+ING -- "produce, acks=all" --> K[Kafka: points by series_id, RF 3]
+K -- "consume" --> TS[(TSDB shards x3: 2 h head + WAL, late points within 1 h)]
+TS -- "2 h blocks" --> S3[(Block store: S3)]
+UI[Dashboard UI: charts, alert rules] -- "dashboards, rules" --> API[API service: dashboards, rules]
+API -- "query" --> Q[Querier: fan out to all shards, merge]
+Q -- "last 2 h" --> TS
+Q -- "older blocks" --> S3
+API -- "save rule" --> RDB[(Rule DB: Postgres, rules, alert state)]
+AE[Alert evaluator: every rule once a minute] -- "rule queries" --> Q
+AE -- "rules, state, channels" --> RDB
+AE -- "send" --> PR[Providers: email, Slack, PagerDuty]
+classDef new stroke:#f60,stroke-width:3px
+class TS,S3,Q new
+classDef ext fill:#fff,stroke:#8c8c8c
+class AG,UI,PR ext

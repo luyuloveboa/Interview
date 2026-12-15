@@ -1,17 +1,15 @@
 flowchart LR
-SCH[Scheduler: lease due sources every 1 s] -- "SKIP LOCKED, lease_seq" --> DB[(Postgres: sources, publishers)]
-SCH -- "fetch tasks, Kafka keyed by host" --> F[Fetchers: one owner per host, robots, 304s]
+F[Fetchers: lease loop, one owner per host, enrich] -- "lease due sources, SKIP LOCKED" --> DB[(Postgres: sources, publishers)]
+F -- "fetch tasks keyed by host" --> K[Kafka: fetch tasks by host]
+K -- "tasks for my hosts" --> F
 F -- "conditional GET, 1 s gap" --> PUB[Publisher sites: feeds, APIs, pages]
 PUB -- "push: API, feed hub" --> F
 F -- "new interval, etag if lease_seq" --> DB
-F -- "claim URL in url_seen" --> KV[(Key-value store: url_seen, articles)]
-F -- "new items" --> RAW[Kafka: raw articles]
-RAW --> EN[Enrich workers: language, topics, SimHash, embedding]
-EN -- "own columns only" --> KV
-EN -- "article text" --> OS[(Object storage: article text)]
+F -- "enriched article row" --> KV[(Key-value store: articles)]
+F -- "article text" --> OS[(Object storage: article text)]
 APP[App] -- "GET /feed, /topics, /stories" --> API[Feed API]
 API -- "ORDER BY time, OFFSET n" --> KV
 classDef new stroke:#f60,stroke-width:3px
-class SCH,DB,F,KV,RAW,EN,OS new
+class F,DB,K,KV,OS new
 classDef ext fill:#fff,stroke:#8c8c8c
 class PUB,APP ext

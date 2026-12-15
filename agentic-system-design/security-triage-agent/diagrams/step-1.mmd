@@ -5,11 +5,9 @@ LOG --> SP[Stream processor x8: rules, detectors, RocksDB]
 SP -- "checkpoint every 60 s" --> OS[(Object store)]
 LOG -- "loader" --> LS[(Log store: columnar, 30 days)]
 SP -- "signals, idempotent upsert" --> DB[(Cases DB: signals)]
-SCH[Batch rules job: hourly late data rerun] -- "query dirty hours" --> LS
-SCH -- "signals" --> DB
 DB -- "each signal + raw logs" --> LLM[LLM: summarize, set severity]
 LLM -- "alert" --> AQ[Analyst queue]
 classDef new stroke:#f60,stroke-width:3px
-class ING,LOG,SP,OS,DB,SCH new
+class ING,LOG,SP,OS,DB new
 classDef ext fill:#fff,stroke:#8c8c8c
 class COL ext

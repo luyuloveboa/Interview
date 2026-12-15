@@ -1,28 +1,20 @@
 flowchart LR
 D[Donor page: key per form load] -- "static page" --> CDN[CDN: page and total, 2 s TTL]
-D -- "POST, 202 at once" --> API[API servers: insert row + enqueue]
+D -- "POST, 202 at once" --> API[API servers: insert row + enqueue; webhook endpoint]
 API -- "insert, state received" --> DB[(SQL DB x4 shards: + append-only ledger)]
 API -- "donation_id" --> Q[(Donation queue: delayed retries)]
-Q --> W[Charge workers x50: 2k/s cap, breaker]
-W -- "charge, key = donation_id" --> PSP[Payment processor]
-W -- "retryable: backoff + jitter" --> Q
+PSP -- "signed webhook: conditional update" --> API
+Q --> W[Charge workers x50: 2k/s cap, breaker; resolver, total, receipt crons]
+W -- "charge, key = donation_id; look up unknown" --> PSP[Payment processor]
+W -- "retryable: backoff + jitter; replay" --> Q
 W -- "result + ledger entry" --> DB
-PSP -- "signed webhook" --> WH[Webhook handler: conditional update]
-WH --> DB
-SW[Resolver: look up unknown, then replay or close] -- "look up by reference" --> PSP
-SW -- "rows in unknown" --> DB
-SW -- "replay, same key" --> Q
-DB -- "outbox row" --> MAIL[Receipt mailer]
 TV[Site and TV total] -- "poll every 5 s" --> CDN
-CDN -- "origin read" --> TJ[Total job: sums counters every 2 s]
-TJ --> DB
-PSP -- "daily settlement report" --> REC[Reconciler: match, fees, refund late charges]
-REC -- "join per shard, source keys" --> DB
-REC -- "exceptions" --> FIN[Finance: review, approve batch]
-FIN -- "approve batch" --> PAY[Payout service: balance minus 1% reserve]
-PAY -- "reconciled balances" --> DB
-PAY -- "transfer, key = payout_id" --> PSP
+CDN -- "origin read" --> API
+PSP -- "daily settlement report" --> SJ[Settlement job: reconcile daily, pay out day 14]
+SJ -- "join per shard, source keys, balances" --> DB
+SJ -- "exceptions, batch total" --> FIN[Finance: review, approve batch]
+SJ -- "refund late charges; transfer, key = payout_id" --> PSP
 classDef new stroke:#f60,stroke-width:3px
-class DB,W,REC,FIN,PAY new
+class DB,W,SJ,FIN new
 classDef ext fill:#fff,stroke:#8c8c8c
 class D,PSP,TV,CDN,FIN ext

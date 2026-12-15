@@ -6,9 +6,7 @@ AGG[Count aggregator: per vote shard, 1 s batches] -- "sum deltas into batch_seq
 AGG -- "batch per review shard, skip if applied" --> PG
 AGG -- "new counts, set-if-newer" --> RC[(Redis: review rows + ranked snapshots, 5 min)]
 API -- "local miss, one rebuild lock per key" --> RC
-RWD[Monthly reward job: on vote shard replicas] -- "16 partial sums per author" --> VS
-RWD -- "payout, key author + month" --> PAY[Payment service]
 classDef new stroke:#f60,stroke-width:3px
-class API,VS,PG,AGG,RC,RWD new
+class API,VS,PG,AGG,RC new
 classDef ext fill:#fff,stroke:#8c8c8c
-class CL,PAY ext
+class CL ext

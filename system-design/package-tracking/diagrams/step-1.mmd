@@ -3,14 +3,14 @@ MAIL[Mail ingest: commit message, no parsing] -- "commit message" --> DB[(Mailbo
 MAIL -- "change event" --> EV[Kafka: mailbox change feed, key mailbox]
 EV -- "new consumer group" --> EX[Extractor: prefilter, check digits, context]
 EX -- "body, about 3% of mail" --> BLOB[(Mail blob store)]
-EX -- "1: tracking row + watch" --> TDB[(Tracking DB: tracking, watch)]
-EX -- "2: user_shipment pending, catch-up" --> DB
-POL[Pollers: new rows first, retry 48 h] -- "claim new rows" --> TDB
-POL -- "found or not found" --> CAR[Carrier APIs]
-POL -- "found: set carrier, active" --> DB
+EX -- "1: user_shipment pending" --> DB
+EX -- "2: tracking row + watch, read status" --> TDB[(Tracking DB: tracking, watch)]
+TS[Tracking service: look up new rows, retry 48 h] -- "claim new rows" --> TDB
+TS -- "found or not found" --> CAR[Carrier APIs]
+TS -- "found: active" --> DB
 C[Inbox client] -- "inbox + shipments" --> API[Mail API]
 API --> DB
 classDef new stroke:#f60,stroke-width:3px
-class MAIL,DB,EX,TDB,POL new
+class MAIL,DB,EX,TDB,TS new
 classDef ext fill:#fff,stroke:#8c8c8c
 class CAR,C ext

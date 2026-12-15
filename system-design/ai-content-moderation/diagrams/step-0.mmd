@@ -1,0 +1,6 @@
+flowchart LR
+U[Users: post, report, appeal] -- "post, report" --> PS[Post service: publish items]
+PS -- "classify" --> CL[Classifier API: one model, synchronous]
+PS -- "reports" --> RQ[Report queue: first come, first served]
+classDef ext fill:#fff,stroke:#8c8c8c
+class U ext

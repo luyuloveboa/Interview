@@ -1,21 +1,19 @@
 flowchart LR
-DEV[CI or engineer: POST /runs, env specs] -- "env spec" --> SB[Snapshot builder: spec to snapshot]
-SB -- "content-addressed snapshot" --> OS[(Object store: snapshots, recordings, final states)]
-DEV -- "POST /runs" --> API[Harness API: expand, cache lookup, cost cap]
-API -- "task x attempt rows" --> DB[(Postgres: tasks, runs, attempts = queue)]
-DB -- "claim rows; results back" --> HW[Harness workers x20: proxy, budgets, outcome checker]
+DEV[CI or engineer: PR smoke, nightly full] -- "POST /runs; GET verdict" --> API[Harness API: expand, cache, cost cap, gate verdict, task drafts]
+API -- "task x attempt rows; oracle rows at lowest priority" --> DB[(Postgres: tasks, runs, attempts = queue)]
+DB -- "claim rows; results back" --> HW[Harness workers x20: proxy, budgets, outcome check, safety rules]
 HW -- "restore VM; copy in checker after stop" --> VM[Attempt microVM: agent, repo, seeded DB, mocks]
-VM -- "only egress" --> HW
-VM -- "file-write, blocked-connection log" --> SR[Safety rules: hard fails, canaries]
-HW -- "trajectory events; verdict back" --> SR
-HW -- "replay tools; trajectory, final state" --> OS
+VM -- "only egress; file-write, blocked-connection log" --> HW
+HW -- "snapshots; replay tools; trajectory, final state" --> OS[(Object store: snapshots, recordings, final states)]
 HW -- "LLM calls tagged with run" --> GW[LLM gateway]
 HW -.-> LT[Live tools: non-gating suite only]
 HW -- "compressed trajectory" --> EP[Eval platform judge pool: process rubrics]
 HL[Human labelers: 300 per rubric] -- "calibration, kappa 0.7" --> EP
 EP -- "judge scores" --> DB
-DB -- "success rate per run" --> RES[(Results sheet: one success rate)]
+DB -- "per-task results, both versions; quarantine" --> API
+API -- "pass or block with reasons" --> DEV
+PROD[Production traces: thumbs-down, escalations] -- "POST /tasks: scrub PII, human review" --> API
 classDef new stroke:#f60,stroke-width:3px
-class HW,SR,EP,HL new
+class API,DB,PROD new
 classDef ext fill:#fff,stroke:#8c8c8c
-class DEV,LT,HL ext
+class DEV,GW,LT,EP,HL,PROD ext

@@ -1,18 +1,17 @@
 flowchart LR
 AL[Alerting: fires alert webhooks] -- "alerts" --> IS[Incident service: groups alerts into incidents]
-IS -- "incident opened" --> API[Investigation API: one per incident, links storms]
-API -- "insert, unique incident_id" --> DB[(Jobs DB: investigations, steps, evidence)]
+IS -- "opened; closed with root cause" --> API[Investigation API: one per incident, links storms]
+API -- "insert, unique incident_id" --> DB[(Jobs DB: runs, steps, evidence, past incidents)]
 API -- "dependency graph" --> OB[Observability stores: metrics, logs, deploys, catalog]
-W[Workers x3: code first pass, budgeted agent loop] -- "claim sev2+ first, lease" --> DB
+W[Workers x3: first pass, agent loop, read-only tool library, indexer job] -- "claim sev2+ first, evidence, past-incident rows" --> DB
 W -- "LLM calls" --> LLM[LLM gateway]
-W -- "read-only tool calls" --> TL[Tool library: schemas, time bounds, caps, 2k summary]
-TL -- "team read-scope token" --> ID[Identity service: token exchange]
-TL -- "bounded, low-priority queries" --> OB
-TL -- "full results by handle" --> OS[(Object store: artifacts)]
-TL -- "evidence row, deep link" --> DB
+W -- "team read-scope token" --> ID[Identity service: token exchange]
+W -- "bounded, low-priority queries" --> OB
+W -- "full results by handle" --> OS[(Object store: artifacts)]
+W -- "runbook from alert link" --> RB[Runbook wiki: page linked from the alert]
 W -- "rollback, on its own" --> DT[Deploy tool: rollback API]
 W -- "cited findings" --> TK[Incident ticket and channel: responders]
 classDef new stroke:#f60,stroke-width:3px
-class DB,TL,ID,OS new
+class IS,API,DB,W,OS new
 classDef ext fill:#fff,stroke:#8c8c8c
-class TK ext
+class AL,LLM,OB,ID,RB,DT,TK ext

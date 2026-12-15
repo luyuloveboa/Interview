@@ -1,0 +1,16 @@
+flowchart LR
+CL[Client: cursor per namespace] -- "metadata, GET /changes with cursors" --> GW[API gateway: auth, rate limit]
+GW -- "upload-urls, download-urls, changes" --> FS[File service: publish after commit, chunk GC task]
+FS -- "change log entry in the same txn" --> DB[(Metadata DB: sharded by namespace, change log)]
+FS -- "presigned PUT and signed GET URLs" --> CL
+CL -- "chunks" --> ED[Edge network: CloudFront, S3 accel]
+ED -- "chunks" --> S3[(Blob store: S3, one object per chunk)]
+S3 -- "chunk landed" --> FS
+FS -- "GC: delete unreferenced" --> S3
+FS -- "publish: namespace changed" --> RD[(Registry: Redis pub/sub by namespace)]
+RD -- "hints" --> NS[Notification service: WebSocket per device]
+NS -- "WebSocket hint" --> CL
+classDef new stroke:#f60,stroke-width:3px
+class CL,FS,DB,RD,NS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

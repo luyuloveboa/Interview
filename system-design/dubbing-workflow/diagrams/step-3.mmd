@@ -1,22 +1,14 @@
 flowchart LR
 ED[Editor browser: editors, reviewers, actors] -- "CAS edits, changes after seq" --> API[Edit service: enqueue by hash, attach if wanted]
-ED -- "WebSocket, presence" --> GW[Realtime gateway: presence in memory]
+ED -- "WebSocket" --> GW[Realtime gateway: forwards project changes]
 API -- "cells, jobs unique per hash" --> DB[(SQL per project: versions, cells, jobs table)]
 API -- "after commit: project, seq" --> PS[Pub/sub: channel per project]
-PS -- "changes, presence" --> GW
-API -- "assigned, sent back" --> NS[Notification service]
-DB -- "outbox: voice or glossary" --> FAN[Fan-out worker: flag cells in 500s]
-FAN --> DB
-W[Ingest worker: ASR + speakers, once] -- "source versions" --> API
+PS -- "changes" --> GW
 DB -- "render jobs" --> SCH[Scheduler: interactive and bulk lanes]
-SCH --> MT[MT workers: one scene per call]
-SCH --> TTS[TTS GPU workers: batched per voice]
-MT -- "translation by hash" --> API
-TTS -- "clip by input hash" --> OS[(Object store: clips, mix chunks)]
-TTS -- "done, hash" --> API
-API -- "changed or moved clip" --> MIX[Mix workers: 1-minute chunks]
-MIX --> OS
+SCH -- "ingest, MT, TTS, mix jobs" --> W[Pipeline workers: one pool by job type, GPU and CPU hosts]
+W -- "source versions, translations, done hash" --> API
+W -- "clips by input hash, mix chunks" --> OS[(Object store: clips, mix chunks)]
 classDef new stroke:#f60,stroke-width:3px
-class API,DB,W,SCH,MT,TTS,MIX,OS new
+class API,DB,SCH,W,OS new
 classDef ext fill:#fff,stroke:#8c8c8c
 class ED ext
