@@ -1,11 +1,10 @@
 flowchart LR
-CL[Client app: token, chunk staging, swap] -- "POST /orders + idempotency key" --> API[API servers: orders, token, manifest, depot key]
+CL[Client app: token, chunk staging, swap] -- "POST /orders + idempotency key" --> API[API servers: orders, reconciler job, token, manifest, depot key]
 CL -- "launch token; manifest, depot key" --> API
 API -- "charge, keyed by order_id" --> PSP[Payment provider]
 PSP -- "webhook: paid" --> API
 API -- "paid: fulfil + grant, one txn" --> PG[(Postgres by user shard: orders, entitlements, builds)]
-REC[Reconciler: every minute] -- "orders stuck in created" --> PSP
-REC -- "grant or close" --> PG
+API -- "reconciler job, every minute: orders stuck in created" --> PSP
 DEV[Developer build upload] --> BLD[Build pipeline: chunk, compress, encrypt]
 BLD -- "new chunks by hash" --> S3[(Object store: encrypted chunks)]
 BLD -- "manifest" --> PG

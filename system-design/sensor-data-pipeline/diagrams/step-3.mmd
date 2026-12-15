@@ -1,7 +1,7 @@
 flowchart LR
 CAR[Car logger: 64 MB chunks, sha256, event markers] -- "swap drive, minutes" --> RACK[Depot upload rack: drives stay docked]
 RACK -- "manifest: which chunks missing?" --> API[Control API: ingest, reprocess, dataset versions]
-API -- "bitmaps, tasks, dataset versions = pins" --> DB[(Relational DB: tasks, dataset versions, pins)]
+API -- "bitmaps, tasks, dataset versions = pins" --> DB[(Relational DB: segments, tasks, dataset versions, pins)]
 RACK -- "PUT chunk + sha256" --> OS[(Object store: raw hot or cold, labels, manifests)]
 OS -- "write event: hash matched" --> API
 API -- "all bits set: wipe drive" --> RACK

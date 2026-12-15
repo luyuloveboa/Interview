@@ -52,6 +52,7 @@ Auth: the user's session; user_id always comes from the session, never from the 
 
 **Used by the deep dives**
 
+- **idempotency key** (DD1, Posts DB table): (user_id, key) PK → post_id, TTL 24 h; a retry with the same key finds the post id
 - **feed** (DD1): user_id → the newest \~200 posts pushed to that user, a sorted set: score = created_at (ms), member = post_id + author_id packed as 16 big-endian bytes (so ties at the same ms sort by post_id)
 - **recent posts** (DD2): author_id → the author's newest \~50 post ids, for celebrities
 - **post cache entry** (DD3): post_id → the post body, cached
@@ -93,7 +94,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Fan-out queue (Kafka), Fan-out workers, Feed cache (Redis)
 
-- Posting stays one write: Posts DB's change stream (DynamoDB Streams → Kafka, keyed by author_id) carries new posts to the fan-out workers; posting never waits on fan-out. For the Idempotency-Key, the Post service picks a Snowflake id, conditionally puts (user_id, key) → that id, then writes the post; a retry finds the key and writes the post if it's still missing
+- Posting stays one write: Posts DB's change stream (DynamoDB Streams → Kafka, keyed by author_id) carries new posts to the fan-out workers; posting never waits on fan-out. For the Idempotency-Key, the Post service picks a Snowflake id, conditionally puts (user_id, key) → that id in the idempotency key table, then writes the post; a retry finds the key and writes the post if it's still missing
 - A splitter pages the author's followers (GSI, keys only) into tasks of 1,000 ids across workers. Each task pipelines one Lua call per follower: if feed:{u} exists, ZADD (score = created_at ms, member = packed post_id + author_id) and trim to \~200 (idempotent, order-free)
 - Feed load = one ZRANGE … BYSCORE REV from the cursor (\~1 ms), then hydrate \~30 posts through the Post service (one BatchGetItem): \~10–30 ms
 - Only users active in 30 days have a feed (TTL). A load that finds none rebuilds it: a capped Step 0 pull over my 500 most-recently-followed accounts (a few hundred ms), then ZADD; if I follow more, a background task pages the rest in within \~1 min. Two concurrent cold loads may both pull (idempotent ZADDs; a user has \~1–2 at once)
@@ -119,13 +120,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - On demotion an id stays in the file \~3 days: workers push its new posts and Feed still pulls it (merge dedups), so older posts don't drop out
 - The Post service keeps each celebrity's newest \~50 post ids in a recent-posts sorted set, added right after the post is written (retried 3×; only if the set exists). Sets expire after \~10 min and are rebuilt from the author index. Rare misses (a crash between write and ZADD, or a post landing mid-rebuild) are accepted: ≤ \~10 min over the 1-min target
 - Feed load also reads my followee ids: one keys-only Query on Follows DB (\~200 keys, \~5 ms). Celebrity followees' recent-posts sets are merged with my feed by score. A cursor older than a set's oldest post reads the author index
-- Size: \~500k × 50 × \~30 B ≈ 750 MB
+- Size: \~500k × 50 × \~30 B ≈ 750 MB. The followee Query: \~200 keys × \~40 B ≈ 8 KB, one eventually consistent read unit, so \~300k loads/s at peak ≈ 300k read units/s, spread over follower_id partitions (one per user, no hot key). A user following 5,000 reads \~200 KB, still one Query page (DynamoDB pages at 1 MB) but \~25 read units; such users are rare
 
 **When things fail:** a recent-posts set is lost → rebuilt on the next read
 
 **Trade-off:** I chose a fixed \~100k threshold recomputed daily because 100k adds is < 1 s of worker time and with the \~3-day overlap a flip only shifts where posts come from. Flipping live off follower_count with hysteresis also works; I'd switch if accounts went viral within hours and their followers saw minutes of fan-out lag.
 
-**In the interview:** "Accounts with more than about 100k followers aren't fanned out. Follower counts come from the follows change stream, and a daily job sets is_celebrity and publishes the celebrity ids as a file every Feed instance and worker loads. The Post service keeps each celebrity's newest 50 post ids in a recent-posts set. At read time I query my followee ids and merge my celebrities' sets into my feed by score. On demotion an id stays in the file about 3 days, so workers push and Feed still pulls, and the merge dedups, so no posts drop out. I chose a fixed threshold recomputed daily over flipping live with hysteresis because a flip only shifts where posts come from; I'd switch if accounts went viral within hours. Here I'd do the math: 100M adds per post is minutes of lag, while 500k celebrities times 50 ids at 30 bytes is only about 750 MB."
+**In the interview:** "Accounts with more than about 100k followers aren't fanned out. Follower counts come from the follows change stream, and a daily job sets is_celebrity and publishes the celebrity ids as a file every Feed instance and worker loads. The Post service keeps each celebrity's newest 50 post ids in a recent-posts set. At read time I query my followee ids and merge my celebrities' sets into my feed by score. On demotion an id stays in the file about 3 days, so workers push and Feed still pulls, and the merge dedups, so no posts drop out. I chose a fixed threshold recomputed daily over flipping live with hysteresis because a flip only shifts where posts come from; I'd switch if accounts went viral within hours. Here I'd do the math: 100M adds per post is minutes of lag, while 500k celebrities times 50 ids at 30 bytes is only about 750 MB, and the 8 KB followee Query is 300k read units a second at peak."
 
 ### Step 3 · DD3 Viral posts and hot keys
 

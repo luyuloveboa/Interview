@@ -49,8 +49,9 @@ Auth: company admins, as the app already does
 
 **Core**
 
-- **employee** (existing row): name, title, department, manager, salary; becomes a cache of history for today (DD1)
-- **employee_history** (existing table, reused): one row per field change: field, new_value, effective_date, revision (a server sequence taken after locking the employee row, never a client clock; DD1), status (PENDING / APPLIED / CANCELLED / FAILED), created_by, created_at, cancelled_by, cancelled_at; DDL in DD1
+- **company** (existing row): company_id, time_zone (defines today(company tz))
+- **employee** (existing row): company_id, name, title, department, manager, salary, hire_date, termination_date; becomes a cache of history for today (DD1)
+- **employee_history** (existing table, reused): one row per field change: field, new_value, effective_date, revision (a server sequence taken after locking the employee row, never a client clock; DD1), status (PENDING / APPLIED / CANCELLED / FAILED; FAILED is set only by the reporting-loop check under If there's time), created_by, created_at, cancelled_by, cancelled_at; DDL in DD1
 
 **Used by the deep dives**
 
@@ -139,7 +140,7 @@ index (status, company_id, effective_date) -- for the applier, per company time 
 
 **Changed:** the applier runs every few minutes from the existing job runner. Every run selects all `PENDING` rows with `effective_date <= today(company tz)`, using the `(status, company_id, effective_date)` index, not only companies whose date just moved, so a row committed a moment after midnight is still caught on the next run. An alert fires if any due row stays PENDING for more than an hour. Rows come in batches, grouped by employee. Per employee, in one transaction:
 
-1. `SELECT ... FOR UPDATE` the employee row (if a due row changes the manager, lock the company row first, in the same order as every other manager write; see Reporting loops below)
+1. `SELECT ... FOR UPDATE` the employee row
 2. For each field with due rows, re-read its history under the lock and set it to the winner from the rule in DD1 (not "the last pending row"). A pending Jan 1 row that a PATCH on Jan 1 already beat (same date, higher revision) changes nothing in the row
 3. `UPDATE employee_history SET status = 'APPLIED' WHERE id IN (...) AND status = 'PENDING' RETURNING id` for every due row, winners and losers alike; losers still produce an event
 4. Insert one outbox row per id that step 3 returned (only rows this transaction moved), keyed by the change id
@@ -149,13 +150,12 @@ index (status, company_id, effective_date) -- for the applier, per company time 
 - Run twice, or a stale worker: step 3 only moves rows that are still PENDING, inside the same transaction that holds the row lock. A second worker blocks on the lock, then finds nothing pending and does nothing. A cancel also locks the employee row and checks `status = 'PENDING'`, so cancel and apply cannot both win
 - Downstream (payroll): the outbox row is written in the same transaction as the change, so there is no "applied but never announced." The API's at-once writes (PATCH, a backdated change) insert their outbox row in their own write transaction the same way. A relay publishes outbox rows to the event bus the company already runs (or the consumers poll the outbox if there is none). Delivery is at least once; consumers dedupe on the change id, so the effect happens once
 - Validation on writes: unknown employee or field → 404/422; effective date before hire date or after termination → 422; cancelling a change that is no longer PENDING, or whose effective date has arrived (readers already see it, even if the applier has not run) → 409. A change that took effect is corrected with a new row (DD3). Recording a termination cancels that employee's pending changes dated after it, in the same transaction
-- Reporting loops: a loop spans several employees, so the employee row lock alone can't stop two concurrent manager changes from each passing the check. Every write that touches a manager (schedule, PATCH, cancel, apply) first locks the company row, then the employee row, so loop checks within one company run one at a time; manager changes are rare, so this costs nothing. A manager change is checked against the org chart as it will be on that date and on every later date with a pending manager change, and checked again at apply time, because a later cancel can remove the change that kept a future date loop-free. A loop found at apply time marks the change FAILED (the read rule skips FAILED rows) and alerts the admin. For the minutes between midnight and the applier, the overlay can show such a change; I accept that, because the schedule-time check makes it very rare
 
 **Size:** the January 1 spike is 2M rows due on one date. The time zones spread it over a few hours (most companies sit in a few zones), and per company it is a batch job of short transactions: 2M over \~3 hours averages ≈ 200 transactions/s, but each zone's rows fall due at once: at \~1k short transactions/s, a zone holding 1M of them folds in \~17 min, well inside the one-hour alert. Reads are already correct through the overlay, so a slow fold is a lag, not an error. The event fan-out is the part to watch: payroll gets 2M events, and I let it consume at its own pace
 
 **Trade-off:** I chose a row lock plus a conditional status update over a distributed lock for the applier, because the database already gives me mutual exclusion per employee; a distributed lock is better when the work spans several databases; I'd switch if apply moved off the employee DB.
 
-**When things fail:** the applier crashes mid-batch → each employee is its own transaction, so the next run picks up the rest; a due row stays PENDING for over an hour → alert; the relay or the bus is down → outbox rows wait and go out later; a loop found at apply time → FAILED and the admin is alerted
+**When things fail:** the applier crashes mid-batch → each employee is its own transaction, so the next run picks up the rest; a due row stays PENDING for over an hour → alert; the relay or the bus is down → outbox rows wait and go out later
 
 **In the interview:** "The applier runs every few minutes from the existing job runner and picks up every pending row that's due in its company's time zone, so a row committed after midnight is caught next run. Per employee, in one transaction, it locks the row, sets each field to the winner from the read rule, flips PENDING to APPLIED with a conditional update, and writes an outbox row. Running it twice does nothing, and cancel also locks the row and checks PENDING, so cancel and apply can't both win. I chose the row lock over a distributed lock because the database already gives me mutual exclusion per employee. Payroll hears through the outbox, at least once, deduped by change id. Here I'd do the math on January 1: 2M changes over about 3 hours of time zones averages 200 short transactions a second, and a zone with 1M of them folds in about 17 minutes at 1k a second. Reads are already right, so a slow fold is lag, not an error."
 
@@ -182,6 +182,8 @@ index (status, company_id, effective_date) -- for the applier, per company time 
 **When things fail:** a losing change's event arrives after the winner's → the consumer keeps the highest `(effective_date, revision)`, so its value doesn't change; payroll is down → events wait on the bus and in the outbox, and it catches up at its own pace
 
 **In the interview:** "Backdated changes are mostly free because history is already the source of truth, keyed by effective date. 'Salary should have been 120k since October 1' is just a new row with a past date and a new revision; it's already due, so it's applied in the write transaction like a PATCH. State on any date D is the same rule with D in place of today, so current state, the title on March 3 and the title on January 1 are one query. If a November 1 title change exists, it still wins for today, because I recompute per field instead of replaying last write wins. Payroll gets an event with a retroactive flag and owns the back pay; events can arrive out of order, so consumers keep the highest effective date and revision per field. Here I'd size it: a few hundred thousand changes a day is about 110M rows a year, around 5 per employee, indexed by employee, so each lookup still reads a handful of rows."
+
+**If there's time:** reporting loops. A loop spans several employees, so every manager write (schedule, PATCH, cancel, apply) locks the company row before the employee row; a manager change is checked against the org chart on its date and every later date with a pending manager change, and again at apply; a loop found at apply marks the change FAILED (the read rule skips it) and alerts the admin
 
 ## Tests to write (AI-assisted variant)
 

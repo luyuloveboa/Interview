@@ -40,7 +40,7 @@ Below the line: human labeling, blurring faces and plates, training itself, the 
 ### Entities
 
 - **log** (relational DB): log_id, car_id, start/end time, manifest uri, received bitmap (one bit per chunk), state (uploading / verified / verified with gaps)
-- **segment**: segment_id (log_id + start offset), time range, byte range in the log, geo cells, 1 Hz GPS track
+- **segment** (relational DB, a row the control API inserts with the segment's first task): segment_id (log_id + start offset), time range, byte range in the log; the index stage's geo cells and 1 Hz GPS track go into DD3's columnar segment table, the search copy
 - **task** (relational DB): (segment_id, stage, version) PK, priority, state (queued / leased / done / failed), attempt, lease_until, failures, output key
 - **label_version**: name → stage versions (e.g. perception v7 + mining v3), state (backfilling / current / retired)
 - **scenario** (columnar table): segment_id, time range, type, attributes, geo cell, label_version

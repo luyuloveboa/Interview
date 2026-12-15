@@ -27,7 +27,7 @@ Below the line: human review of flagged rows, fine-tuning the embedding model pe
 - **Throughput:** a 1M-row job finishes within 1 h (\~2 h if both LLM providers are down); real-time calls never slow down because of a big job
 - **Correct output:** exactly one result per input row, in input order; a batch row is billed once, also after crashes and retries
 - **Available:** an LLM provider outage degrades results (flagged rows), it doesn't fail the API or the job
-- **Cost:** LLM on \~5% of rows, capped by a per-project budget
+- **Cost:** LLM on \~5% of rows, capped by a per-project budget (a soft cap, DD2)
 - **Scale (assumed):** real-time 2k rows/s at peak (\~1k average); batch 500M rows/day (\~5.8k rows/s average), jobs up to 10M rows; average row \~200 tokens; \~5% of rows go to the LLM
 
 ### API
@@ -35,8 +35,10 @@ Below the line: human review of flagged rows, fine-tuning the embedding model pe
 - POST /v1/projects {categories, threshold, llm_budget} → project_id
 - POST /v1/classify {project_id, rows (≤ 100), include_embedding} → per row {category, confidence, source (classifier / llm / fallback), needs_review}
 - POST /v1/uploads → upload_id + signed upload URL · POST /v1/jobs {project_id, upload_id, idempotency_key} → job_id
-- GET /v1/jobs/{job_id} → state, rows done, LLM spend · POST /v1/jobs/{job_id}/cancel
+- GET /v1/jobs/{job_id} → state, rows done, LLM spend
 - GET /v1/jobs/{job_id}/results?cursor= → result rows (available while the job runs) · GET /v1/jobs/{job_id}/output → signed download URL
+
+Below the line: POST /v1/jobs/{job_id}/cancel
 
 ### Entities
 
@@ -109,7 +111,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Prompt and schema:** fixed instructions + the project's categories come first, identical for every row of a project, so the provider's prompt cache serves them; the row and the classifier's top 3 guesses come last. We ask for {category, confidence, reason} with category an enum of the project's names, and still validate every answer. Invalid → one repair retry with the error message; still invalid → provider B; still invalid → the classifier's top-1 with source = fallback and needs_review = true
 - **Failover:** a circuit breaker per provider on error rate and p95 latency (open 30 s), as in LLM API Gateway; only 5xx, 429 and timeouts count as an outage. Real-time gives the LLM 2.5 s in total; past that it returns the classifier's answer flagged needs_review. Batch rows wait instead (DD3), because a job can afford minutes
-- **Cache and budget:** every validated answer is stored by (project, categories version, prompt version, head version, hash of row text) for 30 days, so duplicate rows and a redone chunk never pay twice. Each call's cost is added to the project's and job's spend counters as it returns; the router checks the project counter before every call, and past the budget hard rows get the classifier answer flagged needs_review. The key-value store is replicated and acknowledges a write only once a replica has it, so a failover loses no spend
+- **Cache and budget:** every validated answer is stored by (project, categories version, prompt version, head version, hash of row text) for 30 days, so duplicate rows and a redone chunk never pay twice. Each call's cost is added to the project's and job's spend counters as it returns; the router checks the project counter before every call, and past the budget hard rows get the classifier answer flagged needs_review. It is a soft cap: parallel workers can overshoot by the calls already in flight, which is call rate × call latency. Assuming a call takes up to \~2.5 s (the real-time LLM budget), even the whole batch rate in flight is 290 × 2.5 ≈ 725 calls × $0.00048 ≈ $0.35. The key-value store is replicated and acknowledges a write only once a replica has it, so a failover loses no spend
 
 **Size:** batch 500M × 5% = 25M LLM calls/day ≈ 290/s; real-time \~50/s average, 100/s at peak. A call is \~1,000 input tokens (800 shared prefix + 200 row) and \~50 output: about $0.00048 with the prefix cached. Batch: 25M × $0.00048 = $12k/day; every batch row through the LLM would be 500M × $0.00048 ≈ $240k/day
 
@@ -117,7 +119,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose external providers with failover over self-hosting an open-weights model, because hosted models answer the hard rows better and we run no LLM serving team. At this steady volume self-hosting a \~70B model is \~2–3× cheaper and keeps data in-house; I'd switch when an open model matches quality on our eval set.
 
-**In the interview:** "Only rows the head is unsure about, about 5%, go to the LLM, through a router library over two providers. The shared prefix of instructions and categories comes first, so the provider caches it. Category is a schema enum and we still validate: an invalid answer gets one repair retry, then provider B, then the classifier's top guess flagged needs_review. A circuit breaker per provider moves traffic; real-time gives the LLM 2.5 seconds total, then returns the classifier answer flagged, while batch rows wait and retry. Validated answers are cached by row hash, and replicated spend counters stop LLM calls at the project budget. I chose hosted providers over self-hosting because they answer hard rows better and we run no serving team; I'd switch when an open model matches quality on our evals. Here I'd do the math: 500M rows times 5% is 25M calls a day, about 290 a second; at about $0.00048 per call, that's about $12k a day, against $240k for every row."
+**In the interview:** "Only rows the head is unsure about, about 5%, go to the LLM, through a router library over two providers. The shared prefix comes first, so the provider caches it. Category is a schema enum and we still validate: an invalid answer gets one repair retry, then provider B, then the classifier's top guess flagged needs_review. A circuit breaker per provider moves traffic; real-time gives the LLM 2.5 seconds total, then returns the classifier answer flagged; batch rows wait. Validated answers are cached by row hash, and replicated spend counters stop new LLM calls at the project budget, a soft cap that can overshoot by the calls in flight. I chose hosted providers over self-hosting because they answer hard rows better and need no serving team; I'd switch when an open model matches quality on our evals. Here I'd do the math: 500M rows times 5% is 25M calls a day, about 290 a second; at about $0.00048 per call, that's about $12k a day, against $240k for every row."
 
 ### Step 3 · DD3 Resumable jobs, exactly one result per row
 
@@ -129,10 +131,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** jobs are created idempotently, split into 1,000-row chunks that workers lease from the SQL DB (as in Batch Inference); each chunk attempt writes its own result file, and the commit picks exactly one
 
-- **Create and split:** (customer_id, idempotency_key) is unique, so a retried POST returns the same job; the upload_id must belong to the caller's customer. The job pins the model, head, categories and prompt versions. POST /jobs inserts one split chunk; a worker leases it like any chunk, checks the header in one streaming pass, records the byte offset of every 1,000th row and commits the 1,000-row chunks plus a final assemble chunk. A bad row gets an error result; it doesn't fail the job
-- **Lease and commit:** a worker claims a pending chunk whose not_before has passed (or one whose lease expired) with one UPDATE … SKIP LOCKED: state = leased, epoch + 1, lease_until = now + 2 min, renewed every 30 s; the claim picks the customer holding the fewest leases, so a 10M-row job can't block a small one. The worker embeds, classifies, calls the LLM for hard rows (cache first) and writes the chunk file to a key that includes the epoch. Commit in one transaction: chunk → done with result uri, only where epoch is still mine and state = leased; job rows_done += this chunk's only if that matched. A retried commit that finds the chunk already done with its own result uri counts as success, so rows_done is never added twice. A stale worker's commit matches nothing, so its file is never used; billing reads committed rows_done only
+- **Create and split:** (customer_id, idempotency_key) is unique, so a retried POST returns the same job; the upload_id must belong to the caller's customer. The job pins the model, head, categories and prompt versions. POST /jobs inserts one split chunk, leased like any chunk: one streaming pass checks the header, records every 1,000th row's byte offset, sets the job's row_count and inserts the 1,000-row chunks plus an assemble chunk. A bad row gets an error result; it doesn't fail the job
+- **Lease and commit:** a worker claims a pending chunk whose not_before has passed (or one whose lease expired) with one UPDATE … SKIP LOCKED: state = leased, epoch + 1, lease_until = now + 2 min, renewed every 30 s. The worker embeds, classifies, calls the LLM for hard rows (cache first) and writes the chunk file to a key that includes the epoch. Commit in one transaction: chunk → done with result uri, only where epoch is still mine and state = leased; job rows_done += this chunk's only if that matched. A retried commit that finds the chunk already done with its own result uri counts as success, so rows_done is never added twice. A stale worker's commit matches nothing, so its file is never used; billing reads committed rows_done only
 - **LLM outage:** if both providers are out (DD2), the worker doesn't commit; it releases the chunk with not_before = now + 2 min, doubling per attempt. Answered rows come from the cache. After 5 attempts (\~30 min–1 h) the chunk commits with classifier answers flagged needs_review
-- **Results:** GET /results pages through committed chunks in order and stops at the first uncommitted one. The commit whose rows_done update reaches the job's row_count (set by the split) also makes the assemble chunk claimable; a worker streams the committed files into one output CSV. Cancel sets the job to cancelled; workers check it at claim and renewal
+- **Results:** GET /results pages through committed chunks in order and stops at the first uncommitted one
+- **Fair share:** the claim picks the customer holding the fewest leases, so a 10M-row job can't block a small one
+- **Output:** the commit that brings rows_done to row_count makes the assemble chunk claimable; a worker streams the committed files into one CSV
+- **Cancel (below the line):** sets the job to cancelled; workers check it at claim and renewal
 
 **Size:** 500M rows/day ÷ 1,000 = 500k chunks/day ≈ 6 claims/s, each a one-row update: one SQL primary handles it easily. A crash costs at most one chunk (\~1 GPU-second, LLM re-pay only for calls in flight). Result files: 500M × \~100 B ≈ 50 GB/day
 

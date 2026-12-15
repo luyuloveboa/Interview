@@ -41,6 +41,7 @@ Below the line: loading weights into GPUs and shifting traffic (that is a rollou
 
 - POST /announce {dist_id, node_id, have (bitmap or diff), rates, current role} → {role, peers [{node, addr, rack}], rate caps}
 - Have channel (agent ↔ agent, on each peer connection): full have bitmap once on connect, then HAVE(index) to every connected peer the moment a piece verifies
+- Tracker → coordinator, every \~10 s: {dist_id, dc, pieces held (summed from announce bitmaps), download rate} (DD3)
 - GET /pieces/{artifact_id}/{index} → 256 MB piece (served by every agent from page cache or local disk, range requests allowed)
 
 ### Entities
@@ -49,7 +50,7 @@ Below the line: loading weights into GPUs and shifting traffic (that is a rollou
 
 - **artifact**: artifact_id PK, source uri, total size, piece size, manifest (files: path, size, offset in the piece stream; pieces: index, size, sha256), signature
 - **distribution**: dist_id PK, artifact_id, target selector, priority, state (running / paused / cancelled / done)
-- **node_progress**: (dist_id, node_id) PK, dc, rack, pieces_have, state (pending / downloading / staged / failed / cancelled), error
+- **node_progress**: (dist_id, node_id) PK, dc, rack, state (pending / staged / failed / cancelled), error; live per-machine progress stays in the tracker (DD3)
 
 **In memory, per DC (tracker)**
 
@@ -143,14 +144,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** P2P means data comes from machines we don't fully trust to be healthy (bad disk, bad RAM, a compromised machine); machines, seeds and trackers fail during a run; somebody has to decide "done"
 
-**Changed:** signed manifest and per-piece checks in the agent; crash-safe progress on disk; role failover and a soft-state tracker; atomic activation
+**Changed:** signed manifest and per-piece checks in the agent; crash-safe progress on disk; role failover and a soft-state tracker; atomic activation; progress summaries from the trackers
 
 - **Integrity:** the manifest (piece sha256s) is signed by the coordinator's key; agents verify it with a pinned public key before downloading anything. A piece is hashed in memory as it streams in and is announced and served only after it verifies. A mismatch → drop it, fetch it from another peer, and report the sender; a peer reported by several others is no longer handed out
 - **Crash safety:** pieces are written at their offset into the files of a staging directory; the have-bitmap is saved after fsync every few pieces. A restarted agent resumes from the bitmap, so a crash costs at most a few pieces
 - **Seed and tracker failure:** a seed that misses 3 announces (15 s), or runs far below its group's median, loses its role; the tracker gives its piece set to the machine in that rack (or DC) with the most pieces. A standby tracker takes over behind the same DNS name and rebuilds soft state from the next announces (5 s), adopting the roles agents report so no two seeds own the same pieces. Durable state lives only in the coordinator's Postgres
 - **Completion:** when all pieces verify, the agent fsyncs and renames the staging directory to /weights/{artifact_id}, then reports "staged". A rename is atomic, so a loader never sees a partial directory, and the signed per-piece hashes already cover every byte. The distribution is done when every target is staged or failed with a reason; operators see the failed list
+- **Progress:** agents write only staged / failed to the coordinator; each tracker already holds every agent's have bitmap, so every \~10 s it sends the coordinator a per-DC summary (pieces held, download rate). The coordinator computes ETA = (targets × pieces − pieces held) ÷ rate in memory for GET /distributions
 
-**Size:** hashing 1 TB at \~2 GB/s per core with 8 cores ≈ 1 min, spread over the download as pieces arrive, with no extra disk reads. Coordinator writes: 10,000 state changes per distribution, trivial for Postgres
+**Size:** hashing 1 TB at \~2 GB/s per core with 8 cores ≈ 1 min, spread over the download as pieces arrive, with no extra disk reads. Coordinator writes: 10,000 state changes per distribution, trivial for Postgres; progress is 4 tracker summaries per 10 s, kept in memory
 
 **When things fail:** a machine stalls near the end → it asks 2 peers for each of its last missing pieces and cancels the slower request (endgame). Coordinator down → transfers continue (agents and trackers don't need it); results are reported when it's back. A machine comes back after "done" → the swarm stays open while the selector matches, so it catches up from its rack
 

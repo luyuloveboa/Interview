@@ -2,6 +2,7 @@ flowchart LR
 OP[Operator] --> CO[Coordinator]
 CO --> PG[(Distribution DB: per-machine state)]
 CO -- "signed manifest" --> TR[Tracker per DC, soft state, 2 replicas]:::new
+TR -- "per-DC progress every 10 s" --> CO
 S3[(Object store, DC 1)] --> DS1[DC seeds]
 DS1 --> DS2[DC seeds, DC 2..4]
 DS1 --> RS[Rack seeds]

@@ -25,7 +25,7 @@ Out of scope: admin tools to add or edit businesses, map view, recommendations
 - **Low latency:** search < 500 ms, business page < 200 ms (p95)
 - **Availability over consistency:** search and business pages may lag up to a minute; a new review shows in search ranking within a minute
 - **One review per user per business:** enforced, not best-effort
-- **Scale:** 100M daily users, 10M businesses, \~1B reviews; \~500M searches/day (\~6k/s average, \~20k/s peak); \~1M new reviews/day (\~12/s)
+- **Scale:** 100M daily users, 10M businesses, \~1B reviews; \~500M searches/day (\~6k/s average, \~20k/s peak); \~1M new reviews/day (\~12/s); business pages: assume \~1 page view per search, so \~20k page views/s at peak
 
 ### API
 
@@ -145,6 +145,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The author sees their own review at once: the POST returns it and the client shows it
 - Reviews come newest first, paged by a cursor (created_at, review_id) on an index (business_id, created_at DESC, review_id DESC), never OFFSET
 - Page reads go to read replicas; the primary takes writes. Photos come from a CDN (not drawn)
+- Size: \~20k page views/s at peak. With a 1-minute TTL at most 20k × 60 = 1.2M keys are live; assuming \~10 KB each (details + first page of reviews) that's \~12 GB, one Redis node. A hot page costs one rebuild a minute whatever its traffic; each page misses about once a minute, plus once per new review on it (\~12/s across all pages), and misses go to replicas
 
 **Trade-off:** I chose delete-on-write plus a 1-minute TTL because it's one line in the write path and pages may lag anyway. CDC-driven invalidation with a delayed second delete also works and is better when many services write the same data or stale pages must clear in seconds; I'd switch if writes started bypassing the Review service.
 
@@ -153,7 +154,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Redis down → reads go to replicas: slower, still correct
 - The delete fails → the page is stale for at most one TTL (\~1 min)
 
-**In the interview:** "A business page is the same for everyone, so the Business service caches the details plus the first page of reviews in Redis with a one-minute TTL. On a miss, a short SET NX lock lets one request rebuild from a read replica while the others wait briefly. After a review commits, the Review service deletes the page key once; if a lagging replica refills the old page, the TTL fixes it within a minute. Reviews are paged newest first by a created_at and review_id cursor, never OFFSET, so tens of thousands of reviews stay fast. I chose delete-on-write plus a TTL over CDC-driven invalidation because it's one line in the write path and pages may lag a minute anyway; I'd switch if writes started bypassing the Review service. Here I'd do the math: I'd estimate views a second on the hottest pages; with a one-minute TTL each hot page costs one rebuild a minute, whatever its traffic."
+**In the interview:** "A business page is the same for everyone, so the Business service caches the details plus the first page of reviews in Redis with a one-minute TTL. On a miss, a short SET NX lock lets one request rebuild from a read replica while others wait. After a review commits, the Review service deletes the page key once; if a lagging replica refills the old page, the TTL fixes it within a minute. Reviews are paged newest first by a created_at and review_id cursor, never OFFSET. I chose delete-on-write plus a TTL over CDC-driven invalidation because it's one line in the write path and pages may lag a minute anyway; I'd switch if writes started bypassing the Review service. Here I'd do the math: about 20k page views a second at peak; with a one-minute TTL at most 1.2M keys are live, about 12 GB at 10 KB each, one Redis node, and each hot page costs one rebuild a minute."
 
 ### Step 4 · DD4 Search by place names
 

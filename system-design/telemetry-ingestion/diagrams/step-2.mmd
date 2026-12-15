@@ -3,11 +3,10 @@ SRC[Agents: batch, disk buffer, backoff] -- "push compressed batch" --> RCV[Rece
 RCV -- "raw batch, by source + host" --> LOG[(Replicated log: one topic, raw)]
 LOG -- "consumer group" --> NRM[Normalizers: bundle lookup, scale, rename, allowlist]
 LOG -- "archiver: hourly files" --> ARC[(Object store: raw archive, dead letters)]
-OWN[Source owners] -- "draft mapping; GET /v1/unmapped" --> REG[Mapping registry: catalog, versions, validator]
+OWN[Source owners] -- "draft mapping with new canonical metrics" --> REG[Mapping registry: catalog, versions, validator]
 REG -- "validate on last-hour sample" --> ARC
 REG -- "compiled bundle, polled" --> NRM
 NRM -- "mapped, new-series rate cap; unmapped to quarantine namespace" --> TSDB[(TSDB: canonical series, quarantine namespace, per-tenant limits)]
-NRM -- "unmapped volume" --> REG
 UI[Dashboards + alert rules] --> Q[Querier]
 Q --> TSDB
 classDef new stroke:#f60,stroke-width:3px

@@ -35,14 +35,14 @@ Below the line: alert rules and paging, the observability stores themselves, wri
 - POST /investigations {incident_id, trigger: alert | ticket | manual} → investigation_id (called by the incident service's webhook; one per incident)
 - GET /investigations/{id} → phase, hypotheses with evidence links, proposals
 - POST /investigations/{id}:run {mode: deepen | rerun}
-- POST /investigations/{id}/feedback {hypothesis_id, label: right | wrong | helpful | not_helpful}
+- POST /investigations/{id}/feedback {hypothesis_id, label: right | wrong | helpful | not_helpful} (right / wrong sets correct, the others set helpful)
 - POST /proposals/{id}:approve | :reject (the caller's identity is the approver)
 
 ### Entities
 
-- **investigation** (jobs DB, SQL): investigation_id PK, incident_id + run_no unique, service_id, sev, phase (first_pass / deep / done), state, lease fields, budget used (DD1 adds linked_to and the ticket comment_id)
+- **investigation** (jobs DB, SQL): investigation_id PK, incident_id + run_no unique, service_id, sev, phase (queued / first_pass / deep / done / failed), lease fields, budget used (DD1 adds linked_to and the ticket comment_id)
 - **step** (jobs DB; a tool step's result is its evidence): (investigation_id, seq) PK = evidence_id, tool or LLM call, args, args hash, time range, summary (≤ 2k tokens), artifact uri (full result in the object store), deep link to the same query in the observability UI; replayed after a crash
-- **hypothesis**: id, text, status (possible / likely / rejected), evidence_ids, rank, feedback label, labeled_by
+- **hypothesis**: id, text, status (possible / likely / rejected), evidence_ids, rank, correct (right / wrong), helpful (helpful / not_helpful), labeled_by
 - **proposal**: proposal_id, action (rollback / config revert / flag off), target id, precondition (current version), state (proposed / approved / rejected / expired / done / failed), approver, expires_at
 - **past incident** (jobs DB with a vector column): incident_id, service, alert, confirmed root cause, mitigation, embedding
 
@@ -134,7 +134,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Allowlisted proposals:** rollback a deploy, revert a config change, turn off a flag; each target must be an id that the deploys or config tool returned in this run, with a precondition (the version the service runs now) and a 30-min expiry
 - **One-click approve:** our API checks the proposal is still open, then calls the deploy tool with the approver's token, proposal_id as the idempotency key and the expected current version. The deploy tool checks the approver's rights and that version itself as it starts its staged rollback, so a deploy that lands in between fails the rollback instead of undoing the wrong thing. The agent holds no write credentials
 - **Untrusted text:** tool results enter the prompt marked as data, and log samples are templated and cut at 300 characters. With no write tools, injected text can at most mislead a finding that a human reviews; posts strip URLs other than our deep links, @mentions and secrets
-- **Feedback and replay gate:** helpful / not helpful and right / wrong buttons set the label and labeled_by on that hypothesis. \~1,000 past sev2+ incidents with confirmed root causes are replayed from recorded tool results, with memory search hiding the incident and anything newer; an LLM judge, calibrated on 200 human-judged pairs, scores top-3 hit rate. A release may not drop top-3 by more than 2 points, raise the false-confident rate, or raise cost per run by more than 20%
+- **Feedback and replay gate:** helpful / not helpful and right / wrong buttons set correct or helpful, and labeled_by, on that hypothesis. \~1,000 past sev2+ incidents with confirmed root causes are replayed from recorded tool results, with memory search hiding the incident and anything newer; an LLM judge, calibrated on 200 human-judged pairs, scores top-3 hit rate. A release may not drop top-3 by more than 2 points, raise the false-confident rate, or raise cost per run by more than 20%
 
 **Size:** \~40% of sev2+ are caused by a change, so \~80 proposals/day. A full replay: 1,000 × \~300k tokens = 300M tokens, about 1.3 days of production use, run on each prompt or model change (\~weekly)
 

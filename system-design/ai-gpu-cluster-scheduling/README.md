@@ -47,7 +47,7 @@ Auth: SSO; team membership decides which quota a job draws on
 
 **Core**
 
-- **job**: job_id, team, gpus, priority, image, status, placement (node list), restarts, last good checkpoint
+- **job**: job_id, team, gpus, priority, image, status, placement (node list), max_runtime (capped at its queue's limit, DD4), borrowed (DD4), checkpoint_dir, restarts, last good checkpoint
 - **node**: node_id, scalable unit (\~32 nodes sharing 8 rail leaf switches), spine group, health state (healthy / suspect / cordoned / spare), current job
 - **team quota** (Job DB table): guaranteed GPUs, borrowing limit, usage, priority class
 

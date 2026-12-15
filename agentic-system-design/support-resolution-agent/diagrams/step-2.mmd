@@ -1,6 +1,6 @@
 flowchart LR
 CU[Customer: chat, email, phone] --> CG[Channel gateway, ASR and TTS for phone]
-CG --> AG[Agent workers: router call, retrieval, action checks: identity, policy, confirm, idem key]
+CG --> AG[Agent workers: retrieval, action checks: identity, policy, confirm, idem key]
 HC[Tenant help center: policy docs] -- "webhook or 15 min poll" --> DB[(Postgres: doc_version, tools, policies, actions)]
 IW[Index workers: chunk, embed, set live] -- "claim jobs, SKIP LOCKED" --> DB
 IW -- "write version chunks" --> SI[(Search index: BM25 + vectors, tenant filter)]

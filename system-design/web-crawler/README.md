@@ -37,7 +37,7 @@ Out of scope: processing the text (e.g. training), non-text data (images, video)
 **Core**
 
 - **url**: url_hash PK, url, host, depth, status (queued / parked / sent / fetched / parsed / failed / skipped), updated_at, attempts, content_hash, text location
-- **unfinished index** (GSI, DD1): only queued / parked / sent / fetched rows; key = shard#(hash(host) mod \~100), sort = status + host + updated_at
+- **unfinished index** (GSI, DD1): only queued / parked / sent / fetched rows; key = shard#(hash(host) mod \~6,400), sort = status + host + updated_at
 - **raw page**: S3 raw/{url_hash} (kept \~14 days by lifecycle)
 
 **Used by the deep dives**
@@ -85,7 +85,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Frontier is SQS: a crawler fetches, stores raw/{url_hash}, marks the row fetched, then deletes the message; a crashed crawler's message reappears
 - The raw/ write emits the S3 event that feeds the parse queue. Parser: extract text and links, write the text, put new URL rows, mark the row parsed
 - Failed fetch → re-send with a delay (30 s, 2 min, then 10 min) and attempt + 1; after \~5 the row is failed
-- Sweeper: a sparse GSI holds only unfinished rows, keyed by shard#(hash(host) mod \~100) (\~6,400 keys), sorted by status + host + updated_at. Every few minutes it queries each key and re-sends rows stuck > \~1 h in queued (crash before send) or fetched (parse lost); from DD2 on it also refills host queues. No full Scan (\~15 TB ≈ $500, hours). Steps are idempotent: keys are URL hashes, status only moves forward
+- Sweeper: a sparse GSI holds only unfinished rows, keyed by shard#(hash(host) mod \~6,400), sorted by status + host + updated_at. Every few minutes it queries each key and re-sends rows stuck > \~1 h in queued (crash before send) or fetched (parse lost); from DD2 on it also refills host queues. No full Scan (\~15 TB ≈ $500, hours). Steps are idempotent: keys are URL hashes, status only moves forward
 - Separate fleets: fetch is I/O-bound, parse CPU-bound; a parser bug is fixed by re-parsing raw HTML (\~14 days)
 
 **When things fail:** S3, SQS or DynamoDB briefly down → workers back off and retry; nothing is acked until stored
@@ -104,7 +104,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the frontier becomes host-aware: a queue per host and a ready set ordered by next fetch time, kept in Redis (replacing SQS)
 
-- Sharded by hash(host). Each host has a short queue (≤ \~100 URLs, ZADD NX so a re-push is a no-op); a push to a full queue is dropped: the row becomes parked and the host's has-parked flag = drop time. The sweeper refills only flagged hosts under \~20 URLs (ZCARD): one Query on parked#host tops the queue up to \~100 (marked sent); a short result deletes the flag only if its drop time is > \~5 s (GSI lag) before the Query start (Lua compare-and-delete). So queued > 1 h means only a crash before the push
+- Sharded by hash(host). Each host has a short queue (≤ \~100 URLs, ZADD NX so a re-push is a no-op); overflow is parked in the table (status parked, host's has-parked flag set). The sweeper tops up flagged hosts under \~20 URLs with one Query on parked#host (marked sent), and clears the flag on a short result unless a URL was parked in the last few seconds (index lag). So queued > 1 h means only a crash before the push
 - A sorted set orders hosts by next_allowed; a crawler leases a URL from a host whose time has come (Lua: ZRANGEBYSCORE ≤ now, then ZREM). After each fetch, next_allowed = now + delay (1 s, the site's crawl-delay, or longer after 429 / 503 or slow answers)
 - robots.txt: a host's first lease is its robots.txt; the crawler returns the rules with its ack, cached in Redis \~1 day, and disallowed URLs are marked skipped at lease time. 4xx → allow all; 5xx or timeout → hold the host and retry with backoff (RFC 9309)
 - A lease not acked within a few minutes returns to its host queue; a failed fetch waits in a per-shard retry set (30 s, 2 min, then 10 min). The crawler sends a User-Agent with a contact URL

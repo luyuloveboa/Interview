@@ -35,8 +35,8 @@ Below the line: rewards for top reviewers, photos, moderation and spam, search, 
 
 ### Entities
 
-- **review** (Postgres, sharded by restaurant_id): review_id (embeds the shard), restaurant_id, dish_id, author_id, rating, text, created_at, up, down, score (= up − down), version (bumped on each count update)
-- **vote** (Postgres): (review_id, user_id) PK, value (+1 / −1, 0 once removed), created_at; on the restaurant's shard, moved to the voter's shard in DD3
+- **review** (Postgres, sharded by restaurant_id): review_id (embeds the shard), restaurant_id, dish_id, author_id, rating, text, idempotency_key (unique with author_id, so a retried POST returns the same review), created_at, up, down, score (= up − down), version (bumped on each count update)
+- **vote** (Postgres): (review_id, user_id) PK, value (+1 / −1, 0 once removed); on the restaurant's shard, moved to the voter's shard in DD3
 
 Internal, in the deep dives: vote_delta rows (DD1) and a last_applied_seq per vote shard (DD3)
 
@@ -76,7 +76,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the vote transaction writes the vote row and a delta row only; an aggregator folds deltas into the counts once a second in one transaction; Redis caches the counts and is never the only copy
 
-- **Vote:** one transaction on the restaurant's shard: SELECT value ... FOR UPDATE on (review_id, user_id) and update it; with no row, INSERT ... ON CONFLICT DO NOTHING, and if another device won that race, redo the locked update; then a vote_delta row (review_id, d_up, d_down) with new − old. Up to down gives (−1, +1); remove sets value to 0 (keeping the row and created_at) and writes −old; the same vote again gives (0, 0) and writes nothing, so a retry is harmless. The row lock on (review, user) serializes two devices. Voting on your own review is rejected. Every shard commits to a synchronous standby before acking, so a failover never drops an acknowledged vote
+- **Vote:** one transaction on the restaurant's shard: SELECT value ... FOR UPDATE on (review_id, user_id) and update it; with no row, INSERT ... ON CONFLICT DO NOTHING, and if another device won that race, redo the locked update; then a vote_delta row (review_id, d_up, d_down) with new − old. Up to down gives (−1, +1); remove sets value to 0 (keeping the row) and writes −old; the same vote again gives (0, 0) and writes nothing, so a retry is harmless. The row lock on (review, user) serializes two devices. Voting on your own review is rejected. Every shard commits to a synchronous standby before acking, so a failover never drops an acknowledged vote
 - **Aggregator:** per shard, every second, one transaction reads up to 10k deltas (FOR UPDATE SKIP LOCKED), sums them per review, updates up, down and score, and deletes those deltas. Deltas and counts commit together, so each vote is counted exactly once, and a review getting 5k votes/s has its row written once a second
 - **Cache:** Redis holds review rows with counts (TTL 10 min). Each count update bumps a version on the row, and every Redis write of counts is a set-if-newer on it (small Lua script). After each commit the aggregator writes the new counts this way even if the key is missing, so a miss that read an older row from a replica (at most \~1 s behind) can never leave an old count behind; a key with counts but no text fills the text from a replica (text never changes)
 
@@ -121,7 +121,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** votes move to shards by voter; each vote shard's aggregator sends per-second batches to the review shards; API servers keep first pages in memory for 1 s
 
-- **Votes by voter:** (review_id, user_id) is unique within the voter's shard, so the one-vote rule stays a local constraint, and one viral review's votes spread over all 16 shards. My votes on a page are one lookup on my shard; the client keeps the votes it made this session so replica lag never flips an arrow back
+- **Votes by voter:** (review_id, user_id) is unique within the voter's shard, so the one-vote rule stays a local constraint, and one viral review's votes spread over all 16 shards. The own-review check reads author_id from the cached review row (Redis, else a replica; it never changes) before the vote transaction. My votes on a page are one lookup on my shard; the client keeps the votes it made this session so replica lag never flips an arrow back
 - **Cross-shard counts, exactly once:** every second each vote shard, in one local transaction, stamps the deltas it takes with a batch_seq, one batch per review shard; the stamped rows are the stored batch, so a resend sums the same rows. It sends each review shard its batches in order, resending the stored batch until acked. The review shard applies a batch only if batch_seq > last_applied_seq for that vote shard, updating counts, versions and last_applied_seq in one transaction, so a retried batch is skipped; the ack's new counts go to Redis set-if-newer as in DD1. Only then does the vote shard delete the deltas with that batch_seq. No distributed transaction, and a review's row takes at most 16 updates/s, whatever the vote rate
 - **Local cache, one rebuild:** the shared part of a first page (snapshot slice and review rows, no per-user data) lives 1 s in each API server's memory, so a key gets at most one Redis read per server per second. A rebuild takes one SET NX lock per key; others keep serving the old snapshot, or wait \~50 ms and re-read, so an evicted hot key costs one database query, never 50k/s
 

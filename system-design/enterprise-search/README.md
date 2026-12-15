@@ -42,7 +42,7 @@ Auth: SSO → (tenant_id, user_id); the tenant comes from the token, never from 
 ### Entities
 
 - **connection** (relational DB): connection_id, (tenant_id, app) unique → credentials ref, delta cursors, status, last_synced_at
-- **item** (relational DB, sharded by tenant_id): (tenant_id, item_id) PK (item_id = app + the source's own id), app, container_id, title, url, source_version, content_hash, own principals, deleted; text, chunks and vectors in an object-store blob
+- **item** (relational DB, sharded by tenant_id): (tenant_id, item_id) PK (item_id = app + the source's own id), app, container_id, title, url, source_version, content_hash, own principals, acl_version (bumped on any change to its own or its containers' principals; each re-tag carries it), deleted; text, chunks and vectors in an object-store blob
 - **container**: (tenant_id, container_id) → principals, parent_id (folder, channel, project, mailbox)
 - **principal** (relational DB, beside items): (tenant_id, user_id) → app identities, groups and channels the user belongs to
 - **chunk** (search index): chunk_id = item_id#n, tenant_id, text (\~200 tokens), embedding (384 dims, 8-bit), allow (flattened principals), source_version, acl_version, updated_at

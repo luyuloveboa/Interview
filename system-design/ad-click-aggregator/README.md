@@ -68,10 +68,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problems:**
 
-1. 10k inserts/s into one database, and every dashboard view counts raw rows: billions of rows a month
+1. 10k inserts/s into one database, and every dashboard view counts raw rows: billions of rows a month; one viral ad concentrates its load on a single key
 2. A database outage or a crash loses clicks, and nothing lets us check the counts later
 3. Double clicks, retries and bots inflate the counts advertisers pay for
-4. One viral ad concentrates its load on a single key
 
 **Next:** each deep dive fixes one problem; new or changed components get an orange outline
 
@@ -89,12 +88,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Flink re-keys by ad_id and counts clicks per ad in 1-minute tumbling windows by event time: early partial counts every \~10 s, the final count when the watermark closes the window, so a click shows up within \~10–20 s
 - Flink upserts (ad_id, minute) → clicks into ClickHouse (ReplacingMergeTree: the highest version wins; queries read with FINAL)
 - 1-hour and 1-day points are summed from minutes at query time: 30 days is at most \~43k rows for one ad, still milliseconds
+- Sizing and hot ads: Kafka is keyed by impression_id, so a viral ad spreads across all partitions (one takes \~20k small messages/s) and only its per-ad count meets in one Flink task, which handles tens of thousands of events/s, more than the whole 10k/s peak; if one ad grows 10×, salt the key (ad_id, minute, salt) and sum the salts at query time. The Click service is stateless and autoscales; the redirect URL comes from a cached ad_id → URL map from the ad catalog (out of scope), which Query service also uses to check ownership
 
-**When things fail:** Flink falls behind → metrics lag, but Kafka keeps every click and Flink catches up from its offset
+**When things fail:** Flink falls behind or a task fails → metrics lag, but Kafka keeps every click and Flink catches up from its checkpointed offset
 
 **Trade-off:** I chose Flink plus a ClickHouse table of per-minute counts because event-time windows and exactly-once checkpoints come built in, and queries read small pre-aggregated rows. Spark Structured Streaming also works and is better when the team already runs Spark and a minute more lag is fine; I'd switch if running Flink cost more than the freshness is worth.
 
-**In the interview:** "Instead of counting raw rows per query, I pre-aggregate on the stream. The Click service publishes each click to Kafka, waits for the ack, which takes a few milliseconds, then returns the 302. Flink re-keys by ad_id and counts clicks in one-minute tumbling windows by event time, with early partial counts every 10 seconds, so a click shows up in about 10 to 20 seconds. It upserts (ad, minute) rows into ClickHouse, where the highest version wins, and hours and days are summed from minutes at query time. If Flink falls behind, metrics lag, but Kafka keeps every click and Flink catches up from its offset. I chose Flink because event-time windows and exactly-once checkpoints come built in; Spark Structured Streaming is better if the team already runs Spark and a minute more lag is fine. Here I'd do the math: 30 days at one-minute grain is about 43k rows for one ad, so even a month-long query sums in milliseconds, well inside the one-second target."
+**In the interview:** "Instead of counting raw rows per query, I pre-aggregate. The Click service publishes each click to Kafka, waits a few milliseconds for the ack, then returns the 302. Flink re-keys by ad_id and counts clicks in one-minute event-time windows, with early partial counts every 10 seconds, so a click shows up in 10 to 20 seconds. It upserts (ad, minute) rows into ClickHouse, highest version wins, and hours and days are summed at query time. If Flink falls behind, Kafka keeps every click and Flink catches up from its offset. I chose Flink because event-time windows and exactly-once checkpoints come built in; Spark is better if the team already runs it and a minute more lag is fine. A viral ad spreads over all partitions, keyed by impression_id; I'd salt the key only if one ad grew tenfold. Here I'd do the math: 30 days at one-minute grain is about 43k rows per ad, milliseconds to sum, and the whole 10k a second peak fits one Flink task."
 
 ### Step 2 · DD2 Accuracy: durable Kafka, hourly recount
 
@@ -140,25 +140,3 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Trade-off:** I chose dedup in Flink state plus inline UA/IP filters because the state is checkpointed with the stream, needs no extra store, and the hourly recount catches bursts. Flagging minutes where one IP gives > 50% of clicks for a Spark re-run within \~10 min is better when advertisers act on live counts; I'd switch if stream–batch differences grew large.
 
 **In the interview:** "The ad server signs each impression with an HMAC over impression_id, ad_id and expiry. The Click service checks it but still redirects and publishes every click, flagged invalid with a reason if it fails: a flag, not a drop. Flink filters known bot user agents and data-center IPs, then dedups by impression_id: the first valid click counts, repeats are marked invalid. Bursts from one IP I leave to the hourly Spark recount, which runs the same dedup and wins, so a burst can inflate live counts for about 3 hours but never the bill. Lost dedup state is also fixed by the recount. I chose Flink state because it's checkpointed with the stream and needs no extra store; if advertisers acted on live counts, I'd flag hot-IP minutes for a quick rerun. Here I'd do the math: 10k clicks a second for 24 hours is about 1B ids, at 16 to 32 bytes each about 16 to 32 GB in RocksDB."
-
-### Step 4 · DD4 Scale and hot ads: spread by impression
-
-![Step 4 · DD4 Scale and hot ads: spread by impression](diagrams/step-4.png)
-
-#### DD4 · Scale and hot ads
-
-**Problem:** a viral ad can take a large share of the traffic, and counting per ad funnels its clicks into one Flink task
-
-**Changed:** stateless Click services and caches on both ends; no hot-ad machinery yet
-
-- Sizing: one Kafka partition takes \~10 MB/s (\~20k small messages/s) and one Flink task tens of thousands of events/s, so even all 10k clicks/s on one ad fits today
-- Kafka is keyed by impression_id, so a hot ad is already spread across all partitions; only its final per-ad count meets in one task
-- If one ad grows 10×, salt the key (ad_id, minute, salt) and sum the salts at query time
-- Click service is stateless behind a load balancer and autoscales; the redirect URL comes from a cached ad_id → URL map from the ad catalog (out of scope), which Query service also uses to check ownership
-- Query service caches recent answers for a few seconds; the OLAP store has replicas
-
-**When things fail:** a Flink task fails → the job restarts from its last checkpoint; Kafka holds the clicks meanwhile
-
-**Trade-off:** I chose one count per ad because a single Flink task handles tens of thousands of events/s, more than today's whole peak. Salted keys or two-stage counting also work and are better once one ad exceeds a task's throughput; I'd switch when one task's lag tracks a single ad.
-
-**In the interview:** "A viral ad could funnel its clicks into one Flink task, but today that's fine, so I add no hot-ad machinery yet. Kafka is keyed by impression_id, so a hot ad already spreads across all partitions; only its final per-ad count meets in one task. The Click service is stateless and autoscales, and the redirect URL comes from a cached ad to URL map, which the Query service also uses to check ownership. If a Flink task fails, it restarts from its last checkpoint while Kafka holds the clicks. I chose one count per ad because it's simplest; salting the key and summing salts at query time is better once one ad outgrows a task, and I'd switch when one task's lag tracks a single ad. Here I'd do the math: one partition takes about 20k small messages a second and one Flink task tens of thousands of events, so all 10k clicks a second on one ad fits today."

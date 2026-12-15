@@ -34,7 +34,7 @@ Below the line: multi-agent orchestration, a builder UI, memory across runs, bil
 - POST /runs {agent_id, input, model, tools, budget {max_steps, max_tokens, max_cost, deadline}} + Idempotency-Key → run_id
 - GET /runs/{id}/events (SSE; Last-Event-ID = last seq resumes after a reconnect) → step started, model output (chunks best-effort, then the full output), tool call, tool result, approval requested, run finished
 - POST /runs/{id}/approvals/{approval_id} {decision: approve | deny, note}
-- POST /runs/{id}/messages {text} (a follow-up), POST /runs/{id}/cancel
+- POST /runs/{id}/messages {text} (a follow-up; on a done run it reopens the run to queued), POST /runs/{id}/cancel
 
 **Below the line**
 
@@ -117,11 +117,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Keyed, unkeyed, unknown:** keyed tools (Idempotency-Key header) and read-only ones are just retried. Others: ask the tool's status endpoint, else record unknown: risky → a human, else the model sees "outcome unknown"
 - **Approvals that release the lease:** risky tools (and any send, pay or delete after untrusted web content entered the context) need approval. The worker appends approval_requested with an argument hash and releases its lease; first of approve, deny or a \~24 h timeout (sweeper) wins; only the tenant's approvers decide. Credentials are short-lived and scoped to the run's tools, and code runs in a fresh sandbox per call
 
+**Size:** \~1k steps/s peak with \~1 tool call per step ≈ \~1k gateway calls/s (2 of the \~4 events per step: started, result). A waiting run is one run item plus one event, no worker slot; held in memory instead, a 24 h wait pins a slot \~144× longer than a \~10 min average run
+
 **When things fail:** a tool times out → keyed: retry; not keyed: check status or ask; never a silent repeat
 
 **Trade-off:** I chose to stop on an unknown outcome: a payment sent twice is worse than a paused run, and most tools are read-only or keyed. Automatic retries are better when every tool dedups on a key; I'd enable them per tool as owners add key support.
 
-**In the interview:** "Every tool call goes through a Tool gateway. The worker appends tool_call_started with a key hashed from run id, step and call index, then the result, and its conditional append fences a stale worker. On replay a logged result is returned, never re-run. Read-only and keyed tools just retry. For any other tool I ask its status endpoint, and if there isn't one I record unknown: a risky tool goes to a human, otherwise the model sees 'outcome unknown'. I chose stopping over automatic retries because a payment sent twice is worse than a paused run; I'd enable retries per tool as owners add key support. For a risky tool the worker appends approval_requested and releases its lease, and approve, deny or a 24-hour timeout wins first. Here I'd do the math: with about 20k runs active at peak, runs waiting up to a day must not pin workers, and releasing the lease makes a wait cost one stored event."
+**In the interview:** "Every tool call goes through a Tool gateway. The worker appends tool_call_started with a key from run id, step and call index, then the result, with fenced appends. On replay a logged result is returned, never re-run. Read-only and keyed tools just retry. For any other tool I ask its status endpoint, else I record unknown: a risky tool goes to a human, otherwise the model sees 'outcome unknown'. I chose stopping over automatic retries because a payment sent twice is worse than a paused run; I'd enable retries per tool as owners add key support. For a risky tool the worker appends approval_requested and releases its lease, and approve, deny or a 24-hour timeout wins first. Here I'd do the math: about 1k steps a second at peak with one tool call each is about 1k gateway calls a second, and a 24-hour wait held in memory would pin a worker slot 144 times longer than a 10-minute average run, so a wait is one stored event."
 
 ### Step 3 · DD3 Context: fit the window, hit the cache
 

@@ -32,16 +32,18 @@ Below the line: self-hosted runners, concurrency groups, the YAML language itsel
 ### API
 
 - Code host → event log: push and pull_request events (event_id, repo, ref, sha, from_fork)
-- GET /repos/{repo}/runs?ref= · GET /runs/{run_id} → jobs and their states · POST /runs/{run_id}:cancel · POST /runs/{run_id}:rerun
+- GET /runs/{run_id} → jobs and their states · POST /runs/{run_id}:cancel · POST /runs/{run_id}:rerun (reruns the jobs that didn't succeed)
 - GET /jobs/{job_id}/logs?follow=true → server-sent events, resumable from a sequence number
 - PUT /repos/{repo}/secrets/{name} {value} (write-only, never read back)
 - From inside a job, with its job token: POST /artifacts {name} → upload URLs · GET /caches?key= → download URL · POST /caches {key} → upload URL
+
+Below the line: GET /repos/{repo}/runs?ref= (list runs)
 
 ### Entities
 
 - **tenant**: tenant_id, plan, concurrency quota and weight per runner pool
 - **event** (Postgres): event_id PK (from the code host), repo_id, kind, ref, sha, from_fork, state (new / planned)
-- **run** (Postgres): run_id, repo_id, event_id, workflow_path, sha, state, conclusion, attempt (a rerun adds 1); unique (repo_id, event_id, workflow_path)
+- **run** (Postgres): run_id, repo_id, event_id, workflow_path, sha, state (running / completed), conclusion (success / failure / cancelled), attempt (a rerun adds 1 and, in one transaction, sets the run back to running, clears the conclusion and sets every job that didn't succeed back to blocked or queued with needs_remaining = its needs not yet succeeded; succeeded jobs keep their results); unique (repo_id, event_id, workflow_path)
 - **job** (Postgres): job_id, run_id, tenant_id, pool (e.g. linux-2cpu), needs, needs_remaining, state (blocked / queued / assigned / running / succeeded / failed / skipped / cancelled), attempt (fencing token), host_id
 - **host** (Postgres): host_id, pool, free VMs, lease_until
 - **secret**: (repo or environment, name) → ciphertext + the tenant's wrapped data key
@@ -90,7 +92,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Record:** the code host already writes every ref update and pull request event to a durable log (kept 7 days). The trigger service inserts each event with event_id as primary key (ON CONFLICT DO NOTHING), then commits its offset, so a redelivered event is a no-op
 - **Plan:** planner threads claim new events (SKIP LOCKED), read the workflow files at the event's sha, match triggers and expand matrices (cap 256 jobs). One transaction inserts each run with unique (repo_id, event_id, workflow_path, received_day), all its jobs (blocked, or queued if they have no needs) and marks the event planned. Runs and jobs are partitioned by the event's received day, so that day is also part of the unique key. A crash before commit just replans the same immutable sha.
 - **Move the DAG:** a host reports "job done" with (job_id, attempt). The trigger service locks the run row and sets the job to succeeded or failed only if it is assigned or running with that attempt (0 rows → a duplicate or stale report, ignored); it decrements needs_remaining of each dependent and queues those that reach 0 (or skips them if a need failed). The run lock means two jobs finishing at once can't both miss a dependent
-- **Report:** when every job is terminal, the run gets its conclusion and an outbox row (run_id, run attempt, conclusion) in the same transaction; an outbox poller in the trigger service posts each run's rows in order and drops a row older than the run's current attempt, so a retried old "failed" can't overwrite a rerun's "success"
+- **Report:** when every job is terminal, the run is set to completed with its conclusion, and an outbox row (run_id, run attempt, conclusion) is written in the same transaction; an outbox poller in the trigger service posts each run's rows in order and drops a row older than the run's current attempt, so a retried old "failed" can't overwrite a rerun's "success"
 
 **Size:** writes at peak: 700 event inserts/s + 70 runs/s × (1 run + 5 jobs) = 420 inserts/s + 350 job starts/s × \~4 state changes = 1,400/s, plus 350 host lease renewals/s (DD2) ≈ 2.9k writes/s; one Postgres primary with a synchronous standby, runs and jobs partitioned by received day. Locks are per run (5 jobs), so they never contend across tenants
 
@@ -136,7 +138,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **VM per job:** each job gets its own microVM with its own kernel, restored from a snapshot in \~150 ms (as in Code Execution Sandbox): root inside, a shared read-only base image plus a copy-on-write disk deleted with the VM, never reused. Network goes out only through the egress gateway: internet yes, of our own addresses only the job service and the object store. Hosts hold only an identity scoped to their own jobs, no database or key credentials, so a VM escape reaches at most that host's jobs
 - **Job token and secrets:** the token is signed, scoped to (tenant, repo, run, job, attempt) and expires at the job's timeout; the job service also checks that the job is still assigned or running with that attempt. Secrets are stored encrypted with the tenant's data key. Before step 1 the agent asks the job service with the token; it returns only the secrets the workflow names, and only for trusted triggers: fork pull requests get none, even after a maintainer approves the run, and environment secrets come only on protected branches after the required approval. The agent passes them over vsock into the step's environment in memory, never to disk
 - **Live logs:** the agent masks every secret value (and its base64 and URL-encoded forms) outside the VM, where the job can't turn it off, numbers lines by (job, step, seq) and sends batches every 1 s to the job service node that owns the job (hash of job_id). That node pushes lines to viewers over server-sent events and writes a block to the object store every 30 s before it acks; the agent keeps lines until acked
-- **Artifacts and caches:** a job asks the job service with its token and gets signed, multipart object store URLs, so bytes never pass through our services. A job reads caches of its own ref and the default branch but writes only to its own ref scope, so a pull request can't poison the default branch's cache. Caches are capped at 10 GB per repo, least recently used evicted
+- **Artifacts and caches:** the job service gives a job signed object store URLs, so bytes skip our services, and a job writes caches only to its own ref scope (reads its own and the default branch), so a pull request can't poison the default branch's cache
 
 **Size:** logs: 5 MB / 360 s ≈ 14 KB/s per job × 126k jobs ≈ 1.8 GB/s (\~14 Gbps) at peak over \~30 job service nodes; one PUT per job every 30 s ≈ 4.2k PUTs/s at peak; 50 TB/day, \~5 TB compressed. Cache restores: 30% of jobs × 300 MB = 900 TB/day ≈ 10 GB/s, straight from the object store
 

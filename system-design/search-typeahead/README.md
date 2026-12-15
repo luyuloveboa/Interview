@@ -47,7 +47,7 @@ Auth: none for suggestions (public); results never include anything tied to one 
 
 **Core**
 
-- **query**: query_id, normalized text, locale, score (decayed count of distinct searchers)
+- **query**: query_id, normalized text, locale, score (decayed count of distinct searchers; from DD1 on, kept in a score file in S3 that the Index builder rewrites daily)
 
 **Used by the deep dives**
 
@@ -90,7 +90,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the batch job builds a prefix index with the answers precomputed; every Suggestion server holds all of it in memory
 
-- Scoring: distinct searchers per query per day, exponentially decayed (half-life \~7 days), so last month's hot query fades
+- Scoring: distinct searchers per query per day, exponentially decayed (half-life \~7 days), so last month's hot query fades. The builder reads yesterday's score file from S3, decays it, adds the day's counts and writes it back beside the snapshot, so no Queries DB is needed
 - The Index builder (Spark, daily) keeps \~100M queries above a minimum of distinct searchers (DD4) and builds a trie per locale; each node stores its \~12 best query ids (12 so a takedown or two still leaves 10). Each query is offered to all its prefixes, so lookup is correct at any length (queries over \~20 chars, assumed \~5% at \~10 extra chars, add only their tail nodes: ≈ +15M)
 - Output: an immutable, versioned snapshot in S3 (array-packed trie, top-\~12 lists, query strings and scores)
 - Size: largest locale (\~30M queries) ≈ \~165M nodes × (12 × 4 B + overhead) + strings ≈ 11–17 GB: fits in RAM. Servers are grouped by locale with RAM for 2× the snapshot; no sharding inside a group

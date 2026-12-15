@@ -1,12 +1,11 @@
 flowchart LR
 CL[Client: 8 MB chunks, hash each] -- "metadata: hash list" --> GW[API gateway: auth, rate limit]
-GW -- "upload-urls, download URLs, complete" --> FS[File service: presigned chunk URLs, chunk GC task]
-FS -- "pending chunks, versions, refs" --> DB[(Metadata DB: files, versions, chunks)]
+GW -- "upload-urls, download URLs, complete" --> FS[File service: presigned chunk URLs]
+FS -- "pending chunks, versions" --> DB[(Metadata DB: files, versions, chunks)]
 FS -- "presigned PUT and signed GET URLs" --> CL
 CL -- "chunks, 4-8 in parallel" --> ED[Edge network: CloudFront, S3 accel]
 ED -- "chunks" --> S3[(Blob store: S3, one object per chunk)]
 S3 -- "chunk landed" --> FS
-FS -- "GC: delete unreferenced" --> S3
 classDef new stroke:#f60,stroke-width:3px
 class CL,FS,DB,ED,S3 new
 classDef ext fill:#fff,stroke:#8c8c8c

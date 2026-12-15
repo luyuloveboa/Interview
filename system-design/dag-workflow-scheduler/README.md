@@ -54,8 +54,8 @@ All in one Postgres; the SQL in the deep dives leaves `run_day` out for readabil
 - **workflow**: `workflows(id, tenant, current_version, overlap_policy, max_queued, catchup)`, where `max_queued` only applies to the queue policy
 - **task definition**: `task_defs(workflow_id, version, task_id, task_type, params, max_attempts, lease_secs)` and `task_edges(workflow_id, version, parent, child)`: immutable once a version is saved
 - **schedule**: `schedules(id, workflow_id, spec, tz, next_fire_at)`, indexed on `next_fire_at`
-- **run**: `runs(run_day, id, workflow_id, scheduled_for, version, state, priority, is_backfill, unfinished_tasks)` with key `(run_day, id)` and a unique key on the occurrence (DD1)
-- **task run**: `task_runs(run_day, run_id, task_id, task_type, state, remaining_deps, attempt_no, max_attempts, lease_owner, lease_until, ready_at)`
+- **run**: `runs(run_day, id, workflow_id, scheduled_for, version, state, priority, is_backfill, unfinished_tasks)` with key `(run_day, id)` and a unique key on the occurrence (DD1); state is `QUEUED`, `RUNNING`, `SUCCEEDED`, `FAILED`, `SKIPPED` or `CANCELLED`
+- **task run**: `task_runs(run_day, run_id, task_id, task_type, state, remaining_deps, attempt_no, max_attempts, lease_until, ready_at)`; state is `PENDING`, `READY`, `LEASED`, `SUCCEEDED`, `FAILED`, `UPSTREAM_FAILED` or `CANCELLED`
 
 **Used by the deep dives**
 
@@ -77,7 +77,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 2 · trigger:** one scheduler wakes every second, inserts a run and its task rows for each due schedule, and advances `next_fire_at`
 
-**Core 3 · execute and retry:** workers poll for `READY` tasks, mark one `RUNNING` and write the result; a failure goes back to `READY` until `max_attempts`
+**Core 3 · execute and retry:** workers poll for `READY` tasks, mark one `LEASED` and write the result; a failure goes back to `READY` until `max_attempts`
 
 **Core 4 · DAG order and overlap:** after each result the scheduler reloads the run, marks tasks whose parents all succeeded `READY`, and closes the run when every task is final; a run due while the last is active is skipped
 
@@ -160,9 +160,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **One lock order:** schedule, workflow, run, then task rows in key order. Every transaction that changes a run's tasks first locks the run row; with about 10 tasks per run that is cheap and removes deadlocks
 - **Readiness:** only when the success update changed exactly one row, the same transaction runs `UPDATE task_runs SET remaining_deps = remaining_deps - 1 WHERE task_id IN (:children)`, and a child that reaches 0 while `PENDING` becomes `READY` with `ready_at = now()`. Each success is recorded once and the decrement is atomic, so fan-in is exact; the `PENDING` check keeps a failed or cancelled child asleep
 - **Failures and run completion:** a final failure marks `PENDING` descendants `UPSTREAM_FAILED` (the guard stops a diamond counting a child twice). Every move to a final state also runs `UPDATE runs SET unfinished_tasks = unfinished_tasks - :n RETURNING unfinished_tasks`, where `:n` is the rows actually changed. The run lock orders two last tasks, so exactly one sees zero and closes the run
-- **Overlap and promotion:** the policy is applied under the workflow lock when a live run is created. **skip** (default) records the new run `SKIPPED` if one is active; **queue** creates it `QUEUED`, at most `max_queued` (default 1, a newer one replaces it). Right after a run closes, a short transaction takes the workflow lock and starts the oldest queued run of that class (live or backfill) if it is under its limit
-- **Cancel:** a `QUEUED` run is set `CANCELLED` (promotion re-checks `QUEUED` under the run lock). For a running run, one transaction sets the run and every unfinished task `CANCELLED` and decrements `unfinished_tasks`. A worker's next heartbeat or completion matches zero rows, so it stops within one heartbeat
-- **Backfill 30 days:** the API generates the occurrences in the range (30 for a daily workflow, 720 for an hourly one) only before each schedule's `next_fire_at`, so it never races the trigger; the unique key skips dates that already have a run. They are created `QUEUED` with `is_backfill` at low priority; under the workflow lock the API starts the first 3, and each finished backfill run promotes the next, so at most 3 are active per workflow plus a per-tenant cap
+- **Overlap and promotion:** the policy is applied under the workflow lock when a live run is created. **skip** (default) records the new run `SKIPPED` if a live run is active (backfill runs have their own limit and don't count); **queue** creates it `QUEUED`, at most `max_queued` (default 1, a newer one replaces it). Right after a run closes, a short transaction takes the workflow lock and starts the oldest queued run of that class (live or backfill) if it is under its limit
+- **Cancel:** one transaction sets the run and its unfinished tasks `CANCELLED` and decrements `unfinished_tasks`, so a worker's next heartbeat matches zero rows and it stops (promotion re-checks `QUEUED` under the run lock, so a cancelled queued run never starts)
+- **Backfill 30 days:** the API creates the range's occurrences before `next_fire_at` as low-priority `QUEUED` runs with `is_backfill` (the unique key skips existing ones); under the workflow lock it starts the first 3, and promotion keeps at most 3 active per workflow
 
 **If there's time:** a **parallel** policy (up to N active runs) and **replace** (cancel the active run, then start); retrying a failed run that keeps its successful tasks
 

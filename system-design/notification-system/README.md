@@ -54,7 +54,7 @@ Auth: mTLS between services; each sending service has a quota
 
 - **send claim** (DD1, Redis): id:channel → sending / sent
 - **scheduled** (Notification DB): (minute bucket, shard) → notification ids, used by send_at, quiet hours, digests (DD3)
-- **campaign + chunk** (DD4): campaign_id, status, chunk_n → offset range in the segment export, done
+- **campaign + chunk** (DD4): campaign_id, status, chunk_n → offset range in the segment export, cursor (last offset produced), claim_owner + claim_until (taken by a conditional write, renewed while working), done
 
 ## Part 2 · Design, step by step
 

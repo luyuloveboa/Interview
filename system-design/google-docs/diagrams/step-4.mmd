@@ -5,7 +5,7 @@ CL -- "WebSocket + doc token, nearest region" --> WSG[WebSocket gateway: verifie
 WSG -- "watch shard map" --> ETCD[(Shard map: etcd per region)]
 WSG -- "to the doc's owner" --> COL[Collaboration service: rejects viewer ops]
 DS -- "access removed: close connection" --> COL
-COL -- "group commit about 50 ms, one txn" --> OPLOG[(Op log: DynamoDB, async replica in second region)]
+COL -- "one put per op, only if rev absent" --> OPLOG[(Op log: DynamoDB, async replica in second region)]
 COL -- "full doc per about 1k ops, load on open" --> SNAP[(Snapshot store: S3, async replica)]
 classDef new stroke:#f60,stroke-width:3px
 class CL,DS,WSG,COL,OPLOG,SNAP new

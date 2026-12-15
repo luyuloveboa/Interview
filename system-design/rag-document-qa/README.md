@@ -93,6 +93,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Versions = source modified time + our sequence; a job older than the live version is dropped
 - Worker: fetch to S3, parse, \~500-token chunks, embed in GPU batches, upsert. Big files run as page-range jobs: a part decrements the parent's remaining-parts counter in the same transaction that moves it to done (once, so a retry can't double-count); flip at 0
 - Idempotent by (doc_id, version): chunk ids are doc_id#version#n, so a retry rewrites the same rows. Once the index acks the write (every in-rotation replica has it, DD4), flip with a compare (WHERE live_version < v); then the old chunks are deleted; queries drop non-live versions
+- From the first upsert until the old chunks are deleted (seconds; minutes for a big file), both versions sit in the index, so the non-live copy can take some of the \~100 candidate slots for that one document: a small recall cost, never a wrong passage, since the final check (DD3) drops it before rerank
 - Delete = tombstone (status = deleted, live_version = its version), filtered at once; the worker then deletes its chunks
 
 **Size:** 10% of \~100M docs/day ≈ 100 jobs/s (\~3× peak): easy for one Postgres; × \~10 chunks × \~500 tokens ≈ 500k tokens/s → \~10 GPUs at \~50k tokens/s (assumed), autoscaled on queue age (\~30 at peak). Re-embedding 1B chunks (≈ 500B tokens): low-priority backfill, \~12 days on \~10 extra GPUs

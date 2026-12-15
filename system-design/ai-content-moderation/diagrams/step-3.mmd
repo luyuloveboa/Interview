@@ -2,13 +2,13 @@ flowchart LR
 U[Users: post, report, appeal] -- "post, report, appeal" --> PS[Post service: publish items, store visibility]
 PS -- "check" --> SC[Sync checks: hash match, fast filters]
 SC -- "match" --> HB[(Hash banks: known bad + confirmed removals)]
-PS -- "items, blocks, views, reports, appeals" --> K[Content events: Kafka]
+PS -- "items, blocks via outbox, views, reports, appeals" --> K[Content events: Kafka]
 K -- "score" --> CE[Classifier ensemble: + re-scans, reach re-checks, shadow models]
 CE -- "re-scan: new hashes" --> HB
 CE -- "scores" --> DE[Decision engine: + reports, appeals, log before acting]
 K -- "reports, appeals topic, no classifiers" --> DE
-DE -- "actions, visibility" --> K
-K -- "actions, visibility" --> PS
+DE -- "actions, visibility, scores" --> K
+K -- "actions, visibility, scores" --> PS
 DE -- "append decision first" --> DL[(Decision log: append-only, audit, appeals)]
 DE -- "tasks, appeals" --> HR[Human review: routed, ordered by expected harm]
 HR -- "verdicts" --> DE

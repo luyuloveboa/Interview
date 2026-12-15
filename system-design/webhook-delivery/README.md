@@ -38,10 +38,11 @@ Below the line: event schema versioning, filters beyond event type, payload tran
 
 ### Entities
 
-- **endpoint** (Postgres): endpoint_id, account_id, url, event_types, status (enabled / disabled), secrets (encrypted, each with expires_at)
+- **endpoint** (Postgres): endpoint_id, account_id, url, event_types, status (enabled / disabled), max_in_flight (optional, set by the customer), secrets (encrypted, each with expires_at)
+- **endpoint_health** (registry Postgres, same shard as the endpoint's pending rows): endpoint_id PK, breaker (closed / open), failing_since, next_probe_at, window; written only by the worker that owns the endpoint
 - **event** (Cassandra, TTL 30 d): event_id PK, account_id, type, created_at, payload, endpoint_ids (written by fan-out)
 - **delivery** (Cassandra, TTL 30 d): partition (endpoint_id, hour); clustering (created_at, event_id), created_at = the event's; status (absent = pending, written only by workers and cleared by replay), delivered_at (set only on success, cleared only by replay), attempts (time, HTTP code, latency, first 1 KB of the response). A delivery is identified by (endpoint_id, event_id)
-- **pending** (registry Postgres, sharded by endpoint_id): (endpoint_id, event_id) PK, created_at, attempt, due_at (null only while parked behind an open breaker), deadline
+- **pending** (registry Postgres, sharded by endpoint_id): (endpoint_id, event_id) PK, created_at, reason (retry / parked / replay), attempt, due_at (null only while parked behind an open breaker), deadline, release_seq (bumped on each lease, fences stale results)
 
 ## Part 2 · Design, step by step
 
@@ -106,7 +107,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **In-flight window:** the topic is keyed by endpoint_id, so one worker owns each endpoint and enforces its limit in memory. Async HTTP, connect timeout 2 s, response timeout 10 s. The window starts at 10, grows by one per 10 fast successes and halves on a timeout or 429, capped at 200 or a lower max_in_flight the customer can set on the endpoint. Failing or slow endpoints share at most 25% of a worker's slots, so hangs can't starve healthy ones before their first timeout
 - **Parking:** when an endpoint's in-memory queue passes 1,000 or its oldest message waited 30 s, the overflow is parked (a pending row with reason = parked instead of retry, due in 1 min and doubling, not an attempt). The worker commits offsets up to the oldest message still in memory, so commits keep moving
-- **Circuit breaker:** after 20 failures in a row the breaker opens in an endpoint_health row on the same shard (breaker, failing_since, next_probe_at, window; written by the owning worker); new deliveries park at once with no HTTP call. The poller releases one probe at next_probe_at (1 min, doubling to 1 h). A success closes the breaker, and the poller releases the backlog oldest first, one window at a time, under a release rate cap that keeps live traffic ahead. Failing for 3 days → the endpoint is disabled and the owner is emailed through the notification system
+- **Circuit breaker:** after 20 failures in a row the owning worker opens the breaker in the endpoint's endpoint_health row; new deliveries park at once with no HTTP call. The poller releases one probe at next_probe_at (1 min, doubling to 1 h). A success closes the breaker, and the poller releases the backlog oldest first, one window at a time, under a release rate cap that keeps live traffic ahead. Failing for 3 days → the endpoint is disabled and the owner is emailed through the notification system
 
 Ordering is not guaranteed; payloads carry created_at and the object's version, so receivers keep the newest.
 
@@ -130,7 +131,7 @@ Ordering is not guaranteed; payloads carry created_at and the object's version, 
 
 - **Signature:** webhook-signature = v1, base64 HMAC-SHA256(secret, event_id + "." + timestamp + "." + body). The receiver recomputes it, compares in constant time, rejects a timestamp more than 5 min old, then dedups on webhook-id. Each attempt gets a fresh timestamp, so a 20-hour-late retry still passes
 - **Secrets and rotation:** 32 random bytes per endpoint, envelope-encrypted with our KMS; workers cache decrypted secrets and keep them while KMS errors. Rotate creates a new secret; the old one stays valid for 24 h (0 after a leak), and during the overlap we send both signatures. Workers send from a few fixed IPs, resolve DNS themselves and refuse private ranges, so a URL can't reach our network
-- **Log:** each attempt appends to the delivery row: time, HTTP code, latency, first 1 KB of the response. The log reads (endpoint_id, hour) partitions newest first; a busy endpoint's hour is split into N buckets, bucket = hash(event_id) mod N, N kept on the endpoint row from its volume (1 for most, only ever raised), and fan-out records each delivery's bucket next to endpoint_ids on the event row, so a partition stays small and GET /events still finds every delivery
+- **Log:** each attempt appends to the delivery row: time, HTTP code, latency, first 1 KB of the response. The log reads (endpoint_id, hour) partitions newest first; GET /events finds every delivery through endpoint_ids on the event row
 - **Replay:** one event → clear the delivery's status and delivered_at and insert a pending row with reason = replay, due now, deadline now + 24 h (capped at the event row's 30-day expiry); it keeps the same webhook-id, so a receiver that already processed it skips it. A range → the Webhook API walks the log by hour and inserts rows in chunks of 10k, the next chunk after the last drained; the poller releases them at 100/s per endpoint, behind live traffic
 
 **Size:** log: \~1.03B attempts/day × \~300 B ≈ 310 GB/day; events: 500M × 2 KB = 1 TB/day; 30 days × 3 replicas ≈ 120 TB, at \~3 TB per node ≈ 40 Cassandra nodes. HMAC over 2 KB takes microseconds, so 35k/s is under one core. Replaying a day of a 50/s endpoint is 4.3M deliveries ≈ 12 h at 100/s
@@ -141,4 +142,4 @@ Ordering is not guaranteed; payloads carry created_at and the object's version, 
 
 **In the interview:** "Every attempt is signed with an HMAC over the event id, a fresh timestamp and the body. The receiver recomputes it, rejects a timestamp over 5 minutes old, then dedups on the id, so a captured request can't be replayed; a 20-hour-late retry still passes, because each attempt gets a new timestamp. Rotation keeps the old secret valid for 24 hours and we send both signatures, so receivers switch anytime; after a leak, the overlap is zero. Every attempt is logged on the delivery row for 30 days, and replay just inserts a pending row with the same webhook-id, released at 100 a second per endpoint behind live traffic. I chose HMAC over asymmetric signatures because it's a few lines in any language; I'd offer asymmetric when customers forward webhooks to third parties. Here I'd do the math: about 310 GB of attempts and 1 TB of events a day, kept 30 days with 3 replicas, is about 120 TB, about 40 Cassandra nodes."
 
-**If there's time:** opt-in ordered endpoints (window 1, live messages park behind any pending row); a separate egress proxy fleet; asymmetric signatures
+**If there's time:** split a very busy endpoint's hour partition into buckets by hash(event_id), recorded on the event row; opt-in ordered endpoints (window 1, live messages park behind any pending row); a separate egress proxy fleet; asymmetric signatures

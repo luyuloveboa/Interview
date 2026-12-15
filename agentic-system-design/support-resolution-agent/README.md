@@ -42,7 +42,8 @@ Below the line: the helpdesk UI human agents use, outbound campaigns, languages 
 - **event** (Postgres, partitioned by day): (conversation_id, seq) → role, text, cited (doc_id, version), tool call and result (large results by handle), handoff (the code-filled facts); the log a worker replays
 - **doc_version** (Postgres): (tenant_id, doc_id, version), content hash, audience, effective_from / effective_to, status (indexing / live / superseded); its chunks (heading path, text, embedding) live in the search index
 - **tool**, **policy** (Postgres): per-tenant catalog and declarative limits (refund cap, days since charge, refunds per customer per 90 days)
-- **action** (Postgres): (conversation_id, action_id), tool, args hash, idempotency key, status (proposed / confirmed / executing / succeeded / failed / unknown), result
+- **reindex_job** (Postgres, DD1): (tenant_id, doc_id, version), status (queued / claimed / done / failed), attempts, claimed_at; index workers claim rows with SKIP LOCKED
+- **action** (Postgres): (conversation_id, action_id), tool, args hash, idempotency key, status (proposed / denied / awaiting_approval / confirmed / executing / succeeded / failed / unknown), result
 
 ## Part 2 · Design, step by step
 
@@ -103,10 +104,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** the model holds tenant credentials and reads the refund cap from its prompt, so a pushy customer can get money outside policy; a timeout or crash can repeat a write
 
-**Changed:** tool calls go through action checks, plain code in the agent worker. A small router model call at the start of each turn hands the agent only this intent's tools (\~5 of \~30). Reads run directly; a write becomes an action row that code checks, the customer confirms, and the worker runs once
+**Changed:** tool calls go through action checks, plain code in the agent worker. Reads run directly; a write becomes an action row that code checks, the customer confirms, and the worker runs once
 
 - **Identity bound in code:** customer_id comes from the signed session token or voice verification, never the model; it is injected into every call, and code checks an order_id or charge_id belongs to that customer, so the model can't be talked into reading a stranger's account
-- **Policy in code:** the tenant's declarative rules (refund ≤ $50 per charge, charge within 30 days, ≤ 1 refund per 90 days) run against the charge record the code reads, not amounts the model passes. Over a limit → denied with a reason, or a human approval request
+- **Policy in code:** the tenant's declarative rules (refund ≤ $50 per charge, charge within 30 days, ≤ 1 refund per 90 days) run against the charge record the code reads, not amounts the model passes. Over a limit → action status denied with a reason, or awaiting_approval and a handoff for a human to approve
 - **Confirm under a lock:** the customer confirms the exact args ("I'll refund $23.99 to the Visa ending 4242, OK?"); a changed amount is a new proposal. On the yes, code rechecks the policy in a Postgres transaction holding a per-(tenant, customer) advisory lock and counting that customer's executing, unknown and succeeded actions, so two parallel chats can't both take the one refund
 - **Run once:** the idempotency key is hash(conversation_id, action_id); for an API without keys, a retry first reads status; still unclear → status unknown and a handoff, never a blind retry. After a worker crash, an action left executing is retried with its key or settled by the status read. A two-step request ("cancel and refund") runs in order and is never rolled back automatically; the customer hears exactly what happened
 
@@ -151,14 +152,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** every stage streams into the next; the channel gateway takes SIP or WebRTC and does VAD, barge-in and fillers; ASR and TTS run on GPU pools; the account is prefetched once the caller is verified
 
-- **Latency budget (p50):** end of turn 300 ms, final ASR 100 ms, router 100 ms, agent first token 300 ms (tenant prompt cached), TTS first audio 150 ms ≈ 950 ms
+- **Latency budget (p50):** end of turn 300 ms, final ASR 100 ms, agent first token 300 ms (tenant prompt cached), TTS first audio 150 ms ≈ 850 ms
 - **Prefetch and fillers:** once the caller is verified (caller ID plus a PIN or SMS code), the account summary is read and kept for the call (re-read after any write), so most turns need no tool. A tool expected to take > 600 ms gets a fixed per-tenant filler ("One moment while I check that"), never generated and never a result; at 8 s the agent offers a callback or transfer
 - **Barge-in:** speech during playback stops audio within 200 ms and cancels the LLM stream; only the words actually spoken are saved. A confirmed action is not cancelled. A spoken yes needs ASR confidence > 0.8 or a keypress; after 2 misheard turns, the call transfers over SIP with the handoff case
 
-**Size:** \~5k concurrent calls at peak → 5k ASR and 5k TTS streams; at \~100 streams per GPU \~50 each, run \~70 for headroom. The router runs on every turn, \~1.1k calls/s at peak on a small model
+**Size:** \~5k concurrent calls at peak → 5k ASR and 5k TTS streams; at \~100 streams per GPU \~50 each, run \~70 for headroom.
 
 **When things fail:** agent call slow → filler, callback offer at 8 s. A TTS or ASR node dies → the gateway reconnects the stream to another node within \~1 s and replays the last turn's text
 
 **Trade-off:** I chose cascaded ASR, LLM and TTS because the same agent, action checks and transcripts serve chat, voice and evaluation. Speech-to-speech is faster and more natural; I'd test it on calls with no risky actions.
 
-**In the interview:** "For voice every stage streams into the next, and I budget the p50: 300 ms end of turn, 100 ASR, 100 router, 300 to the first token, 150 to first audio, about 950 ms. Once the caller is verified, the account summary is prefetched and kept for the call, so most turns need no tool. If a tool will take over 600 ms, the gateway plays a fixed per-tenant filler, never generated and never a result; at 8 seconds the agent offers a callback or transfer. Barge-in stops audio within 200 ms and saves only the words actually spoken, but never cancels a confirmed action. I chose cascaded ASR, LLM and TTS so chat, voice and evaluation share one agent; speech-to-speech is faster, and I'd test it on calls with no risky actions. Here I'd do the math: 5k concurrent calls is 5k ASR and 5k TTS streams; at 100 per GPU that's 50 each, run 70 for headroom."
+**In the interview:** "For voice every stage streams into the next, and I budget the p50: 300 ms end of turn, 100 ASR, 300 to the first token, 150 to first audio, about 850 ms, leaving room under the 1 second target. Once the caller is verified, the account summary is prefetched and kept for the call, so most turns need no tool. If a tool will take over 600 ms, the gateway plays a fixed per-tenant filler, never generated and never a result; at 8 seconds the agent offers a callback or transfer. Barge-in stops audio within 200 ms and saves only the words actually spoken, but never cancels a confirmed action. I chose cascaded ASR, LLM and TTS so chat, voice and evaluation share one agent; speech-to-speech is faster, and I'd test it on calls with no risky actions. Here I'd do the math: 5k concurrent calls is 5k ASR and 5k TTS streams; at 100 per GPU that's 50 each, run 70 for headroom."

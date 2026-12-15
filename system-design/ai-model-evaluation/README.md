@@ -49,7 +49,7 @@ Auth: SSO for researchers; training jobs use service credentials
 
 - **suite**: suite_id, version, dataset (content hash), template version, sampling settings, grader (exact / regex, code tests in a sandbox, or a judge model pinned to a version; image digest + config)
 - **run**: run_id, model (checkpoint hash or endpoint version), suites@versions, seed, status, manifest (all of the above, frozen)
-- **sample result** (Postgres row): (run_id, suite, sample_id, i) → output ref, grade, grader explanation, tokens, latency
+- **sample result** (Postgres row): (run_id, suite, sample_id, i) → output ref, grade, grader explanation, tokens
 
 **Used by the deep dives**
 
@@ -95,14 +95,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Expansion: run × suites × samples × n (sample index i, n ≥ k for pass@k) → \~500k items for a release suite; each is keyed (run, suite, sample, i), so a retry overwrites its own row: idempotent
 - Workers render the prompt, call the inference fleet in large batches (reserved replicas for release runs) and write the output to S3 by content hash, pointed to by its row
 - Cache: outputs keyed by hash(model@version, prompt, sampling, seed, i); re-runs, re-grades and shared prompts reuse them; unpinned endpoints bypass it
-- Results: rows go to Postgres (partitioned by run) as items finish; progress is a count query, a crashed run resumes from items with no row; a nightly job exports Parquet to S3
-- Size: release suite ≈ 500k × \~1k tokens = 500M; in < 2 h ≈ 70k tokens/s ≈ \~10 replicas (8-GPU 70B); daily \~50M generations ≈ \~80 replicas; \~1 KB row ≈ 50 GB/day in Postgres; outputs \~4 KB ≈ 200 GB/day in S3
+- Results: rows go to Postgres (partitioned by run) as items finish; progress is a count query, a crashed run resumes from items with no row; a nightly job exports Parquet to S3, and a run's partition is dropped 30 days after it finishes unless a gate pins it as a baseline (older samples are read from the Parquet)
+- Size: release suite ≈ 500k × \~1k tokens = 500M; in < 2 h ≈ 70k tokens/s ≈ \~10 replicas (8-GPU 70B); daily \~50M generations ≈ \~80 replicas; \~1 KB row ≈ 50 GB/day, so 30 days ≈ 1.5 TB in Postgres; outputs \~4 KB ≈ 200 GB/day in S3
 
 **Trade-off:** I chose the Eval API plus a queue and Postgres rows because it is one service, retries are idempotent upserts and progress is a count. A workflow engine (Temporal, Airflow) also works and is better for multi-stage pipelines with dependencies or approvals; I'd switch if runs grew such chains.
 
 **When things fail:** a worker dies → its items' leases expire and they are retried; the inference fleet is busy → items wait in the queue and the run's ETA moves out
 
-**In the interview:** "The Eval API expands each run into per-sample work items: run times suites times samples times n, about 500k for a release suite. Each item is keyed by run, suite, sample and index, so a retry upserts its own row. Workers render the prompt, call the inference fleet in large batches, write the output to S3 by content hash and the row to Postgres. A crashed run resumes from items with no row. Outputs are cached by model version, prompt, sampling, seed and index, so re-runs and re-grades reuse them; unpinned endpoints bypass the cache. I chose a queue plus Postgres rows over a workflow engine because it's one service with idempotent upserts; I'd switch if runs grew multi-stage chains with approvals. A dead worker's leases expire and its items retry. Here I'd do the math: 500k samples times 1k tokens is 500M tokens; in 2 hours that's about 70k tokens a second, about 10 replicas, and 50M generations a day need about 80."
+**In the interview:** "The Eval API expands each run into per-sample work items: run times suites times samples times n, about 500k for a release suite. Each item is keyed by run, suite, sample and index, so a retry upserts its own row. Workers call the inference fleet in large batches, write the output to S3 by content hash and the row to Postgres. A crashed run resumes from items with no row, and a dead worker's leases expire so its items retry. Outputs are cached by model version, prompt, sampling, seed and index. Rows drop after 30 days unless a gate pins the run as a baseline; Parquet in S3 is the archive. I chose a queue plus Postgres rows over a workflow engine because it's one service with idempotent upserts; I'd switch if runs grew multi-stage chains. Here I'd do the math: 500k samples times 1k tokens is 500M tokens; in 2 hours that's about 70k tokens a second, about 10 replicas, and 50M generations a day need about 80."
 
 ### Step 2 · DD2 Reproducible: version everything
 
@@ -123,7 +123,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a manifest references a version that was deleted → the run is refused; versions referenced by gates or releases are kept
 
-**In the interview:** "I version every input by content. A dataset version is the hash of its contents, a grader is a container image digest plus config, and the model is a checkpoint hash. Each run freezes a manifest of all of it plus the seed and sampling settings, so re-running a manifest reproduces the run, and two runs are compared only when everything but the model matches. I chose hashes and a frozen manifest over copying every input into a bundle per run because they're cheap and make silent drift impossible; I'd switch to bundles if auditors needed runs to outlive the registry. For sampling noise I use temperature 0 where possible, otherwise fixed seeds with the spread reported, and a canary suite measures GPU batching noise. A manifest that references a deleted version is refused. Here I'd do the math: a manifest is a handful of hashes, so 1k runs a day is trivial; what I'd estimate is storage for versions that gates pin, since those are never deleted."
+**In the interview:** "I version every input by content. A dataset version is the hash of its contents, a grader is a container image digest plus config, and the model is a checkpoint hash. Each run freezes a manifest of all of it plus the seed and sampling settings, so re-running a manifest reproduces the run, and two runs are compared only when everything but the model matches. I chose hashes and a frozen manifest over copying every input into a bundle per run because they're cheap and make silent drift impossible; I'd switch to bundles if auditors needed runs to outlive the registry. For sampling noise I use temperature 0 where possible, otherwise fixed seeds with the spread reported, and a canary suite measures GPU batching noise. A manifest that references a deleted version is refused. Here I'd do the math: 1k runs a day is about 365k manifests a year, each a handful of hashes, so one small table holds them."
 
 ### Step 3 · DD3 Grading at scale
 
@@ -135,7 +135,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** grading is a second item type in the same Work queue, handled by the same Workers
 
-- Hand-off: after writing the output to S3, the worker enqueues a grade item holding only the output reference, so a crash loses nothing; the grade lands in the same row, tied to that output hash
+- Hand-off: after writing the output to S3, the worker enqueues a grade item holding only the output reference, so a crash loses nothing; the grade lands in the same row, tied to that output hash; a crashed run also re-enqueues grade items for rows that have an output but no grade
 - Cheap graders (exact match, regex, numeric tolerance) run inline in milliseconds, with no extra item
 - Code graders: the worker sends code and tests to the sandbox (microVM, no network, CPU and time limits); failing tests, a crash, cpu_limit_exceeded (5 s CPU) or time_limit_exceeded (\~20 s wall clock, catches hangs) is a fail; a worker-side timeout (30 s) or sandbox infra error is retried up to 3 times, then the item is marked infra-error
 - Judge graders call a pinned judge model on a separate judge pool (a different model family) with a rubric; pairwise items (candidate vs baseline) swap positions; each judge version is calibrated on a human-labelled set
@@ -145,7 +145,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** the sandbox pool is short → grade items wait in the queue while generation continues; the run finishes later and no work is redone
 
-**In the interview:** "Grading is a second item type in the same queue, handled by the same workers. After writing the output to S3, the worker enqueues a grade item holding only the output reference, so a crash loses nothing, and the grade lands in the same row. Code goes to the sandbox, a microVM with no network: failing tests, a crash, the 5-second CPU limit or the 20-second wall clock is a fail, but a worker timeout or a sandbox infra error retries up to 3 times, then becomes infra-error, never a model fail. Judges are pinned models from a different family on a separate pool, calibrated on human labels, and pairwise items swap positions. I chose one pool with two item types over separate grading pools because workers just make async calls; I'd split if grading starved generation. Here I'd do the math: about 600 grades a second, 10% code at 5 CPU seconds, is about 300 sandbox slots, up to 900 at peak."
+**In the interview:** "Grading is a second item type in the same queue, handled by the same workers. After writing the output to S3, the worker enqueues a grade item holding only the output reference, so a crash loses nothing; a resumed run re-enqueues grades for rows with an output but no grade. Code goes to the sandbox, a microVM with no network: failing tests, a crash, the 5-second CPU limit or the 20-second wall clock is a fail, but a worker timeout or sandbox infra error retries up to 3 times, then becomes infra-error, never a model fail. Judges are pinned models from a different family on a separate pool, calibrated on human labels. I chose one pool with two item types over separate grading pools because workers just make async calls; I'd split if grading starved generation. Here I'd do the math: about 600 grades a second, 10% code at 5 CPU seconds, is about 300 sandbox slots, up to 900 at peak."
 
 ### Step 4 · DD4 Statistics and release gates
 
@@ -160,8 +160,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Error bars: bootstrap over prompts (a prompt's n samples averaged first); 1k samples at 70% give SE \~1.4 points, so a 1-point move is noise
 - Paired comparison: candidate minus baseline per sample removes easy-vs-hard variance, so fractions of a point show
 - Gate rule (non-inferiority): a suite passes if the 95% one-sided lower bound on the paired difference is above −margin (the allowed drop) and the score is above a floor. Shipping needs every suite to pass (intersection–union), so P(shipping a real ≥-margin drop) ≤ 5% with no correction; margins ≥ \~4.9× paired SE (1.645 + 3.29), or a larger n, let an unchanged model pass all \~100 suites \~95% of the time
-- Dashboards flag drops with Benjamini–Hochberg; suites that move across reruns more than their CI are flaky and block until fixed
 - Release gate: required suites, allowed drops and a baseline, re-run only on changed suites (≤ 2× their generations) so only the model differs; result → model registry
+
+If asked: dashboards flag drops with Benjamini-Hochberg, and suites that move across reruns more than their CI are marked flaky.
 
 **Trade-off:** I chose an on-demand in-process library (≤ \~500k rows, seconds per bootstrap) and plain 95% bounds, since all-must-pass caps the risk; Šidák needs \~1.8× the samples. A precomputing stats service suits dashboards over thousands of runs; I'd switch if gate queries took over \~10 s.
 

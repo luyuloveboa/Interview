@@ -11,7 +11,7 @@ GS -- "conditional write per move" --> GST
 GS -- "ended, retried" --> RS
 RS -- "SQL, processed_game" --> RDB[(Rating DB: Postgres, players, ratings)]
 RS -- "ZADD, rank" --> RD
-RS -- "unrated games, ended_hour GSI" --> GST
+RS -- "unrated games, ended_bucket GSI" --> GST
 classDef new stroke:#f60,stroke-width:3px
 class RS,RD new
 classDef ext fill:#fff,stroke:#8c8c8c

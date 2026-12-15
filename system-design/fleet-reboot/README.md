@@ -42,7 +42,7 @@ Below the line: building and testing the image, the repair workflow after hand-o
 - **rollout** (SQL DB): rollout_id, target versions, previous versions, waves (cluster lists), limits, failure threshold, state (running / paused / done / rolled back)
 - **machine_task** (same DB): (rollout_id, machine_id) PK, wave, state, attempt, deadline, boot_id_before, retries (drains sent back to pending, max 3), power_cycles (max 2)
 - **machine** (inventory, read-only to us): machine_id, cluster, rack, reservation_id, status (in service / in repair), current versions
-- **reservation**: reservation_id, machines, max_unavailable (default 5%)
+- **reservation** (inventory, read-only to us): reservation_id, max_unavailable (default 5%); its machines are the machine rows with that reservation_id
 - **controller_lease** (DD3): holder, epoch, expires_at
 
 ## Part 2 · Design, step by step

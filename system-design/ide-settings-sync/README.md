@@ -39,7 +39,7 @@ Below the line: per-workspace settings checked into a repo, machine-only setting
 
 ### Entities
 
-- **scope** (Postgres): scope_id PK (user:id or team:id), seq; a user row also holds its team list
+- **scope** (Postgres): scope_id PK (user:id or team:id), seq; a user row also holds its team list (which teams the editor fetches) and directory_version (of the last membership event applied)
 - **setting** (Postgres): (scope_id, layer, key) PK, layer = user / enforced / default, value (JSON) or tombstone, key_seq, hlc, device_id
 - **change_log** (Postgres, append-only): entry_id PK, (scope_id, seq) index, layer, key, old_value, new_value, actor, publish_id; only applied edits are logged
 - **team_role** (Postgres, copied from the org directory): (team_id, user_id) → member / editor / admin
@@ -85,7 +85,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Resolution, per key:** (1) any of the user's teams enforces it → enforced value; (2) else the user set it → user value; (3) else any team has a default → that default; (4) else the built-in default from the schema. With several teams, the schema's merge rule decides: "most restrictive" for security keys (privacy mode on beats off), otherwise the lowest team_id. One small resolver library is shared by the editor and the server, so the answer is the same everywhere
 - **Versions:** a change to a scope locks its scope row, sets seq + 1, writes the setting rows with key_seq = seq and one change_log row per key, in one transaction; so each scope's history has no gaps. The editor holds v = {user: 57, team_a: 12, team_b: 4}. Per scope, not one global counter, so a team push changes only that team's number
-- **Membership, roles, audit:** the org directory sends join, leave and role events; the API writes the user's team list into the user row only if the event's directory_version is newer than the one the row keeps (events repeat and reorder) and bumps the user seq, so editors add or drop that team from v. team_role is checked in the write transaction and on each pull of a team's layers. The change_log row (old and new value, actor) is the audit
+- **Membership, roles, audit:** the org directory sends join, leave and role events; the API updates team_role and the user row's team list in one transaction, only if the event's directory_version is newer than the one the row keeps (events repeat and reorder), and bumps the user seq, so editors add or drop that team from v. Access checks (team writes, pulls of a team's layers, subscribes) read team_role; the team list only tells the editor which teams to fetch. The change_log row (old and new value, actor) is the audit
 
 **Size:** settings rows: users 20M × 40 × 100 B = 80 GB, teams 3 GB; change log: users 20M/day × 200 B = 4 GB/day, × 90 days = 360 GB; teams \~18 GB/year; total \~460 GB, which fits one Postgres primary with 2 replicas, one of them synchronous. Every write touches one scope, so sharding by scope_id later is easy
 
@@ -128,7 +128,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** notices go through Redis pub/sub and WebSocket gateways as hints; the seq cursor decides what to apply; a periodic seq check repairs lost notices; a rollback is just a new publish
 
-- **Subscribe and publish:** each connection subscribes to its user scope and each of its teams, checked against membership; a gateway subscribes once per scope to Redis sharded pub/sub, and re-subscribes a connection itself when a membership notice arrives, so a removed user stops getting team notices. After the commit, the API publishes {scope, from_seq, to_seq, changes if under 4 KB}; a typical team publish (\~5 keys, \~500 B) carries its changes inline
+- **Subscribe and publish:** each connection subscribes to its user scope and each of its teams, checked against team_role; a gateway subscribes once per scope to Redis sharded pub/sub, and re-subscribes a connection itself when a membership notice arrives, so a removed user stops getting team notices. After the commit, the API publishes {scope, from_seq, to_seq, changes if under 4 KB}; a typical team publish (\~5 keys, \~500 B) carries its changes inline
 - **Apply:** one sync loop per editor per scope: to_seq ≤ v → duplicate or late, drop; from_seq = v with changes → apply, v = to_seq; anything else → pull after v. So no notice applies twice or skips anything. For a team over 1k members a pull waits a random 0–20 s
 - **Catch-up:** on hello the gateway subscribes first, then sends the current seqs, so the editor pulls any scope it is behind on. Pub/sub drops messages and the API can crash between commit and publish, so every 10 min the gateway reads its scopes' seqs from a replica, batched, and sends an empty notice for any scope that moved; up-to-date editors drop it, behind ones pull
 - **Rollback:** POST /rollback {to_seq} takes, for each key changed since to_seq, the old_value of its first change after it (a tombstone if it was unset), and writes them all as one new publish at seq + 1 under the team row lock. It is forward-only, so editors see an ordinary change and the audit shows both the push and its undo

@@ -9,8 +9,7 @@ DN -. "heartbeat" .-> SCH
 DN -- "latents" --> S3
 DEC[Decode + check + MP4 encode: one worker] -- "SKIP LOCKED claim, advance" --> PG
 DEC -- "MP4" --> S3
-LT[Lowest tier: relaxed, batch, eval, research] -- "fill idle GPUs, preemptible" --> SCH
 classDef new stroke:#f60,stroke-width:3px
-class API,SCH,LT new
+class API,SCH new
 classDef ext fill:#fff,stroke:#8c8c8c
 class US ext

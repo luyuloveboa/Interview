@@ -44,7 +44,7 @@ Auth: user session; tasks are registered ahead of time by developers
 
 **Core** (in DynamoDB from DD1, each a separate table)
 
-- **task**: task_id PK, handler (code loaded by a worker pool), timeout, max_attempts
+- **task**: task_id PK, handler (code loaded by a worker pool), pool (its SQS queue, DD4), timeout, max_attempts
 - **job**: job_id PK, user_id, task_id, schedule (a time or a cron expression + time zone), params, created_at
 - **idempotency**: (user_id, Idempotency-Key) PK → job_id, expires after \~24 h
 - **execution** (one run of a job): execution_id = hash(job_id, scheduled_time), job_id, user_id, scheduled_time, status (pending / queued / running / succeeded / failed), attempt, next_attempt_at, last_error, started_at, finished_at
@@ -111,7 +111,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** jobs must start within \~2 s of their time; polling the table every second doesn't scale to 10k jobs/s
 
-**Added:** a job queue (SQS) with per-message delay; the Scheduler loads work a few minutes ahead
+**Added:** a job queue (SQS; one per worker pool from DD4) with per-message delay; the Scheduler loads work a few minutes ahead
 
 - Each minute, the Scheduler reads the new slice [last horizon, now + 5 min) plus overdue pending executions (sparse index) and sends each to SQS with DelaySeconds = scheduled_time − now (≤ 15 min), 10 per SendMessageBatch
 - Send first, then mark pending → queued (conditional). A crash in between leaves it pending, so it's re-sent; the duplicate is harmless because tasks are idempotent (by execution_id)
@@ -135,7 +135,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** the SQS visibility timeout is the lease; retries the worker controls; a leased Scheduler leader; a sweeper
 
 - A worker takes a message (carrying attempt m) and moves the execution pending / queued → running, conditional on attempt ≤ m. While running it calls ChangeMessageVisibility every \~10 s to keep the message hidden \~30 s ahead: that is the lease
-- Worker dies → heartbeats stop → the message reappears within \~30 s. A worker takes over a running row only if ApproximateReceiveCount > 1 (lease expired) and the row's attempt equals the message's; the conditional write bumps attempt. At max_attempts it goes to a dead-letter queue and is marked failed
+- Worker dies → heartbeats stop → the message reappears within \~30 s. A worker takes over a running row only if ApproximateReceiveCount > 1 (lease expired) and the row's attempt equals the message's: one conditional write sets running → queued with attempt + 1 and next_attempt_at = now, then it sends a fresh message carrying the new attempt and deletes the old one, so a second crash is handled the same way (a crash before the send leaves the row queued for the sweeper). At max_attempts it goes to a dead-letter queue and is marked failed
 - Task fails → the worker records last_error, re-sends with attempt + 1 and backoff (10 s, 1 min, 5 min), marks running → queued with next_attempt_at, then deletes the old message; after max_attempts → DLQ, failed
 - Scheduler: 2+ instances, one leader by DynamoDB lease. A sweeper every \~30 s re-sends pending rows past their time and queued rows > \~2 min past next_attempt_at; running rows are left to SQS
 
@@ -143,7 +143,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose SQS visibility as the lease because SQS already redelivers an unacknowledged message: no lease column, one heartbeat. A lease_expires_at column with sweeper takeover also works and is better when jobs can outrun SQS's 12 h visibility cap or the queue isn't SQS; I'd switch for very long jobs.
 
-**In the interview:** "For at-least-once I use the SQS visibility timeout as the lease. A worker takes a message carrying attempt m, moves the execution to running only if its attempt is at most m, and calls ChangeMessageVisibility every 10 seconds to stay hidden 30 seconds ahead. If the worker dies, heartbeats stop, the message reappears within about 30 seconds, and another worker takes over with a conditional write that bumps the attempt. If the task fails, the worker records the error, re-sends with attempt plus one and backoff of 10 seconds, 1 minute, 5 minutes, then deletes the old message; after max attempts it goes to a dead-letter queue. A sweeper every 30 seconds re-sends rows stuck pending or queued. I chose visibility over a lease column because SQS already redelivers; for jobs longer than SQS's 12-hour cap I'd switch. Here I'd do the math: 10k executions a second at about 5 seconds each is about 50k busy slots, so at most about 5k heartbeat calls a second."
+**In the interview:** "For at-least-once I use the SQS visibility timeout as the lease. A worker takes a message carrying attempt m, moves the execution to running only if its attempt is at most m, and calls ChangeMessageVisibility every 10 seconds to stay hidden 30 seconds ahead. If the worker dies, the message reappears within 30 seconds, and another worker takes over: a conditional write bumps the attempt and it re-sends a fresh message carrying it, so a second crash works the same way. If the task fails, the worker re-sends with attempt plus one and backoff of 10 seconds, 1 minute, 5 minutes; after max attempts it goes to a dead-letter queue. A sweeper every 30 seconds re-sends rows stuck pending or queued. I chose visibility over a lease column because SQS already redelivers; for jobs longer than SQS's 12-hour cap I'd switch. Here I'd do the math: 10k executions a second at about 5 seconds each is about 50k busy slots, so at most about 5k heartbeat calls a second."
 
 ### Step 4 · DD4 Scale to 10k executions/s
 
@@ -153,12 +153,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** 10k executions/s sustained, a cron burst at every hh:00, and enough warm workers at the top of each minute and hour
 
-**Changed:** cron jitter; buckets split into shards, one Scheduler lease per shard range; an autoscaler pre-scales pools from the schedule
+**Changed:** cron jitter; buckets split into shards, one Scheduler lease per shard range; one SQS queue per worker pool; an autoscaler pre-scales pools from the schedule
 
 - One hour bucket would be a hot partition, so the key becomes hour#shard (0–199), shard = hash(execution_id) mod 200 (a retried insert hits the same key); each Scheduler instance leases a range of shards and reads them in parallel
-- Workers are long-lived processes with many slots and the task code loaded, in pools per task family: 10k/s × \~5 s average ≈ 50k busy slots across a few hundred hosts
+- Workers are long-lived processes with many slots and the task code loaded, in pools per task family, each polling its own SQS queue (the Scheduler sends to the task's pool): 10k/s × \~5 s average ≈ 50k busy slots across a few hundred hosts
 - Jitter: cron jobs created with jitter_ok (the default, \~90%) get a fixed 0–30 s offset on scheduled_time. Assumed \~10M cron jobs, \~5% due at hh:00 → \~500k runs: \~450k over 30 s ≈ 15k/s, \~50k strict at :00:00, + \~8k/s baseline → second 0 wants \~73k starts, seconds 1–30 \~23k/s
-- Burst: the Scheduler sends due counts per pool (next 5 min) to the autoscaler, which pre-scales to \~45k/s × \~5 s ≈ 225k slots before :00. That exceeds second 0's \~73k, and pollers take 10 per receive (\~7.3k calls/s), so strict jobs also start within \~2 s
+- Burst: the Scheduler sends due counts per pool (next 5 min) to the autoscaler, which pre-scales to \~45k/s × \~5 s ≈ 225k slots before :00. That exceeds second 0's \~73k, and pollers take 10 per receive (\~7.3k calls/s), so strict jobs also start within \~2 s. In flight peaks near second 4 at \~73k + 4 × 23k ≈ 165k messages, over one standard queue's \~120k in-flight cap, which is why each pool has its own queue; a pool that alone would pass \~120k gets a second queue
 
 **Size:** \~4 writes per execution ≈ 40k/s sustained, \~100k/s through the burst (\~500/s per shard); with GSIs ≈ 400k WCU, so the table is on-demand
 
@@ -166,4 +166,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose jitter plus pre-scaling from the known due count because jitter flattens \~500k runs to \~23k/s and the schedule says how many slots to warm. A fixed pool sized for the peak also works and is better for unscheduled bursts; I'd switch if pre-scaling kept missing.
 
-**In the interview:** "First, one hour bucket would be a hot partition, so the key becomes hour plus a shard from 0 to 199, and each Scheduler instance leases a range of shards. Second, cron jobs that allow it, about 90%, get a fixed 0 to 30 second jitter. Third, the Scheduler sends due counts per pool for the next 5 minutes to the autoscaler, which warms workers before :00. Here I'd do the math: assume 10M cron jobs with 5% due at the hour, 500k runs; 450k spread over 30 seconds is 15k a second, plus 50k strict at second zero and 8k baseline, so second 0 wants 73k starts and then 23k a second; the autoscaler warms for 45k a second at 5 seconds each, about 225k slots, more than the spike. I chose jitter plus pre-scaling over a fixed peak-sized pool because the schedule tells me what to warm; for unscheduled bursts I'd use the fixed pool. If a pool runs short, messages wait and an oldest-message-age alarm adds capacity."
+**In the interview:** "One hour bucket would be a hot partition, so the key becomes hour plus a shard from 0 to 199, and each Scheduler instance leases a range of shards. Cron jobs that allow it, about 90%, get a fixed 0 to 30 second jitter. The Scheduler sends due counts per pool for the next 5 minutes to the autoscaler, which warms workers before :00, and each pool polls its own SQS queue. Here I'd do the math: assume 10M cron jobs with 5% due at the hour, 500k runs; 450k over 30 seconds is 15k a second, plus 50k strict at second zero and 8k baseline, so second 0 wants 73k starts and then 23k a second. At 5 seconds a run that is about 165k messages in flight, over one queue's 120k cap, hence a queue per pool. I chose jitter plus pre-scaling over a fixed peak-sized pool because the schedule tells me what to warm. If a pool runs short, messages wait and an alarm adds capacity."

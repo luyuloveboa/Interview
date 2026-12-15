@@ -35,7 +35,7 @@ Below the line: browse/search the broader catalog; shipping, returns, refunds, o
 - GET /sales/{id} → item, price, starts_at, server time, status (upcoming / live / sold_out), units left (approx.)
 - POST /sales/{id}/reservations → {reservation_id, expires_at} · 409 sold out · 429 try again (Retry-After)
 - POST /reservations/{id}/payment → provider client secret (idempotent per reservation)
-- GET /reservations/{id} → held / paying / sold / expired
+- GET /reservations/{id} → held / paying / sold, read from the unit row holding that reservation_id (not available); 404 once the hold is released, which the client shows as expired
 - POST /webhooks/payments (provider → us, signed)
 
 **Below the line**
@@ -49,7 +49,7 @@ Auth: logged in to reserve and pay (session token); viewing is anonymous
 **Core**
 
 - **sale** (Postgres): sale_id PK, item_id, total_units (10k), price, starts_at, ends_at
-- **unit** (Postgres, one row per unit, created with the sale): (sale_id, unit_no) PK, status (available / held / paying / sold), holder_user_id, reservation_id, expires_at, payment_intent_id (indexed); partial UNIQUE (sale_id, holder_user_id) WHERE status ≠ available
+- **unit** (Postgres, one row per unit, created with the sale): (sale_id, unit_no) PK, status (available / held / paying / sold), holder_user_id, reservation_id (indexed), expires_at, payment_intent_id (indexed); partial UNIQUE (sale_id, holder_user_id) WHERE status ≠ available
 
 **Used by the deep dives**
 
@@ -99,7 +99,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Then a conditional write on that unit's row: UPDATE unit SET status = held, holder, reservation_id, expires_at WHERE unit_no = n AND status = available. Each winner touches a different row, so no lock contention. 0 rows updated (a replayed or duplicate unit) → pop again
 - One unit per user: the partial UNIQUE on (sale_id, holder_user_id) is the guarantee. A user who already holds a unit (a double-click, a retry) gets a UNIQUE violation; the unit is RPUSHed back and the existing reservation is returned. Any other write error also RPUSHes the unit back
 
-**Size:** Lua \~1 ms + row update \~5 ms ≈ 10 ms per winner; one Redis shard runs \~100k scripts/s; free list = 10k ints
+**Size:** Lua \~1 ms + row update \~5 ms ≈ 10 ms per winner; one Redis shard runs \~100k scripts/s; free list = 10k ints. Postgres gets one update per winner, so while units last its write rate is DD2's admitted rate: 20k single-row updates/s for \~0.5 s, each on a different row, \~200 in flight at 10 ms (a pool of a few hundred connections)
 
 **When things fail:** Redis down → reserve returns 503 (fail closed) and a replica is promoted; the list is rebuilt from the available rows. Sale service crashes after a pop → the DD3 sweeper re-adds the unit within 10 s
 
@@ -122,13 +122,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Account rules: reserve needs a logged-in account that existed before the sale was announced, with a verified phone; checked from the session token, no extra call
 - Sold out: when LPOP returns empty, the Sale service keeps a local flag for 1 s and answers 409 without calling Redis; the cached status flips to sold_out within \~1 s and clients stop. Expired holds return units (DD3), so the flag is rechecked every second
 
-**Size:** 1M users × 2–3 tries over \~5 s ≈ 500k req/s at the gateway (\~50 nodes × 10k/s); 20k/s admitted → 10k units claimed in \~0.5 s; Redis at 20% of one shard. Per-user counters live in gateway memory: the load balancer hashes user id to one node
+**Size:** 1M users × 2–3 tries over \~5 s ≈ 500k req/s at the gateway (\~50 nodes × 10k/s); 20k/s admitted → 10k units claimed in \~0.5 s; Redis at 20% of one shard. Nearly every admitted request wins while units last, so 20k/s is also the Postgres write rate (DD1); the bucket is the knob: if one primary can't take it, 10k/s still sells out in \~1 s. Per-user counters live in gateway memory: the load balancer hashes user id to one node
 
 **When things fail:** CDN down → page served by Sale service behind the same gateway limits; a gateway node lost → its users rehash, their counters restart and its share of tokens goes unused for a moment; a real user misflagged → 429s only, never a wrongly sold unit
 
 **Trade-off:** I chose a token bucket, per-user and per-IP limits and a cached sold-out state because they reuse the gateway and CDN and units go in under a second; in effect a random draw among first-second arrivals. A waiting room (queue tickets, admitted in arrival order) is better when fairness must be strict, and bot scoring or invite-only lotteries for high-resale drops; I'd add one if most winners turn out to be linked accounts.
 
-**In the interview:** "About 1M users arrive in seconds, so the page is static on the CDN, and the status call is cached for 1 second. The gateway first limits each user to 2 reserves a second and each IP to about 20, so bots don't burn shared admission, then a token bucket per sale admits about 20k reserves a second and answers the rest with 429. Only accounts that existed before the sale was announced, with a verified phone, can reserve. Once the free list is empty, each Sale server keeps a local sold-out flag, rechecked every second since expired holds return units. It's in effect a random draw among first-second arrivals; a waiting room is better if fairness must be strict. A misflagged real user only sees 429s, never a wrongly sold unit. Here I'd do the math: 1M users times 2 to 3 tries over 5 seconds is about 500k a second, about 50 gateway nodes; 20k admitted a second claims 10k units in half a second."
+**In the interview:** "The page is static on the CDN, and the status call is cached for 1 second. The gateway first limits each user to 2 reserves a second and each IP to about 20, so bots don't burn shared admission, then a token bucket per sale admits about 20k reserves a second and answers the rest with 429. Only accounts that existed before the sale was announced, with a verified phone, can reserve. Once the free list is empty, each Sale server keeps a local sold-out flag, rechecked every second since expired holds return units. It's in effect a random draw among first-second arrivals; a waiting room is better if fairness must be strict. A misflagged real user only sees 429s, never a wrongly sold unit. Here I'd do the math: 1M users times 2 to 3 tries over 5 seconds is about 500k a second, about 50 gateway nodes; 20k admitted a second claims 10k units in half a second, also 20k Postgres row updates a second."
 
 ### Step 3 · DD3 Hold expiry and payment
 

@@ -51,9 +51,9 @@ Auth: user session for HTTP; the WebSocket uses the short-lived game_token
 **Core**
 
 - **player**: player_id PK, username, region
-- **rating**: (player_id, time_control) PK, rating, deviation (Glicko-2), games_played, updated_at
-- **game**: game_id PK, white_id FK, black_id FK, time_control, status (active / finished / aborted), result, owner_epoch, started_at, ended_at, ended_hour (GSI key, DD4) (from DD3: a header item next to its moves)
-- **move**: (game_id, ply) PK, uci, white_ms_left, black_ms_left, server_ts
+- **rating**: (player_id, time_control) PK, rating, deviation (Glicko-2), games_played
+- **game**: game_id PK, white_id FK, black_id FK, time_control, status (active / finished / aborted), result, owner_epoch, started_at, ended_at, ended_bucket (GSI key ended_hour#(hash(game_id) mod 10), DD4) (from DD3: a header item next to its moves)
+- **move**: (game_id, ply) PK, uci, white_ms_left, black_ms_left
 
 **Used by the deep dives**
 
@@ -170,7 +170,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** leaderboard sorted sets in the existing match-queue Redis; a retried, idempotent rating call
 
-- On game end the game server calls Rating service, retrying with backoff. Rating service computes Glicko-2 and commits both rating rows with a processed_game row in one transaction, so a retry skips the math; then it writes both players to Redis: ZADD leaderboard:{time_control} and the rating hash that matchmaking reads. A sweeper every minute rates any game finished in the last hour (Game store GSI on ended_hour) with no processed_game row
+- On game end the game server calls Rating service, retrying with backoff. Rating service computes Glicko-2 and commits both rating rows with a processed_game row in one transaction, so a retry skips the math; then it writes both players to Redis: ZADD leaderboard:{time_control} and the rating hash that matchmaking reads. A sweeper every minute rates any game finished in the last hour with no processed_game row. It queries the Game store GSI on ended_bucket, ended_hour plus a suffix 0 to 9, so \~800 game ends/s spread over 10 partition keys (\~80/s each) instead of hitting one near DynamoDB's \~1,000 writes/s per key; the sweeper queries all 10 keys for each hour it covers
 - My rank: ZREVRANK in O(log n); top 100: ZREVRANGE, cached \~5 s; players around me: ZREVRANGE rank − 5 … rank + 5
 - Size: \~800 game ends/s; 10M × \~100 B ≈ 1 GB per time control; read replicas serve ranks
 
@@ -178,4 +178,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a direct call with retries because it is one RPC per game (\~800/s) and needs no new infrastructure. A game_ended event in Kafka is better when several consumers (stats, anti-cheat, history) need game ends; I'd switch when the second consumer appears.
 
-**In the interview:** "When a game ends, the game server calls Rating service with retries. It computes Glicko-2 and commits both ratings plus a processed_game row in one transaction, so a retry sees that row and skips the math; then it writes both players to the leaderboard sorted set in our existing Redis. A sweeper every minute lists games finished in the last hour and rates any without a processed_game row, so a lost call costs about a minute. My rank is ZREVRANK, the top 100 is ZREVRANGE cached about 5 seconds. If Redis is lost, I rebuild the leaderboard from Rating DB in a few minutes. I chose a direct call over a game_ended event in Kafka because it's one RPC per game and no new infrastructure; I'd switch when a second consumer needs game ends. Here I'd do the math: about 800 game ends a second is 800 RPCs, and 10M players at about 100 bytes is about 1 GB per time control, which fits in Redis."
+**In the interview:** "When a game ends, the game server calls Rating service with retries. It computes Glicko-2 and commits both ratings plus a processed_game row in one transaction, so a retry sees that row and skips the math; then it writes both players to the sorted set in our existing Redis. A sweeper every minute lists games finished in the last hour, from a GSI keyed by hour plus a 0 to 9 suffix so ends don't pile onto one key, and rates any without a processed_game row, so a lost call costs about a minute. If Redis is lost, I rebuild the board from Rating DB in minutes. I chose a direct call over a game_ended event in Kafka because it's one RPC per game and no new infrastructure; I'd switch when a second consumer needs game ends. Here I'd do the math: about 800 game ends a second is 800 RPCs, and 10M players at about 100 bytes is about 1 GB per time control, which fits in Redis."

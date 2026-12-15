@@ -40,8 +40,10 @@ Below the line: recurring donations, tax receipts beyond the email, fraud scorin
 
 - **donation** (SQL DB, 4 shards by donation_id): donation_id PK (= the client's idempotency key), charity_id, amount, payment_token, email, state, created_at
 - **ledger_entry** (same shard as its donation): entry_id, donation_id, charity_id, type (donation / fee / refund / chargeback), amount, source_key (unique); append-only
-- **payout**: payout_id (campaign, charity, round), charity_id, amount, state (created / sent / paid / failed)
-- **charity**: charity_id, name, bank account (verified)
+- **receipt_outbox** (same shard as its donation): donation_id PK, email, sent_at; inserted by the success update, sent by the background worker
+- **charity_counter** (every shard): (charity_id, slot 0 to 15) PK, amount; **total** (one row on shard 0): overall amount, per-charity amounts, updated_at, rewritten every 2 s from the counters (DD2)
+- **payout** (SQL DB, small table on shard 0): payout_id (campaign, charity, round), charity_id, amount, state (created / sent / paid / failed)
+- **charity** (SQL DB, small table on shard 0): charity_id, name, bank account (verified)
 
 ## Part 2 · Design, step by step
 

@@ -33,6 +33,7 @@ Below the line: building the agents, online A/B tests with users, the human-rati
 ### API
 
 - POST /agents/versions {image, prompt, model (pinned version), tools} → agent_version_id (content hash)
+- POST /suites {name, tasks: [task_id@version]} → suite_id@version (any change makes a new version)
 - POST /runs {suite@version, agent_version_id, baseline_version_id, attempts, budgets, cost_cap, priority} + Idempotency-Key → run_id
 - GET /runs/{id} → progress, success rate ± CI, paired difference vs baseline, safety fails, cost, gate verdict (pass / fail with reasons); GET /runs/{id}/attempts?task=…&outcome=fail → trajectories
 - POST /tasks {spec | from_trace_id} → task draft for review
@@ -40,6 +41,7 @@ Below the line: building the agents, online A/B tests with users, the human-rati
 ### Entities
 
 - **task** (Postgres + object store): task_id@version, instructions, env spec and snapshot id, tool set with recordings, checker (image digest), safety rules, oracle solution, status (active / quarantined)
+- **suite**: suite_id@version → the list of task_id@version it runs; a team's PR smoke suite is a 200-task subset of its full suite
 - **agent version**: hash of image digest, prompt, model version, tool config
 - **eval run**: run_id, team, suite@version, agent version, baseline version, attempts per task, budgets, cost_cap, cost so far, priority, state
 - **attempt** (Postgres, the queue): (run_id, task, i), cache key, state, lease_owner, lease_expires_at, outcome, safety verdict, judge scores, steps, tokens, cost, stop reason, trajectory uri, final-state uri
@@ -86,8 +88,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Snapshot, fresh VM per attempt:** a task's spec (image digest + setup script: repo at a commit, seeded Postgres, a fake mail server, mock APIs) runs once and is saved as a disk and memory snapshot keyed by hash(spec); any change is a new task version. \~2k repo snapshots for coding, \~20 shared support bases plus a per-task SQL delta. Each attempt restores a VM (\~300 ms vs \~60 s to boot), uses it once and throws it away. Clock, RNG seed and locale are fixed; a pinned LLM at temperature 0 plays the user
 - **Network off, budgets at the proxy:** the VM's only egress is the worker's proxy, so every call is recorded as the trajectory. LLM calls go on to the LLM gateway; outside tools (search, a CRM API, web pages) replay from recordings keyed by (tool, normalized request). A replay miss returns "not recorded" and still counts; over 2% misses means re-record. Per attempt: 60 tool calls, 2M tokens, 15 min of agent time; over budget, or the same call 5 times, the proxy kills the agent with outcome fail
-- **Expand, cache, claim, lease:** each row has cache key hash(agent version, task version, budgets, i); a finished attempt with that key is reused, so the baseline comes from the last nightly run and a comparison pays only for the candidate. Workers claim FOR UPDATE SKIP LOCKED by priority (PR runs first), then attempt index i, so every task has one result after the first wave; a team gets at most 25% of the pool (\~1.25k sandboxes). A 60 s lease, renewed every 20 s; a dead worker's attempt restarts from a fresh snapshot, and a result write must match lease_owner, so a stale worker's late result is dropped. After 2 infra retries: infra_error, excluded from the score
-- **Cost cap:** at submit, attempts to run × the suite's recent cost per attempt over the cap → refused until a lead approves; at the cap while running, workers stop claiming its rows and the run ends partial, still covering every task thanks to the attempt-index order
+- **Expand, cache, claim, lease:** each row has cache key hash(agent version, task version, budgets, i); a finished attempt with that key is reused, so the baseline comes from the last nightly run and a comparison pays only for the candidate. Workers claim FOR UPDATE SKIP LOCKED by priority (PR runs first), then attempt index i, so every task has one result after the first wave. A team gets at most 25% of the pool (\~1.25k sandboxes). A 60 s lease, renewed every 20 s; a dead worker's attempt restarts from a fresh snapshot, and a result write must match lease_owner, so a stale worker's late result is dropped. After 2 infra retries: infra_error, excluded from the score
+- **Cost cap:** a run whose estimate (attempts × recent cost per attempt) exceeds its cap needs a lead's approval, and at the cap workers stop claiming its rows, so it ends partial but covers every task
 
 **Size:** restores and claims \~17/s at peak (5k running / 5 min each), rows 500k/day × \~1 KB: easy for one Postgres. Snapshots \~2 GB × \~2.1k ≈ 4 TB. A full run: 10k attempts at the 1.25k team cap × 5 min ≈ 40 min plus at most a 15 min tail ≈ 55 min; a smoke run ≈ 5 min. Sandboxes: 5k × 4 GB ≈ 80 hosts of 256 GB; 20 workers of \~250 attempts. Trajectory + final state \~3 MB per attempt ≈ 1.5 TB/day. Cost: \~$5k per full run instead of \~$10k with the baseline rerun
 

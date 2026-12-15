@@ -50,7 +50,7 @@ Below the line: billing, firmware updates, forecasting which devices to use, dev
 
 **Core**
 
-- **device** (Cassandra): device_id PK, home_id, type, region and feeder (the grid segment it sits on), capabilities (max kW it can shed), opted in to grid events
+- **device** (Cassandra): device_id PK, home_id, type, region and feeder (the grid segment it sits on), opted in to grid events
 - **shadow** (Cassandra, key device_id): desired settings {homeowner settings, version, opted_out_event_id}, desired override {event_id, override_version, action, expires_at, duration}, reported {state, versions applied, at} (connected and last_seen come from Redis: the connection registry and latest value)
 - **grid_event** (Cassandra): event_id PK, region, target_kw, start, end, state, counts
 - **event_device** (Cassandra, key (event_id, batch)): the chosen device ids of that batch, each with its frozen pre-event 15-min average; the planner updates it on add / release

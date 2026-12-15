@@ -155,7 +155,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** an async validation step in the Fine-tune API before any GPU time; per-tenant encryption and ownership checks on every path
 
 - Validation (a background task in the Fine-tune API): on upload, schema and role checks, duplicates, a PII and safety scan; on job creation, token counts against the base model's context and a cost and time estimate. Failures return row-level errors and are recorded on the job; nothing is queued unchecked
-- Encryption: each tenant's datasets, checkpoints and adapters use that tenant's KMS key; replicas get short-lived data keys through per-tenant grants. Deleting an adapter purges it from S3, GPU and RAM. Deleting a tenant: mark its models deleted (Router cache dropped), evict them and its cached data keys from every replica; once live replicas ack (a late one is restarted, wiping memory), destroy its key (crypto-shredding)
+- Encryption: each tenant's datasets, checkpoints and adapters use that tenant's KMS key; replicas get short-lived data keys through per-tenant grants. Deleting an adapter purges it from S3, GPU and RAM. Deleting a tenant evicts its models and data keys from every replica, then destroys its KMS key (crypto-shredding)
 - Ownership: model id → tenant in the Job DB, cached in the Router; the Router checks the caller owns the model, and the replica checks the adapter's tenant tag again
 - Training sandboxes: own container, no internet, only its dataset and its tenant's S3 prefix
 

@@ -47,8 +47,9 @@ Below the line: glossaries, the ML models themselves, voice cloning and consent,
 - **source_version** (append-only): (segment_id, rev), text, start_ms, end_ms, origin (asr / human), author
 - **translation_version** (append-only): (segment_id, lang, rev), text, optional timing override, origin (machine / human), input_hash (source text, target lang, model)
 - **audio_take**: take_id, segment_id, lang, kind (tts / recorded), translation rev, input_hash (translation text, slot length; TTS also voice settings, model), clip uri, duration
-- **cell** (segment_id, lang): current translation rev, current take_id, review state, stale flags, wanted render hash (translation, audio), version (for compare-and-set)
+- **cell** (segment_id, lang): current translation rev, current take_id, review state (draft / in_review / approved / rejected / needs_review / needs_rerecord / render_failed), stale flags, wanted render hash (translation, audio), version (for compare-and-set)
 - **change** (append-only per project): (project_id, seq), cell or segment, what changed; **assignment**: project, lang, role, segment range, user_id
+- **render job** (one row per input hash, on the project's shard; DD3): hash, kind (ingest / MT / TTS / mix), lane, lease, attempts; **voice-change outbox** (DD1): project, speaker, new voice settings, done
 
 ## Part 2 · Design, step by step
 
@@ -115,7 +116,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Compare-and-set:** a PATCH carries base_rev; the transaction updates the cell only if its version still equals base_rev, else returns 409 with the current text and author. The client shows both texts and the editor picks or merges. A cell is one line, usually with one assignee, so this is rare
 - **Live updates:** after commit the edit service publishes (project_id, seq) to the project's channel; gateways forward the change to clients that have the project open. The change log is the truth and pub/sub is best effort: a client that sees a gap in seq, or reconnects, calls GET changes?after_seq, and an idle client calls it every \~30 s so a dropped last message is caught too (10k clients ≈ 330 cheap reads/s)
-- **Review states and assignments:** per cell: draft → in_review → approved, or rejected back to the assignee; any new version or upstream flag (DD1) moves it to needs_review with the reason. Approve carries base_rev, so nobody approves text that changed under them, and is accepted only from a user whose review assignment covers that language and segment. An assignment gives a user a role (translate, review, timing, record) for a language and a segment range; "my queue" is a query for cells in my ranges whose state needs my role, and new items go out through the existing notification system
+- **Review states and assignments:** per cell: draft → in_review → approved, or rejected back to the assignee; any new version or upstream flag (DD1) moves it to needs_review with the reason, or to needs_rerecord for a stale recorded take, and a render that fails 3 times sets render_failed (DD3). Approve carries base_rev, so nobody approves text that changed under them, and is accepted only from a user whose review assignment covers that language and segment. An assignment gives a user a role (translate, review, timing, record) for a language and a segment range; "my queue" is a query for cells in my ranges whose state needs my role, and new items go out through the existing notification system
 - **Export gate:** a language exports when no cell is stale and every cell is approved, or when the project allows unreviewed machine drafts
 
 **Size:** 5k online users, with viewers \~10k WebSockets, a few gateway nodes. 83 edits/s × \~4 open viewers per project ≈ 330 messages/s on pub/sub
@@ -143,7 +144,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** bulk: 7.2M clips/day ≈ 83/s on average, \~250/s at a 3× peak. Edits: 80% are translation edits (1 clip) and 20% source edits (up to 8 languages) ≈ 2.4 clips per edit at most, so 83 edits/s ≈ 200 clips/s interactive at peak. At \~0.5 GPU-s per clip: \~42 GPUs on average for bulk, (250 + 200) × 0.5 ≈ 225 GPUs at peak. Mix: one chunk ≈ 1 CPU-s, versus 20 for a whole track. Clips ≈ 400 KB, × 7.2M ≈ 2.9 TB/day in the object store
 
-**When things fail:** a worker dies → its lease expires and the job runs again; a worker validates a clip (silence, length) before writing it under the hash, the retry first checks for the clip and skips rendering if it exists, and clips are written if-absent, so a hash never changes its bytes. A clip fails checks (silence, wrong length) → retry with another seed, and after 3 failures the cell shows "render failed". The bulk lane is backed up → interactive keeps its reserved GPUs, so editors still hear a line in \~2 s
+**When things fail:** a worker dies → its lease expires and the job runs again; a worker validates a clip (silence, length) before writing it under the hash, the retry first checks for the clip and skips rendering if it exists, and clips are written if-absent, so a hash never changes its bytes. A clip fails checks (silence, wrong length) → retry with another seed, and after 3 failures the cell goes to render_failed. The bulk lane is backed up → interactive keeps its reserved GPUs, so editors still hear a line in \~2 s
 
 **Trade-off:** I chose to let superseded jobs finish and attach only results whose hash the cell still wants, instead of cancelling running jobs, because a clip costs \~0.5 GPU-s and cancellation races with completion. I'd add cancellation only for long jobs, such as re-running speech recognition on a whole video.
 

@@ -2,7 +2,7 @@ flowchart LR
 C[Client: web / mobile, retries with the same client_message_id] -- "send" --> GW[API gateway (Envoy): auth, JWT to user_id, requests per minute]
 GW --> Chat[Chat service: idempotent send, dedupe + generation by LWT]
 Chat -- "input check" --> Mod[Moderation: input before GPU, output every ~32 tokens]
-Chat -- "LWT: dedupe, create generation; save messages" --> DB[(Conversation DB: Cassandra, home region + replica, LWT epochs)]
+Chat -- "LWT: dedupe, create generation; save messages" --> DB[(Conversation DB: Cassandra, LWT epochs)]
 Chat -- "reserve / settle by generation_id" --> R[(Redis: stream buffer, token buckets, queues, epoch keys)]
 Chat -- "enqueue" --> Sch[GPU scheduler: worker heartbeats, bumps epoch on takeover]
 Sch -- "LWT: epoch + 1" --> DB

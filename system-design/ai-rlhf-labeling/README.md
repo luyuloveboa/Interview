@@ -97,7 +97,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** a claim query with leases in the Labeling service; an assignment table in Postgres
 
-- Claim, one transaction: pick the highest-priority task with open_slots > 0 whose language, skill and clearance match the labeler and whose item has no assignment row for them; FOR UPDATE SKIP LOCKED, so concurrent claims never wait on each other
+- Claim, one transaction: pick the highest-priority task with open_slots > 0 whose language, skill and clearance match the labeler and whose item has no assignment row for them; FOR UPDATE SKIP LOCKED, so concurrent claims never wait on each other (gold claims take a separate branch, DD2)
 - Insert assignment (labeler_id, item_id) with lease_until = now + 30 min and decrement open_slots. The UNIQUE key means no labeler ever gets the same item twice, even from another campaign
 - Overlap: when tasks are created, \~10% (overlap_rate) get labels_needed = 3, picked at random; the unique key makes those 3 different people
 - Submit: accepted only while the lease is held (409 otherwise); a cron in the Labeling service expires leases every minute and gives the slot back (gold: just drops the lease)
@@ -121,7 +121,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** gold questions mixed into the claim; a scoring cron in the Labeling service; trust scores per labeler and skill
 
-- Gold: \~5% of claims return a gold item (expert answer) of the same skill and language, like any task; probation labelers get \~20% gold and only overlap tasks. Gold is its own pool (≥ \~1k per skill + language, topped up by experts), no slots; each labeler sees one once; DD4 filters apply
+- Gold: \~5% of claims return a gold item (expert answer) of the same skill and language, like any task; probation labelers get \~20% gold and only overlap tasks. Gold is its own pool (≥ \~1k per skill + language, topped up by experts), no slots; each labeler sees one once; DD4 filters apply. The claim transaction rolls the dice first; on a gold roll it runs the same query on gold tasks without the open_slots filter, inserts the assignment (its unique key gives the once per labeler) and decrements nothing; if no unseen gold is left, it falls back to a normal task
 - Agreement: on overlap tasks each label is compared with the other two; per campaign we report Krippendorff's alpha, and items where labelers split are sent to expert review as ambiguous, not counted as errors
 - Trust score (cron every \~10 min): a Beta estimate of gold accuracy, recent weeks weighted more, blended with agreement with peers. Flags: median time far below others, or always choosing the same position (responses are shown in random order); skips never count toward trust or flags
 - Below a threshold → paused for that skill; labels since their last good score are marked excluded (never deleted); the same transaction adds 1 to each such task's open_slots, so it is claimable again until labels_needed valid labels exist

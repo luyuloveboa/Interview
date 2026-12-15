@@ -40,8 +40,8 @@ Below the line: writing the detection rules themselves, long-term anomaly baseli
 ### Entities
 
 - **event** (log, then log store): event_id, tenant_id, event_time, source_type, normalized fields (user, src_ip, dst_ip, host, action, outcome, process, command_line)
-- **signal** (cases DB): signal_id = hash(rule_id, tenant_id, entity, window_start) PK, rule_id, rule severity, entity, event ids, case_id
-- **case** (cases DB): case_id, tenant_id, entity_key, state (open / triaging / waiting_analyst / auto_closed / closed), priority, lease (owner, epoch, expires_at), budget used, rerun flag, verdict (severity, disposition, confidence, summary, evidence ids)
+- **signal** (cases DB): signal_id = hash(rule_id, tenant_id, entity, window_start, or event_id for a stateless rule) PK, rule_id, rule severity, entity, event ids, case_id
+- **case** (cases DB): case_id, tenant_id, entity_key, state (open / triaging / waiting_analyst / auto_closed / closed), priority, lease (owner, epoch, expires_at), budget used, rerun flag, verdict (severity, disposition (benign / suspicious / malicious / needs_human), confidence, summary, evidence ids)
 - **agent step** (cases DB): (case_id, run_epoch, seq) → tool, args, result (inline ≤ 8 KB, else object store handle), tokens
 - **action** (cases DB): action_id, case_id, type, target, state (proposed / approved / done / failed / rejected), approver; action_id doubles as the idempotency key
 
@@ -89,7 +89,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Partitioning:** key = hash(tenant_id, primary entity): user, src_ip or host. One entity's events arrive in order in one partition, so most detectors need no shuffle. A per-tenant quota at the Ingest API returns 429
 - **Rules:** \~90% are stateless one-event matches, compiled per source type into one matcher, so an event meets \~1k rules in one pass. Stateful detectors keep capped per (tenant, entity) state in local RocksDB; brute force keeps the last 10 min of failure times (at most 50) and fires on a success with ≥ 20
 - **Late data:** windows use event time; the watermark is the newest event time − 2 min per (tenant, source type), so a collector back from hours offline replays in order and still fires. Events over 15 min behind it get the stateless rules only
-- **Exactly-once signals:** signal_id = hash(rule, tenant, entity, window start) is unique in the cases DB, so replayed signals are ignored
+- **Exactly-once signals:** signal_id = hash(rule, tenant, entity, window start) is unique in the cases DB; a stateless rule has no window, so it hashes the matching event's id instead. Replayed signals are ignored
 
 **Size:** 60k events/s peak at \~5k events/s per core → 12 cores; we run 8 workers × 4 cores. Log: 3 days × \~1 TB × 3 replicas ≈ 9 TB. State: \~100M entities × \~150 B ≈ 15 GB, checkpointed every 60 s. Output: \~200k signals/day, \~2.3/s
 
@@ -97,7 +97,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a stream processor with local state because each event is read once and sequences need per-entity memory, which a 15-min query can't give. Scheduled SQL is better for long-lookback, low-volume rules like 30-day baselines, which are below the line here.
 
-**In the interview:** "I put a stream processor in front of detection, so each event is read once instead of every rule rescanning the log store every 15 minutes. The log is keyed by tenant and primary entity, so one user's events land in order in one partition. Stateless rules run as one compiled matcher; stateful ones like brute force keep small capped per-entity state in local RocksDB. I chose this over scheduled SQL because sequences need per-entity memory; SQL is better for long-lookback rules like 30-day baselines. The watermark is per tenant and source type, so a collector that was offline replays in order and still fires; events more than 15 minutes behind get stateless rules only. A dead worker restores from a checkpoint at most 60 seconds old and replays; signal ids hash rule, tenant, entity and window start, so duplicates are ignored. Here I'd do the math: 60k events a second at about 5k per core is 12 cores, so 8 workers of 4 cores gives headroom."
+**In the interview:** "A stream processor reads each event once, instead of every rule rescanning the log store every 15 minutes. The log is keyed by tenant and primary entity, so one user's events land in order in one partition. Stateless rules run as one compiled matcher; stateful ones like brute force keep small capped per-entity state in local RocksDB. I chose this over scheduled SQL because sequences need per-entity memory; SQL is better for long-lookback rules like 30-day baselines. The watermark is per tenant and source type, so a collector that was offline replays in order and still fires; events more than 15 minutes behind get stateless rules only. A dead worker restores from a checkpoint at most 60 seconds old and replays; signal ids hash rule, tenant, entity and window start, or the event id for a stateless rule, so duplicates are ignored. Here I'd do the math: 60k events a second at about 5k per core is 12 cores, so 8 workers of 4 cores gives headroom."
 
 ### Step 2 · DD2 Where the agent fits: cases, budgets and tiers
 
@@ -110,9 +110,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** signals are grouped into cases in the cases DB, which is also the triage queue; triage workers run one budgeted agent loop per case, small model first
 
 - **Grouping:** a signal joins the open case for (tenant, entity_key) (partial unique index on grouping_open, cleared 24 h after the last signal), else opens one. A new rule or higher severity requeues a triaged case; a case mid-triage gets a rerun flag that its verdict write rechecks, so no signal is closed unseen
-- **Priority, cap and claim:** priority = rule severity × asset criticality × entity risk. Each tenant gets 50 triaged cases/day; high and critical rules skip the cap. A case still waiting after 15 min goes to analysts marked untriaged, never dropped. Workers claim with FOR UPDATE SKIP LOCKED and a fenced 60 s lease renewed every 20 s; one tenant may hold at most 10% of running slots
+- **Priority, cap and claim:** priority = rule severity × asset criticality × entity risk. Each tenant gets 50 triaged cases/day; high and critical rules skip the cap. A case still waiting after 15 min moves to waiting_analyst with no verdict (shown as untriaged), never dropped. Workers claim with FOR UPDATE SKIP LOCKED and a fenced 60 s lease renewed every 20 s
 - **Tools and budget:** search_logs (≤ 7 days, ≤ 50 rows), entity_profile (a query over the entity's last 30 days), related_signals, threat_intel (feeds ingested as a source), asset_info. Each step is appended to agent steps first, so a crash replays it. Small tier: 10 steps, 80k tokens; big tier: 25 steps, 400k tokens
-- **Verdict and tiers:** the run ends only through submit_verdict; code checks each evidence id came from a tool in this case, and the write is conditional on the lease epoch. Low confidence, suspicious or malicious escalates to the big model, which starts from the small model's steps; a big run out of budget writes needs_human
+- **Verdict and tiers:** the run ends only through submit_verdict; code checks each evidence id came from a tool in this case, and the write is conditional on the lease epoch. Low confidence, suspicious or malicious escalates to the big model, which starts from the small model's steps; a big run out of budget writes disposition needs_human and moves the case to waiting_analyst
 
 **Size:** \~200k signals → \~25k new cases/day; the cap leaves \~2k untriaged. Small model: \~23k × \~8 steps × \~6k tokens ≈ 1.1B tokens, \~\$0.6k with caching; \~3.5k escalate ≈ 0.8B tokens, \~\$1.5k. Total \~\$2.1k/day; \~30 runs at once, \~300 in a storm
 
@@ -155,9 +155,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** analyst verdicts are labels; a random sample of auto-closes goes back to analysts; a nightly cron in the triage workers replays recorded attacks from the object store; changes ship behind a shadow gate
 
-- **Labels and audits:** analyst verdicts are stored next to the agent's, with agreement per rule, tenant and model version. At auto-close the worker sends 2% at random, plus any whose entity gets a new signal within 7 days, to analysts blind; if a rule's miss rate passes 1% over 200 audits, its auto-close turns off
+- **Labels and audits:** analyst verdicts are stored next to the agent's, with agreement per rule, tenant and model version. A blind 2% of auto-closes (plus any whose entity gets a new signal within 7 days) goes to analysts, and a rule whose miss rate passes 1% over 200 audits loses auto-close
 - **Replayed scenarios:** \~300 recorded attacks, each mixed into a synthetic replay tenant's benign logs, replayed nightly at 10× speed through ingest, detection and the agent. Recall = scenarios that end in a case rated medium or higher
-- **Change gate and hard rule:** a new prompt or model runs in shadow on 5% of cases for a week and on all scenarios; it ships only if high-severity recall doesn't drop and agreement holds. High and critical rules are never auto-closed, whatever the score
+- **Change gate and hard rule:** a new prompt or model ships only after a week in shadow on 5% of cases and all scenarios with no drop in high-severity recall or agreement. High and critical rules are never auto-closed
 
 **Size:** \~11k auto-closes/day × 2% ≈ 220 audits at \~3 min ≈ 11 analyst-hours/day. Replay: \~900 agent runs ≈ \$150 per night. Shadow: 5% of 23k ≈ 1.2k runs ≈ \$100/day
 

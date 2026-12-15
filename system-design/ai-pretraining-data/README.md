@@ -52,6 +52,7 @@ Auth: internal; only the data team can write the manifests prefix
 - **stage output** (DD1): s3://lake/<stage>/<code_version>/<input_version>/part-<file_id>.parquet, written once
 - **minhash signature · drop list** (DD2): 112 values per doc; doc_ids removed, per dedup version
 - **recipe · manifest** (DD3): manifest_id = hash(recipe, parent versions, code versions, shards[] with counts + sha256)
+- **deny list · doc index** (DD3): takedown doc_ids, anti-joined by the next version; doc_id → shard per manifest, a Parquet output of each mix job, read by GET /lineage
 - **loader state** (DD4): run-level consumed_samples, saved in every model checkpoint
 
 ## Part 2 · Design, step by step

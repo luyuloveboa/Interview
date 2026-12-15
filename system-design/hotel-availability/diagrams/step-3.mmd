@@ -1,19 +1,17 @@
 flowchart LR
 U[Users] -- "search, hotel page" --> SN[Search nodes: whole availability index in RAM]
-U -- "hold, confirm" --> API[Hotel API: partner accepts before commit]
+U -- "hold, confirm" --> API[Hotel API: partner accepts before commit, ingest endpoint]
 API -- "lock nights in order, held += rooms" --> DB[(Postgres shards: by hotel_id, + as_of, reflected)]
 API -- "authorize, capture, void" --> PAY[Payment service]
-API -- "reserve or cancel, key booking_id" --> CM[Partner channel managers]
-CM -- "push counts, rates, as_of" --> ING[Partner ingest: newest as_of wins]
-ING -- "one txn: apply, mark sales reflected" --> DB
-SW[Hold sweeper: per shard, every 10 s] -- "expire, held -= rooms" --> DB
-RC[Reconciler: stuck bookings + partner resync] -- "fail, release, recapture" --> DB
+API -- "reserve, key booking_id" --> CM[Partner channel managers]
+CM -- "push counts, rates, as_of: newest as_of wins" --> API
+RC[Reconciler per shard, every 10 s: holds, stuck bookings, partner retries] -- "expire, fail, release, recapture" --> DB
 RC -- "void or capture, same key" --> PAY
-RC -- "full counts, reservation check" --> CM
+RC -- "retry reserve, cancel unknown, key booking_id" --> CM
 DB -- "CDC from WAL: full rows" --> K[Kafka: inventory + catalog changes, key hotel_id]
 K -- "every node reads all partitions" --> SN
 SN -- "snapshot + offsets every 15 min" --> OBJ[(Object store: index snapshots)]
 classDef new stroke:#f60,stroke-width:3px
-class API,DB,ING,RC new
+class API,DB,RC new
 classDef ext fill:#fff,stroke:#8c8c8c
 class U,PAY,CM ext

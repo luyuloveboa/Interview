@@ -1,7 +1,7 @@
 flowchart LR
 CU[Customer: chat, email, phone] -- "chat, email, SIP or WebRTC" --> CG[Channel gateway: VAD, barge-in, fixed fillers]
 CG -- "audio in and out" --> SP[Streaming ASR and TTS: GPU pools]
-SP -- "partial and final text" --> AG[Agent workers: router call, streamed tokens, account prefetched]
+SP -- "partial and final text" --> AG[Agent workers: streamed tokens, account prefetched]
 CG -- "chat, email" --> AG
 AG -- "first sentence onward" --> SP
 HC[Tenant help center: policy docs] -- "webhook or 15 min poll" --> DB[(Postgres: docs, actions, handoffs, labels)]

@@ -7,7 +7,6 @@ OWN[Source owners] -- "draft, promote, backfill" --> REG[Mapping registry: effec
 REG -- "validate on last-hour sample" --> ARC
 REG -- "bundle with effective ranges" --> NRM
 NRM -- "mapped, new-series rate cap; unmapped to quarantine namespace" --> TSDB[(TSDB: blocks + manifest, tombstones, quarantine namespace)]
-NRM -- "unmapped volume" --> REG
 REG -- "backfill job: family, range" --> BF[Backfill workers: own pool, start at R]
 BF -- "replay raw for the family" --> ARC
 BF -- "new blocks + tombstone, one commit" --> TSDB

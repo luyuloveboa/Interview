@@ -5,8 +5,8 @@ SC -- "match" --> HB[(Hash banks: known bad + confirmed removals)]
 PS -- "items" --> K[Content events: Kafka]
 K -- "score" --> CE[Classifier ensemble: per-policy models, LLM if uncertain]
 CE -- "scores" --> DE[Decision engine: thresholds per policy, region, surface]
-DE -- "actions, visibility" --> K
-K -- "actions, visibility" --> PS
+DE -- "actions, visibility, scores" --> K
+K -- "actions, visibility, scores" --> PS
 DE -- "tasks by expected harm" --> HR[Human review: routed, ordered by expected harm]
 HR -- "verdicts" --> DE
 DE -- "confirmed removal hashes" --> HB

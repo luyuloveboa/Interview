@@ -42,13 +42,13 @@ Below the line: ranking quality, loyalty programs, split payments, visa rules, f
 
 - **chat, message** (SQL DB): the conversation, plus a pinned trip brief (dates, travelers, budget, preferences) the model keeps up to date
 - **quote** (SQL DB): quote_id, chat_id, user_id, items (partner, offer id, fare rules, price each), total, currency, hash, expires_at, status (proposed / approved / expired / superseded)
-- **booking** (SQL DB): booking_id, quote_id (unique), state (queued / running / done / compensating / failed / needs_ops), traveler_ids, payment_method_id, lease_owner, lease_epoch, lease_expires_at, approved_total
-- **trip_item** (SQL DB): booked flight or hotel, partner confirmation code, fare rules, free-cancel deadline
+- **booking** (SQL DB): booking_id, quote_id (unique), state (queued / running / done / compensating / failed / needs_ops), traveler_ids, payment_method_id, lease_owner, lease_epoch, lease_expires_at (the approved total is quote.total, fixed once approved)
+- **trip_item** (SQL DB): booked flight or hotel, partner confirmation code, price_paid, fare rules, free-cancel deadline
 
 **Used by the deep dives**
 
-- **booking_step** (DD2, SQL DB): (booking_id, step_no) PK, kind (reprice / authorize / hold_flight / book_hotel / ticket / capture / void / cancel / refund), idempotency_key, status (started / succeeded / failed / unknown), provider_ref, response
-- **watch** (DD3, SQL DB): watch_id, trip_item_id, kind (price / schedule), next_check_at, last_price, state
+- **booking_step** (DD2, SQL DB): (booking_id, step_no) PK, kind (reprice / authorize / hold_flight / book_hotel / ticket / capture / void / cancel / release_hold / refund), idempotency_key, status (started / succeeded / failed / unknown), provider_ref, response
+- **watch** (DD3, SQL DB): watch_id, trip_item_id, kind (price / schedule), next_check_at, last_price, alerted_bucket, state
 - **trip_event** (DD3, SQL DB): partner event id (unique), trip_item_id, kind (schedule change / cancellation), payload, status
 
 ## Part 2 · Design, step by step
@@ -114,7 +114,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** a booking is a row plus ordered booking_step rows in our SQL database; workers lease bookings with SKIP LOCKED under a fenced lease (as in the Durable Answer Agent), write each step before and after its call, and on resume look the call up by idempotency key
 
 - **Order, price checked live:** reprice each item live (never the cache) → authorize the card (no charge yet) → hold the flight → book the refundable hotel → ticket the flight → capture the card last. Same or lower price → continue and capture the lower total; higher → stop, release and void what was done, supersede the quote, and the user approves the new total
-- **Key per step, written ahead:** idempotency_key = booking_id:step_no:kind, with no attempt number, so every retry sends the same key. Commit step started, call the provider with the key, then write the result. Every write checks lease_epoch, and a call's timeout ends before the 30 s lease does
+- **Key per step, written ahead:** idempotency_key = booking_id:step_no:kind, with no attempt number, so every retry sends the same key. Commit step started, call the provider with the key, then write the result. Every write checks lease_epoch and pushes lease_expires_at out another 30 s, so a 60 s booking keeps its lease step by step, and a call's timeout ends before the 30 s lease does
 - **Resume by lookup:** for a started step with no result, the new worker asks first: the payment provider replays a repeated key; partners are queried by our reference. Found → record it; definitely not found → retry with the same key; no lookup, or 3 timeouts → needs_ops, never a blind retry
 - **Compensate, then reconcile:** a 4xx (fare gone, card declined, room sold) runs the done steps' inverses newest first, each a step with its own key: void the ticket, cancel the hotel, release the flight hold, void the authorization; then the user is told and the planner offers a new quote. An hourly job in the same workers refunds any second capture and pages, voids orphan authorizations and releases holds older than 30 min whose booking failed (never in needs_ops)
 
@@ -124,7 +124,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a step table and leased workers, because \~4 bookings/s and one workflow type fit it. A workflow engine (Temporal, Step Functions) is better with many workflow types, long timers and signals; I'd switch once rebooking and group trips become many flows.
 
-**In the interview:** "A booking is a saga of step rows in our SQL database. The first step reprices live, never from the cache, and any increase stops before money moves so the user approves the new total. Then authorize, hold the flight, book the hotel, ticket, and capture last. Workers lease bookings with SKIP LOCKED and a fenced epoch. Each step's key is booking id, step and kind, so every retry reuses it. We write started, call the provider with that key, then write the result. If a worker dies mid-call, the next one looks the outcome up by key: found, record it; not found, retry with the same key; no answer goes to needs_ops, never a blind retry. A sold-out room runs the inverses newest first. I chose a step table over Temporal because one workflow at 4 a second fits it; with many flows I'd switch. Here I'd do the math: 100k bookings times 7 steps times 2 writes is 1.4M writes a day, about 55 a second at peak."
+**In the interview:** "A booking is a saga of step rows in our SQL database. The first step reprices live, never from the cache, and any increase stops before money moves so the user approves the new total. Then authorize, hold the flight, book the hotel, ticket, and capture last. Workers lease bookings with SKIP LOCKED and a fenced epoch, renewed each step. Each step's key is booking id, step and kind, so every retry reuses it. We write started, call the provider with that key, then write the result. If a worker dies mid-call, the next one looks the outcome up by key: found, record it; not found, retry it; no answer goes to needs_ops, never a blind retry. A sold-out room runs the inverses newest first. I chose a step table over Temporal because one workflow at 4 a second fits it; with many flows I'd switch. Here I'd do the math: 100k bookings times 7 steps times 2 writes is 1.4M writes a day, about 55 a second at peak."
 
 ### Step 3 · DD3 Follow-ups as scheduled rows, not a live agent
 
@@ -136,7 +136,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** watches and partner events are rows in the same SQL database; the same workers claim due rows and compare in code; only a worthwhile change wakes a planner turn
 
-- **Due rows, rule in code:** price is watched only where a drop can be taken (\~40% of items), schedule on every flight. A worker claims up to 100 due rows with SKIP LOCKED, re-prices through the search library and sets next_check_at = now + 6 h (+ jitter), hourly in the last 3 days. Worthwhile = new price + change fee < paid − max($20, 5%); one alert per watch per price bucket (unique key)
+- **Due rows, rule in code:** price is watched only where a drop can be taken (\~40% of items), schedule on every flight. A worker claims up to 100 due rows with SKIP LOCKED, re-prices through the search library and sets next_check_at = now + 6 h (+ jitter), hourly in the last 3 days. Worthwhile = new price + change fee < trip_item.price_paid − max($20, 5%); one alert per watch per price bucket (a conditional update sets watch.alerted_bucket only if the new bucket is lower)
 - **Schedule changes:** partner webhooks to the Booking API (signature checked) insert a trip event with a unique event id, which workers claim like due rows; partners without webhooks are polled daily. A change of > 60 min or a cancellation wakes the planner
 - **Act through the same gates:** the planner builds a change quote; the user approves it by tap in the signed-in app and the DD2 saga runs it with new keys. A flight uses the airline's exchange, one call. A hotel books the new rate first, then cancels the old, so the user is never left with nothing; if the old cancel fails, it is retried with its own key, then the booking goes to needs_ops, ops cancel or refund the old room, and the user is told
 

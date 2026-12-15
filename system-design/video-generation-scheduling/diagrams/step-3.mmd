@@ -9,7 +9,6 @@ DN -. "heartbeat, 15 s = lost" .-> SCH
 DN -- "latents + step + RNG state" --> S3
 DEC[Decode + check + MP4 encode: one worker] -- "SKIP LOCKED claim, advance" --> PG
 DEC -- "MP4" --> S3
-LT[Lowest tier: relaxed, batch, eval, research] -- "fill idle GPUs, preemptible" --> SCH
 classDef new stroke:#f60,stroke-width:3px
 class PG,S3,SCH,DN new
 classDef ext fill:#fff,stroke:#8c8c8c

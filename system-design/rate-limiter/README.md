@@ -42,7 +42,7 @@ Auth: clients send an API key or a user token; the IP comes from our load balanc
 
 **Core**
 
-- **rule**: rule_id PK, scope (client type: user / IP / API key; endpoint or all; tier), limit, window, burst, fail_mode (open / closed), overrides per client key (limit), version
+- **rule**: rule_id PK, scope (client type: user / IP / API key; endpoint or all; tier), limit, window, burst, fail_mode (open / closed), overrides per client key (limit)
 
 **Used by the deep dives**
 
@@ -132,10 +132,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** the limiter sits in front of every request; if Redis is down, the API must not go down with it
 
-**Changed:** each shard gets a replica with automatic failover; each rule has a failure mode
+**Changed:** each shard gets a replica with automatic failover; each rule has a failure mode; the L7 LB now always routes a client to a preferred gateway pair instead of spreading it over all gateways
 
 - Each primary has a replica in another zone; Redis Cluster promotes it in \~10–20 s. Async replication may lose a few seconds of counts, which is fine
-- The L7 LB hashes each request on its client key (API key, user ID from the token's sub claim so all devices share a pair, or IP) to a preferred pair of the \~100 gateways, spilling elsewhere only on overload
+- The L7 LB hashes each request on its client key (API key, user ID from the token's sub claim, read for routing only since the gateway still verifies the token, so all devices share a pair; or IP) to a preferred pair of the \~100 gateways, spilling elsewhere only on overload
 - Fail open (most rules): if Redis doesn't answer within \~5 ms, the gateway uses a local bucket running half of the rule (refill limit/2, capacity burst/2, at least 1 token) and counts it in a "limiter_fail_open" metric that alerts. A client stays at about its limit, ≤ 2× for tiny limits
 - Accepted: rules on other keys (an IP rule for logged-in users) also run at half per gateway, so one IP can reach its limit × the pairs its users hash to: ≤ 50× (50 pairs) for an office NAT, typically 1–5× at home
 - Fail closed (login, password reset, other sensitive endpoints): reject with 503, because brute force costs more than a short outage there

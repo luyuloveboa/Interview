@@ -52,7 +52,7 @@ Auth: OAuth tokens for riders and drivers; a driver's socket is authenticated wh
 **Used by the deep dives**
 
 - **cell** (DD1, Redis): cell:{H3 id} sorted set, driver_id → last-seen ts
-- **surge, airport queue** (DD3, Redis): surge:{cell} → multiplier (2 min TTL); airport:{id} sorted set, driver_id → entered_at
+- **surge** (DD3, Redis): surge:{cell} → multiplier (2 min TTL)
 - **ride_event, payment outbox** (DD4, Ride DB): (ride_id, seq) → from/to status, client_event_id; ride_id → amount, status, attempts
 
 ## Part 2 · Design, step by step
@@ -129,22 +129,20 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **In the interview:** "I offer one driver at a time, for 10 seconds, so drivers aren't spammed, and the database picks the winner. The offer is a conditional UPDATE on the driver row, only if they have no ride and no live offer; zero rows means try the next driver. Accept, in one transaction, sets the ride to accepted only if it's still matching, and sets the driver's current ride only if that driver's offer is for this ride and not expired: both rows mean confirmed, zero means 'offer expired'. Rider cancel is the same kind of update, so cancel and accept can't both win. If a Dispatch instance dies, another claims its rides when their 15-second lease expires. I'd offer two or three drivers at once if median time to accept passed 30 seconds. Here I'd do the math: 1k requests a second at peak, about two offers and one accept each, is 3k transactions a second plus 3k lease renewals, fine for Postgres."
 
-### Step 3 · DD3 Peaks: surge per cell, batches, airport queues
+### Step 3 · DD3 Peaks: surge per cell, batches
 
-![Step 3 · DD3 Peaks: surge per cell, batches, airport queues](diagrams/step-3.png)
+![Step 3 · DD3 Peaks: surge per cell, batches](diagrams/step-3.png)
 
 #### DD3 · Surge and hot areas
 
 **Problem:** when a concert ends or flights land, requests in a few cells jump 10× while drivers don't; prices must react, and greedy matching sends 20 riders after the same nearest driver
 
-**Changed:** Dispatch prices by cell and batches hot cells; Location service counts demand and keeps airport queues in the existing Redis
+**Changed:** Dispatch prices by cell and batches hot cells; Location service counts demand in the existing Redis
 
 - Dispatch has Location service INCR demand:{H3 res 7}:{minute} once per new request (not per nearby lookup); supply = sum of ZCOUNT (last 10 s) over the \~7 res-8 sets inside the res-7 cell (free drivers only, DD1)
 - Every 30 s a loop in Dispatch (one owner per city, a lease in Redis) sets surge:{cell} = demand/supply mapped to 1.0–3.0×, smoothed, TTL 2 min
 - The quote is a signed token (price, surge, expires_at 2 min): the rider pays what they saw, with no lookup
 - Hot cells (demand > supply): requests are held \~1 s (first offer still < 2 s) and matched as a batch by ETA, so each driver is offered once; DD2's conditional UPDATEs still guard
-- Airports: drivers inside the geofence join airport:{id} (ZADD NX entered_at), ZREM on leaving, accept or offline; pickups go to the first free head
-- Per-rider request limits; no driver within 19 cells → answer at once
 
 **Size:** a big city (\~1,000–1,300 km²) has \~200 res-7 cells (\~5 km² each) → \~200 cells / 30 s ≈ 7 surge writes/s and \~1,400 ZCOUNTs per 30 s; a stadium cell with 3k drivers is a 3k-entry set, easy for one shard
 
@@ -164,7 +162,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the ride row is the state machine; Ride DB is sharded by city with standbys; payment goes out through an outbox
 
-- requested → matching → accepted → arrived → in_trip → completed (or canceled / no_driver); each step is UPDATE … WHERE status = <expected>, plus a ride_event row in the same transaction
+- requested → matching → accepted → arrived → in_trip → completed (or canceled / no_driver); each step is UPDATE … WHERE status = <expected>, plus a ride_event row in the same transaction; completed or canceled also sets the driver's current_ride_id = NULL in that transaction, and Ride service has Location service mark drv:{id} free and clear rider_id, so the next GPS update re-adds the driver to their cell (DD1)
 - Phones send each step with a client_event_id; a retry returns the current state; an offline app queues and replays steps
 - The rider pays the quoted price; the end-trip GPS trace (\~300 points) re-prices only on a big route change
 - At request, Payments holds the quote. completed and a payment outbox row commit together; a loop in Ride service sends the charge with idempotency key ride_id until Payments confirms
@@ -176,4 +174,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose conditional updates plus an outbox in Postgres because \~12k writes/s fit, steps must commit with the driver row, and the outbox makes the charge happen once. A workflow engine (Temporal) is better when trips gain many long steps (tolls, splits, disputes); I'd switch then.
 
-**In the interview:** "The ride row is the state machine: requested, matching, accepted, arrived, in trip, completed. Each step is an UPDATE conditioned on the expected status, plus a ride_event row in the same transaction. Phones send each step with a client_event_id, so a retry returns the current state. Completion and a payment outbox row commit together, and a loop charges with ride_id as the idempotency key until Payments confirms, so it's charged once even if Payments is down. Ride DB is sharded by city, and a driver moves cities only when free, so steps never cross shards. A dead primary fails over to its sync standby in about 30 seconds, losing no committed step. I chose this over a workflow engine like Temporal because 12k writes a second fit and each step commits with the driver row; I'd switch when trips gain tolls, splits or disputes. Here I'd do the math: 1k rides a second at about 6 steps, plus offers and leases, is about 12k writes a second."
+**In the interview:** "The ride row is the state machine: requested, matching, accepted, arrived, in trip, completed. Each step is an UPDATE conditioned on the expected status, plus a ride_event row in the same transaction; completion or cancel also clears the driver's current ride, and Location service marks them free so they rejoin their cell. Phones send each step with a client_event_id, so a retry returns the current state. Completion and a payment outbox row commit together, and a loop charges with ride_id as the idempotency key until Payments confirms. Ride DB is sharded by city, so steps never cross shards. A dead primary fails over to its sync standby in about 30 seconds. I chose this over Temporal because 12k writes a second fit and each step commits with the driver row; I'd switch when trips gain tolls, splits or disputes. Here I'd do the math: 1k rides a second at about 6 steps, plus offers and leases, is about 12k writes a second."

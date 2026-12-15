@@ -50,7 +50,7 @@ Auth: internal SSO; starting a rollout needs a second approver
 - **model_version**: version_id PK, model, weights_uri, manifest (shards: path, size, sha256), serving_config (engine image, TP degree, max context), eval_report_id, status (registered / staged / serving / retired)
 - **rollout**: rollout_id PK, model, from_version, to_version, plan (steps, region order, gates), current step, state (running / paused / rolled_back / done), lease_until
 - **traffic_split**: (model, region) → {version: weight in basis points}, config_version (read by routers)
-- **replica**: node_id PK, region, model, version, state (pulling / loading / warming / ready / draining)
+- **replica**: node_id PK, region, model, version, state (pulling / loading / warming / ready / draining), staged_version (the next version, fully verified on NVMe, DD1)
 
 The DD1 fan-out plan is computed per rollout and region, and each DD4 canary verdict is a log record, so neither is a core table.
 
@@ -96,7 +96,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - At registration the weights are split into \~2 GB shards (1 TB ≈ 500) with a sha256 manifest and copied once to a bucket in each region, before any rollout
 - Per region the controller writes a fan-out plan: \~32 seed nodes read the regional bucket with parallel range GETs; every other node gets a parent (binary trees under the seeds)
 - A node's agent pulls shard by shard from its parent's NVMe over HTTP, starting as soon as the parent has a shard, so the tree is pipelined
-- Each shard is checked against the manifest before it counts; a node is "staged" only when all shards verify, and only staged versions load
+- Each shard is checked against the manifest before it counts; the agent sets the replica's staged_version only when all shards verify, and a node loads a new version only once it is its staged_version (a rollback reloads the old version, already verified and still on NVMe)
 - Pulls run while the node still serves the old version; peer upload is capped at \~8 GB/s per node so serving traffic keeps priority; NVMe keeps both versions, so rollback needs no download
 
 **Size:** a regional bucket serves \~160 GB/s. Per region 500 TB, only \~32 TB from the bucket (\~5 GB/s per seed); a parent's \~8 GB/s upload gives each of its 2 children \~4 GB/s, so 1 TB ≈ 250 s at \~4 GB/s, plus \~4 tree levels × \~0.5 s per shard of pipeline latency ≈ \~4.2 min total; all 500 nodes straight from the bucket ≈ 500 TB / 160 GB/s ≈ 52 min

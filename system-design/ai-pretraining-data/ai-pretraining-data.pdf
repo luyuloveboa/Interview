@@ -516,7 +516,7 @@ endobj
 endobj
 34 0 obj
 <<
-/Author () /CreationDate (D:20261215054633+00'00') /Creator (\(unspecified\)) /Keywords () /ModDate (D:20261215054633+00'00') /Producer (ReportLab PDF Library - \(opensource\)) 
+/Author () /CreationDate (D:20261215063059+00'00') /Creator (\(unspecified\)) /Keywords () /ModDate (D:20261215063059+00'00') /Producer (ReportLab PDF Library - \(opensource\)) 
   /Subject (\(unspecified\)) /Title (LLM Pretraining Data Pipeline \267 system design, step by step) /Trapped /False
 >>
 endobj
@@ -535,10 +535,10 @@ Gb!#]D/\/g')p`p0jbFR>SUD+jO\5:OI(,L5dJHg?5sI@KgAA=bsiIKOg="1Ck)<k8]`W"U?9DqdK#OY
 endobj
 37 0 obj
 <<
-/Filter [ /ASCII85Decode /FlateDecode ] /Length 569
+/Filter [ /ASCII85Decode /FlateDecode ] /Length 737
 >>
 stream
-Gat$sbAQ&g&A7ljk30/^,O/tXkTt1gEWI!'d6PN?>DoUOW>'4$J)@)5#Hj0n#R"h[eT,hFFsR3=jS1?3i3C)8Z\/`ar.'_pN+.dE@eP-qP$#jXKh0W7>K.Y(rrKa$nKiJ#8YSad8WGJ;!T.`3/c6G.'o<1>`7!\jfBY*B=E7GVUWj9!jV0VaVa_WB2@(R_e)7/n7>'Hb"o-I)qe:pt6*GHbn.*E5'H]HVY>"LR,>+)oYt/"2B<V*L#XprI@[4d.1A%)i$tYUa*7+3RELF*pbdT@N`^\bF$;8*`8N@[]#0=]'`',_"+"m6XVGe44<i$dq*@AC9bHRP@<q5nO'C=T22ft\sAS6aG9@^L;[=(CEH__-N5o]<CHU?Ie^9"4&=5R`Pritb>X=1WHom[G&g&o9b@sccQj"o_CjL\:?+e7]%H=_\H;NXTa^5pF[871uV8X8tugeq_6EIb(ra1?$lPu]uI>(O_+:\]ldca+a@d&$L.=DR*+oZ*(OW`c"E[VU>+E1Q+h>C_@b4m_l[>i!\31<S>=aH_L?5$QT%4&3iHb)M(mN=D9R"WVOIhu~>endstream
+GauHH9i'M/&A@7.]OPWmiq6s4WYZB'$^I[O@jJG66bHg1c$GS8J)=Bj5r><8m@ghMM8uqYDr,iL7)5-/IZ"E?b]3/Q6AESM+_)*/^W'8;H('O7Q82)VOu18B0uo"J"1t/o+aN:87$5QR"i<e5I(&!OiPtqt8:8<Kb^I7jp%<Oa=E7GVUWj]MjV2TS8$t7.<=h^nqqb2&P'Xf"1[n+o]DWS%JkiESi>M1kj<$M&*t7]G,>+)oYt0-fcG%.3,8?%J(N10">D=2_OJ,@r"inN,rcXn(HC1jGQ48Ikb,\k>V:g,:Jh2`@)=efD**IWdj2KW+8XYX8*:'LKR6><@]5bZm/YGg0cbnt/a3u889pa%:FnQ,:4]9u$N'DKdbC0Y,S3DF9RF0G=k:2(WB88(l?FT(gU!aI0cr\AUkfBJq7c./5\,gK3IG0cM]5cY]_`^O*'cR%0L\>Ti95<\hm>>c@[:;pkM?KN/6'bGX&h1-d,g8Jg;7EQ914#i<rJCR,o5?SM]V[:2-sG)<)CfZPeT<[R'#!#)#24U"gHD"6oOSaPNucF(IdunV=^cP#lh<KRhE=-j0fFg#A:-YT)"=i(%cQWTjVtDS]24)I7"5I'7FJZT]CJu@L0H.0g@^(eG?%i\9!-ZF2$0-;L@Bm+aBF\]lGE/'X0hJ$Fu*9rl59qGMqY(Tf31)k$lf\*+P=6B2l3q&N3]nJEM]A"cPDel%dLPr\H.dOT`L@L-.5h\~>endstream
 endobj
 38 0 obj
 <<
@@ -650,20 +650,20 @@ xref
 0000603449 00000 n 
 0000603587 00000 n 
 0000606328 00000 n 
-0000606988 00000 n 
-0000607440 00000 n 
-0000608863 00000 n 
-0000609345 00000 n 
-0000611586 00000 n 
-0000612063 00000 n 
-0000614370 00000 n 
-0000614838 00000 n 
-0000617265 00000 n 
-0000617731 00000 n 
+0000607156 00000 n 
+0000607608 00000 n 
+0000609031 00000 n 
+0000609513 00000 n 
+0000611754 00000 n 
+0000612231 00000 n 
+0000614538 00000 n 
+0000615006 00000 n 
+0000617433 00000 n 
+0000617899 00000 n 
 trailer
 <<
 /ID 
-[<d3e2b3d1d716cf6549ca136f91c5aa4a><d3e2b3d1d716cf6549ca136f91c5aa4a>]
+[<e024efed38f7d68e2d6b4b3ea0313dee><e024efed38f7d68e2d6b4b3ea0313dee>]
 % ReportLab generated PDF document -- digest (opensource)
 
 /Info 34 0 R
@@ -671,5 +671,5 @@ trailer
 /Size 48
 >>
 startxref
-620039
+620207
 %%EOF

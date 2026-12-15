@@ -1,18 +1,17 @@
 flowchart LR
-CL[Client app: background preload, jitter, rate cap] -- "POST /orders + idempotency key" --> API[API servers: preload, switch, rollout, throttle]
+CL[Client app: background preload, jitter] -- "POST /orders + idempotency key" --> API[API servers: preload, patch switch, reconciler job]
 CL -- "manifest; depot key at unlock" --> API
 API -- "charge, keyed by order_id" --> PSP[Payment provider]
 PSP -- "webhook: paid" --> API
 API -- "paid: fulfil + grant, one txn" --> PG[(Postgres by user shard: orders, entitlements, builds)]
-REC[Reconciler: every minute] -- "orders stuck in created" --> PSP
-REC -- "grant or close" --> PG
-DEV[Developer build upload] --> BLD[Build pipeline: chunk, compress, encrypt]
+API -- "reconciler job, every minute: orders stuck in created" --> PSP
+DEV[Developer build upload] --> BLD[Build pipeline: chunk, compress, encrypt, warm CDN]
 BLD -- "new chunks by hash" --> S3[(Object store: encrypted chunks)]
 BLD -- "manifest" --> PG
 CL -- "preload chunks days before release" --> CDN[CDNs + ISP caches: origin shield]
 CDN -- "miss: one origin read" --> S3
-CRON[Warming cron: before preload opens] -- "push build chunks" --> CDN
+BLD -- "warm build chunks before preload" --> CDN
 classDef new stroke:#f60,stroke-width:3px
-class CL,API,CRON new
+class CL,API,BLD new
 classDef ext fill:#fff,stroke:#8c8c8c
 class CL,PSP,DEV,CDN ext

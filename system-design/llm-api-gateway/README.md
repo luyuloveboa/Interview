@@ -43,8 +43,8 @@ Auth: API key (only its hash is stored); the usage API uses the console login
 **Core**
 
 - **api_key**: key_hash PK, org_id, project_id, status (active / revoked), limits {rpm, tpm, monthly_budget}
-- **usage_event** (`started`, `usage`): (request_id, type, attempt) key, key_hash, org_id, model, prompt_tokens, output_tokens, cost
-- **usage_rollup**: (org_id, key_hash, model, minute) → tokens, cost, requests
+- **usage_event** (`started`, `usage`): (request_id, type, attempt) key, key_hash, org_id, model, backend, prompt_tokens, output_tokens, cost, ts (request start, gives the rollup minute), inserted_at
+- **usage_rollup**: (org_id, key_hash, model, minute) → tokens, cost, requests (rebuilt from deduped `usage` rows, DD3)
 
 **Used by the deep dives**
 
@@ -137,16 +137,16 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Before calling the backend, the Gateway appends a `started` event (request_id, key, backend) to a local fsynced spool, produced to Kafka async (acks=all). At stream end (or disconnect/cancel), a `usage` event carries the backend's token counts
 - A Kafka engine table + materialized view feed a ReplacingMergeTree keyed by (request_id, type, attempt), so replays collapse; invoices read `usage` rows with FINAL, never `started`. A failover retry is a new attempt; only the serving attempt emits `usage`
-- A materialized view keeps per-(org, key, model, minute) rollups for dashboards (\~1 min behind); a scheduled job pushes month-to-date spend to Redis every \~30 s (DD2)
+- Rollups are not a materialized view, because a view sums each insert before the merge drops replayed duplicates. Every \~30 s a scheduled job finds the minutes (by ts) touched by rows inserted since its last run, with \~1 min of overlap so a slow insert is not missed (inserted_at, so late spool replays and reconciliation writes count; recomputing a minute twice is harmless), recomputes those minutes' per-(org, key, model) rollups from `usage` rows with FINAL into a ReplacingMergeTree keyed by (org, key, model, minute), and pushes month-to-date spend (sum of the month's rollups, read with FINAL) to Redis (DD2). Dashboards run \~1 min behind
 - Daily reconciliation by request_id (sent to providers as metadata) against our model servers' logs and providers' usage exports: a `started` with no `usage` (Gateway crashed mid-stream) gets its usage event written from the backend record; only cases with no backend record, or backend records with no `started`, are flagged, never guessed
 
 **Size:** 50k req/s × 2 events × \~200 B ≈ 20 MB/s into Kafka
 
 **When things fail:** Kafka unavailable → events stay in Gateway spools; billing catches up, requests are unaffected
 
-**Trade-off:** I chose ClickHouse consuming Kafka directly because ReplacingMergeTree dedupes by request_id and a materialized view does the rollups, so there's no stream job to run. Flink is better for second-level spend alerts or joins across streams; I'd switch if budgets had to stop keys within seconds or rollups outgrew SQL.
+**Trade-off:** I chose ClickHouse consuming Kafka directly because ReplacingMergeTree dedupes by request_id and a scheduled SQL job rebuilds rollups from the deduped rows, so there's no stream job to run. Flink is better for second-level spend alerts or joins across streams; I'd switch if budgets had to stop keys within seconds or rollups outgrew SQL.
 
-**In the interview:** "Before calling the backend, the Gateway writes a started event to a local fsynced spool, produced to Kafka, and at stream end a usage event with the backend's token counts. ClickHouse consumes Kafka directly into a ReplacingMergeTree keyed by request id, type and attempt, so replays collapse, and invoices read only usage rows. A failover retry is a new attempt and only the serving attempt emits usage, so nothing bills twice. If Kafka is down, events wait in the spools. If a Gateway crashes mid-stream, a daily reconciliation by request id against our server logs and provider exports writes the missing usage from the backend record, and flags anything it can't match, never guesses. I chose ClickHouse with materialized views over Flink because there's no stream job to run; I'd switch if budgets had to stop keys within seconds. Here I'd do the math: 50k requests a second times 2 events at about 200 bytes is 20 MB a second into Kafka."
+**In the interview:** "Before calling the backend, the Gateway writes a started event to a local fsynced spool, produced to Kafka, and at stream end a usage event with the backend's token counts. ClickHouse consumes Kafka into a ReplacingMergeTree keyed by request id, type and attempt, so replays collapse; invoices read only usage rows. A failover retry is a new attempt and only the serving attempt emits usage. If Kafka is down, events wait in the spools. If a Gateway crashes mid-stream, daily reconciliation against our server logs and provider exports writes the missing usage and flags the rest. Rollups and month-to-date spend come from a job that every 30 seconds recomputes recently touched minutes from deduped rows, so a replay never double-counts. I chose ClickHouse plus that job over Flink because there's no stream job to run; I'd switch if budgets had to stop keys within seconds. Here I'd do the math: 50k requests a second times 2 events at about 200 bytes is 20 MB a second into Kafka."
 
 ### Step 4 · DD4 Routing and failover across backends
 
@@ -162,10 +162,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Per backend, the Gateway tracks error rate, time to first token and open streams; over a threshold → circuit open \~30 s, traffic shifts to the next backend
 - Retries only before the first token is sent: after that the stream ends with an error event and the client decides
 - Concurrency caps protect our GPU pools: every \~2 s each Gateway reports its open streams per backend to the Rate limit store (hash, TTL \~10 s), reads the total and sets share = own + (cap − total) ÷ Gateways, min 1 (cap 10,000, 300 Gateways → \~33 each). Full → next allowed backend, else 429 (overloaded), never queueing. Redis down → keep the last shares
-- Route config rejects caps under \~10 per Gateway (\~3,000): min 1 could admit \~300 streams against a cap of 20
 
 **When things fail:** all allowed backends for a model down → fast 503 with Retry-After; other models are unaffected
 
-**Trade-off:** I chose per-Gateway shares because admission is a local counter, and seconds of imbalance are harmless at caps of thousands. A Redis semaphore with leases (renewed \~10 s, expiring \~30 s; on Redis loss a local max(1, cap ÷ Gateways), else 429) is exact and better for small caps; I'd switch if we had to serve pools capped under \~3,000.
+**Trade-off:** I chose per-Gateway shares because admission is a local counter, and seconds of imbalance are harmless at caps of thousands. A Redis semaphore with leases (renewed \~10 s, expiring \~30 s; on Redis loss a local max(1, cap ÷ Gateways), else 429) is exact and better for small caps: under \~10 per Gateway (\~3,000) min 1 could admit \~300 streams against a cap of 20, so route config refuses such caps, and I'd switch if we had to serve them.
 
 **In the interview:** "Each model alias maps to ordered backends, our GPU pools and a provider's API. Failover only picks backends the org allows. Per backend each Gateway tracks error rate, time to first token and open streams; past a threshold its circuit opens for 30 seconds and traffic shifts on. I retry only before the first token; after that the stream ends with an error and the client decides. To protect GPU pools, every 2 seconds each Gateway reports its open streams to Redis and takes a share of the cap; when full it moves on, else 429, never queues. If Redis is down, it keeps its last shares. I chose local shares over a Redis semaphore with leases because admission is a local counter; the semaphore is better for small caps. Here I'd do the math: a cap of 10,000 over 300 Gateways is about 33 each, and caps under about 3,000 are rejected, since a minimum of 1 each could admit 300 against a cap of 20."

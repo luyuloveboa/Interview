@@ -46,12 +46,13 @@ Auth: tenant API keys; files and batches belong to one tenant
 
 **Core**
 
-- **batch**: batch_id, tenant_id, input file, model, deadline (created_at + 24 h), status, counts (pending, succeeded, failed, expired, cancelled), output and error file ids
-- **request**: (batch_id, custom_id) → shard, status (pending → running (epoch) → succeeded / failed / expired / cancelled), attempts, result chunk, tokens billed
+- **batch**: batch_id, tenant_id, input file, model, deadline (created_at + 24 h), status, request total, counts (pending, succeeded, failed, expired, cancelled; while in progress GET sums the shards' succeeded / failed counters and pending = total minus both; the finalizer writes the final counts), output and error file ids
+- **request**: (batch_id, custom_id) → shard, status (pending → succeeded / failed / expired / cancelled; the in-flight state is the shard's lease), attempts, result chunk, tokens billed
 
 **Used by the deep dives**
 
 - **shard** (DD1): PK batch_id, SK shard_id; LSI (batch_id, status); claim index GSI (status, deadline), so workers claim earliest deadline first (DD1, DD3); up to \~1k requests of one batch, the unit a worker leases; status (open / leased / done / cancelled / expired), deadline, lease (worker, epoch, expires_at), result chunks written, succeeded / failed counters
+- **tenant counter** (DD3): tenant_id → leased shards, changed in the claim and close transactions
 - **ledger entry** (DD4): (batch_id, custom_id) → tokens charged, written once
 
 ## Part 2 · Design, step by step
@@ -134,7 +135,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Order: the claim Query returns open shards sorted by deadline (with equal 24 h windows, oldest batch first); a worker picks at random among the first \~20 to avoid racing; a per-tenant leased-shard counter, checked and incremented in the claim transaction, keeps one huge batch from taking every worker; closing a leased shard decrements it in the same transaction (condition: prior status = leased; open shards closed by cancel/expiry don't touch it), and taking over an expired lease keeps its slot (no increment), so a dead worker never leaks one
 - Backlog due: a metric of estimated tokens due in the next \~6 h (deadline minus a \~30 min finalization margin) vs recent batch throughput; when it projects a miss, an autoscale rule adds reserved batch replicas and an alert pages
 - Prefix grouping: requests sharing a long prefix are in the same shard; workers route by prefix hash to one replica, so its KV cache is computed once and reused
-- Expiry: at 24 h unfinished requests become expired, not charged (DD4)
+- Expiry: the \~5 min sweep (DD4) finds batches past their 24 h deadline and runs the expiry path: unfinished requests become expired, not charged
 
 **When things fail:** the fleet is short for hours → the alert fires and replicas are added; if still short, the oldest deadlines are met first and the rest expire uncharged
 
@@ -154,12 +155,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Exactly once: a request becomes succeeded only in the transaction that checks the shard lease and writes its ledger entry, so it is charged once; failed, expired and cancelled requests are not charged
 - Output: the finalizer streams the request rows, reads each line from its chunk, and writes results.jsonl and errors.jsonl by S3 multipart upload (seconds for 50k); partial results are built the same way
-- Completion: after a shard closes (done, cancelled or expired), the worker queries its batch's shards (same partition key batch_id) via the (batch_id, status) LSI, strongly consistent; if no shard is open or leased, it moves the batch to finalizing with a conditional write, so the finalizer runs once. A sweep over in_progress batches every \~5 min covers a crash in between
-- Cancel and expiry: bump each shard's epoch (late commits fail), close the shards, mark pending and running rows cancelled or expired (uncharged), then finalize as usual
+- Completion: after a shard closes (done, cancelled or expired), the worker queries its batch's shards (same partition key batch_id) via the (batch_id, status) LSI, strongly consistent; if no shard is open or leased, it moves the batch to finalizing with a conditional write, so the finalizer runs once. A sweep over in_progress batches every \~5 min covers a crash in between and starts expiry for batches past their deadline
+- Cancel and expiry: bump each shard's epoch (late commits fail), close the shards, mark pending rows cancelled or expired (uncharged), then finalize as usual
 - Retention: files, chunks and request rows 30 days; ledger rolled up per batch and exported for finance
 
 **When things fail:** finalization fails → it is retried from the chunks; nothing is recomputed
 
 **Trade-off:** I chose a consistent query of the shard index over an unfinished-shard counter: no extra state to keep in sync, and it runs once per shard (\~100k/day). A counter decremented in the commit transaction is better for batches with tens of thousands of shards; I'd switch if completion queries became costly.
 
-**In the interview:** "A request becomes succeeded only in the transaction that checks the shard lease and writes its ledger entry, so it's charged exactly once; failed, expired and cancelled requests aren't charged. When a shard closes, the worker does a strongly consistent query of its batch's shards; if none is open or leased, a conditional write moves the batch to finalizing, so the finalizer runs once, and a 5 minute sweep covers a crash in between. The finalizer reads each line from its S3 chunk and writes the results and errors files by multipart upload; if it fails, it retries from the chunks with nothing recomputed. Cancel and expiry bump each shard's epoch so late commits fail. I chose the consistent query over an unfinished-shard counter because there's no extra state to keep in sync; I'd switch for batches with tens of thousands of shards. Here I'd do the math: about 100k shards a day means about 100k completion queries a day, about one a second."
+**In the interview:** "A request becomes succeeded only in the transaction that checks the shard lease and writes its ledger entry, so it's charged exactly once; failed, expired and cancelled requests aren't charged. When a shard closes, the worker does a strongly consistent query of its batch's shards; if none is open or leased, a conditional write moves the batch to finalizing, so the finalizer runs once, and a 5 minute sweep covers a crash and expires batches at 24 hours. The finalizer reads each line from its S3 chunk and writes the results and errors files by multipart upload; if it fails, it retries from the chunks with nothing recomputed. Cancel and expiry bump each shard's epoch so late commits fail. I chose the consistent query over an unfinished-shard counter because there's no extra state to keep in sync; I'd switch for batches with tens of thousands of shards. Here I'd do the math: about 100k shards a day means about 100k completion queries a day, about one a second."

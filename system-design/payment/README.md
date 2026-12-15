@@ -37,10 +37,11 @@ Keys: the merchant's server uses the secret key (sk_: full access, never in the 
 
 ### Entities
 
-- **payment_intent**: intent_id PK, merchant_id FK, amount, currency, status, attempt_id, version, created_at
+- **payment_intent**: intent_id PK, merchant_id FK, amount, currency, status, client_secret_hash (confirm checks the browser's client_secret against it), attempt_id, version, created_at
 - **payment_attempt**: attempt_id PK (= PSP idempotency key and merchant reference), intent_id FK, pm_id FK, psp, psp_ref, status, version
 - **idempotency_record**: (merchant_id, key) PK, request_hash, state, attempt_id, response (+ lease_id, see DD1)
 - **payment_method** (vault): pm_id PK, merchant_id FK, intent_id FK, encrypted PAN
+- **webhook_endpoint**: endpoint_id PK, merchant_id FK, url, signing_secret (encrypted); the merchant registers it in the dashboard (endpoint API below the line)
 
 Ledger entries (DD1) and webhook_delivery rows (DD3) are internal and live in those deep dives.
 
@@ -146,7 +147,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 - Timeouts: each PSP call has a 20 s timeout and a circuit breaker. A timeout returns no psp_ref, so attempt_id goes as both the PSP idempotency key and the merchant reference. Within 15 min the worker resends the identical request through the proxy with the same key (CVC still kept): the PSP returns the original result or charges once. After 15 min the CVC is gone: status lookups only, straight to the PSP over mTLS (no card data)
 - Still unclear → the attempt stays `unknown` and blocks new attempts (the merchant sees `processing`). It closes when the PSP confirms it never got the request, or reconciliation finds the result; a late authorization on a closed attempt is voided automatically, with an alert. A sweep every 5 min picks up attempts stuck in pending / unknown
 - 3DS: the PSP returns a challenge; attempt and intent become `requires_action` and confirm returns next_action with a redirect_url. PSP webhooks (3DS results, late authorizations) are verified by signature, deduped by PSP event_id and applied only if newer than the attempt's version. After 15 min the worker asks the PSP to cancel and marks the attempt failed only once the PSP confirms; if the PSP says it was authorized, take the success
-- Merchant webhooks: a state change writes a webhook_delivery row in the same transaction (outbox). The worker claims due rows with SELECT … FOR UPDATE SKIP LOCKED, pushes next_attempt_at forward, then sends with an HMAC-SHA256 signature + timestamp; backoff up to 3 days. Events carry event_id, created_at and version (at least once, may reorder); private IPs are blocked (SSRF)
+- Merchant webhooks: a state change writes a webhook_delivery row in the same transaction (outbox). The worker claims due rows with SELECT … FOR UPDATE SKIP LOCKED, pushes next_attempt_at forward, then sends to the endpoint's url with an HMAC-SHA256 signature (its signing_secret) + timestamp; backoff up to 3 days. Events carry event_id, created_at and version (at least once, may reorder); private IPs are blocked (SSRF)
 
 **Why jobs in the DB, not a queue:** the job row commits with the state change, so no event is lost and there is no relay to run
 

@@ -112,7 +112,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** \~1.4k replicas: random placement overloads some while others idle, and a chat's growing prompt is prefilled again on a different replica every turn
 
-**Added:** Router per model; replicas report load; prefix caching on replicas
+**Added:** Router per model, which replaces Step 0's Inference service and takes over its input check and output guard (it holds each stream's released tokens and streams them to the gateway); replicas report load; prefix caching on replicas
 
 - Prefix caching: a replica keeps recent prompts' KV blocks keyed by a hash chain of 16-token blocks (salted by tenant); a request starting with the same blocks skips their prefill
 - Prefill is \~80% of a 2k-in / 500-out request's compute and sets first-token time; a chat's next turn re-sends the whole conversation
