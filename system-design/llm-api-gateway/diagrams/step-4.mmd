@@ -7,6 +7,7 @@ GW -- "usage" --> KF[Kafka: usage events]
 KF -- "consume" --> UD[(Usage DB: ClickHouse, Kafka engine · dedupe, minute + day rollups)]
 UD -- "month-to-date · 30 s job" --> RL
 classDef new stroke:#f60,stroke-width:3px
+linkStyle 1,2 stroke:#f60,stroke-width:3px
 class GW,MB new
 classDef ext fill:#fff,stroke:#8c8c8c
 class DA,MB ext

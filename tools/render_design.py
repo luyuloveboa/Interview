@@ -102,6 +102,7 @@ NODE_RE = re.compile(r'^\s*([A-Za-z0-9_]+)\s*(\[\((.*)\)\]|\[(.*)\])?\s*(:::\s*(
 
 def parse_mermaid(src):
     nodes, order, edges, classes = {}, [], [], {}
+    marked = set()
 
     def node(tok):
         m = NODE_RE.match(tok)
@@ -127,6 +128,12 @@ def parse_mermaid(src):
         if not line or line.startswith("%%") or line.startswith("flowchart") or line.startswith("graph"):
             continue
         if line.startswith("classDef"):
+            continue
+        if line.startswith("linkStyle "):  # linkStyle 1,2 stroke:#f60 -> mark those edges changed
+            _, ids, _style = (line.split(None, 2) + [""])[:3]
+            for i in ids.split(","):
+                if i.strip().isdigit():
+                    marked.add(int(i))
             continue
         if line.startswith("class "):
             _, ids, cls = line.split(None, 2)
@@ -159,6 +166,9 @@ def parse_mermaid(src):
             edges.append({"a": prev, "b": cur, "label": label.strip(), "both": both,
                           "dashed": op.startswith("-."), "plain": op == "---"})
             prev = cur
+    for i in marked:
+        if i < len(edges):
+            edges[i]["marked"] = True
     return nodes, order, edges, classes
 
 
@@ -226,6 +236,7 @@ def to_dot(nodes, order, edges, classes, prev_edges):
         key = (e["a"], e["b"])
         new = prev_edges is not None and key not in prev_edges and (
             "new" in classes.get(e["a"], set()) or "new" in classes.get(e["b"], set()))
+        new = new or e.get("marked", False)
         attrs = []
         if e["label"]:
             attrs.append('label=< %s >' % "<BR/>".join(_html(x) for x in _wrap(e["label"], 30)))
