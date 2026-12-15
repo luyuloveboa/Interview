@@ -1,0 +1,11 @@
+flowchart LR
+AR[Assistant runtime: model calls web_search] -- "search / open · passages" --> ST[Search tool service: chunk · rank, pack to budget]
+ST -- "query · top 10" --> SP[Search provider: API or own index]
+ST -- "GET text" --> PC[(Page cache: Redis · by URL, TTL by type)]
+ST -- "misses · text" --> FE[Fetchers: main-content text, PDF → text]
+FE -- "write text" --> PC
+FE -- "GET" --> WS[Websites: pages · robots.txt]
+classDef new stroke:#f60,stroke-width:3px
+class ST,FE new
+classDef ext fill:#fff,stroke:#8c8c8c
+class AR,SP,WS ext

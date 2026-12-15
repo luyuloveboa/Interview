@@ -1,7 +1,7 @@
 flowchart LR
 CL[Clients: cursor per conversation, sync on connect · on push] -- "WebSocket" --> GW[WebSocket gateway: ~200k sockets each, registers routes]
 GW -- "register route" --> RD[(Redis: routes · heads, member lists)]
-GW -- "send · deliver" --> CH[Chat service: batch per gateway, coalesced receipts, big groups push mentions]
+GW -- "send · deliver" --> CH[Chat service: batch per gateway, coalesced receipts, big groups notify on mentions]
 CH -- "routes · heads" --> RD
 CH -- "conditional write · sync" --> MS[(Message store: messages · heads, member cursors)]
 CH -- "offline · collapse id" --> AP[APNs / FCM]

@@ -87,7 +87,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** read the event log, not webhooks; record each event once, plan each run with its jobs in one transaction, move the DAG with attempt checks
 
 - **Record:** the code host already logs every ref update and pull request event durably (kept 7 days). The trigger service inserts each event with event_id as primary key (ON CONFLICT DO NOTHING), then commits its offset, so a redelivery is a no-op
-- **Plan:** it reads the YAML at the event's sha and, in one transaction, inserts each run under unique (repo_id, event_id, workflow_path, received_day) with all its jobs (queued if they have no needs, else blocked) and marks the event planned; received_day, set once when the event is recorded and copied to its runs and jobs, is their partition key. A crash before commit replans the same immutable sha
+- **Plan:** it reads the YAML at the event's sha and, in one transaction, inserts each run under unique (repo_id, event_id, workflow_path) with all its jobs (queued if they have no needs, else blocked) and marks the event planned. A crash before commit replans the same immutable sha
 - **Move the DAG:** a host reports done with (job_id, attempt). Under a lock on the run row, the job changes only if still assigned or running with that attempt (else a stale report, ignored); each dependent's needs_remaining drops by 1 and at 0 it is queued (skipped if a need failed), so no dependent is missed
 - **Report:** when all jobs are terminal, the same transaction sets the run's conclusion and writes an outbox row, posted as the commit status
 

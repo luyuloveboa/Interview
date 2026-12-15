@@ -46,7 +46,7 @@ Auth: API key → tenant_id; every collection belongs to one tenant
 **Core**
 
 - **tenant** (Metadata DB, Postgres): tenant_id PK, api_key hash, quotas (queries/s, writes/s, vectors)
-- **collection** (Metadata DB): collection_id PK, tenant_id, dims, metric, indexed metadata fields, nprobe, rerank_depth (DD1)
+- **collection** (Metadata DB): collection_id PK, tenant_id, dims, metric, indexed metadata fields, nprobe, rerank_depth, recall_checked_at (DD1)
 - **vector** (inside segments): (collection_id, id) key, id unique per collection, values (768–1536 floats), metadata (indexed fields as columns), seq (log offset)
 
 **Used by the deep dives**
@@ -97,15 +97,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - PQ: each vector is cut into dims/8 pieces of 8 dims, each coded as 1 byte → 128 B at 1024 dims (32× smaller)
 - Query: compare with the centroids, scan the nearest \~64 lists (\~200k codes, 26 MB) with lookup tables (\~5 ms on one core), keep the best \~200
 - Re-rank those 200 with full vectors read from local NVMe (200 × 4 KB in parallel ≈ 1–2 ms), return the top k
-- Weekly, a cron in the Vector API takes, per collection, \~1k of the collection's own stored vectors as test queries (no query log needed) and compares the index's top 10 with an exact scan of full vectors on the Index nodes, each query excluding itself (a duplicate run only repeats the work): recall@10 < 0.95 → raise lists probed / re-rank depth; > 0.98 with p99 headroom → lower them. The values live as nprobe and rerank_depth on the collection row in the Metadata DB; the API sends them with each query
+- Weekly, a cron in the Vector API takes, per collection, \~1k of the collection's own stored vectors as test queries (no query log needed) and compares the index's top 10 with exact results from one batched scan of the full vectors on the Index nodes (all 1k queries share one read, so 4 TB once for the largest 1B-vector collection, not 1k times), each query excluding itself; every API instance runs the cron, but only the one whose conditional update moves the collection's recall_checked_at forward a week does the check, so each collection is scanned once a week: recall@10 < 0.95 → raise lists probed / re-rank depth; > 0.98 with p99 headroom → lower them. The values live as nprobe and rerank_depth on the collection row in the Metadata DB; the API sends them with each query
 
-**Size:** 10B × (128 B code + 8 B id) ≈ 1.4 TB RAM per copy (vs \~41 TB for HNSW); 40 TB of full vectors on NVMe
+**Size:** 10B × (128 B code + 8 B id) ≈ 1.4 TB RAM per copy (vs \~41 TB for HNSW); 40 TB of full vectors on NVMe; the weekly recall check reads each collection's full vectors once
 
 **When things fail:** recall drifts as new data moves away from the centroids → retrain at compaction (DD3); slow SSD → re-rank fewer, slightly lower recall
 
 **Trade-off:** I chose IVF-PQ with SSD re-ranking because it needs \~30× less RAM, scan cost is predictable and segments are easy to rebuild. HNSW in RAM also works and is better for small collections (< \~50M vectors) or p99 < 10 ms; I'd offer it if a tier needed that.
 
-**In the interview:** "40 TB of float vectors won't fit in RAM, so I store each shard as IVF-PQ. K-means gives about 16k centroids per 50M vectors, and product quantization cuts each 1024-dim vector to 128 bytes, 32 times smaller. A query compares against the centroids, scans the nearest 64 lists with lookup tables, keeps the best 200, and re-ranks those with full vectors from local NVMe. I chose this over HNSW in RAM because it needs about 30 times less memory and segments are easy to rebuild; HNSW is better for collections under about 50M or a p99 under 10 ms. Recall drifts as new data moves away from the centroids, so compaction retrains them, and a weekly job runs about 1k of the collection's own vectors as queries against exact search and tunes lists probed and re-rank depth. A slow SSD means re-ranking fewer. Here I'd do the math: 10B times 136 bytes of code and id is about 1.4 TB of RAM per copy, versus about 41 TB for HNSW."
+**In the interview:** "40 TB of float vectors won't fit in RAM, so I store each shard as IVF-PQ. K-means gives about 16k centroids per 50M vectors, and product quantization cuts each 1024-dim vector to 128 bytes, 32 times smaller. A query compares against the centroids, scans the nearest 64 lists with lookup tables, keeps the best 200, and re-ranks those with full vectors from local NVMe. I chose this over HNSW in RAM because it needs about 30 times less memory and segments are easy to rebuild; HNSW is better for collections under about 50M or a p99 under 10 ms. Recall drifts as new data moves away from the centroids, so compaction retrains them, and a weekly job runs 1k of the collection's own vectors against one batched exact scan and tunes lists probed and re-rank depth. A slow SSD means re-ranking fewer. Here I'd do the math: 10B times 136 bytes of code and id is about 1.4 TB of RAM per copy, versus about 41 TB for HNSW."
 
 ### Step 2 · DD2 Scale: shards, scatter-gather, replicas from a log
 

@@ -1,0 +1,12 @@
+flowchart LR
+DA[Developer app: API key] -- "request · stream" --> GW[Gateway: routes · breakers, concurrency shares]
+PG[(Postgres: keys · routes, change log)] -- "keys · routes" --> GW
+GW -- "buckets · stream counts" --> RL[(Rate limit store: Redis · buckets, stream counts · month-to-date)]
+GW --> MB[Model backends: region A · region B, provider]
+GW -- "usage" --> KF[Kafka: usage events]
+KF -- "consume" --> UD[(Usage DB: ClickHouse, Kafka engine · dedupe, minute + day rollups)]
+UD -- "month-to-date · 30 s job" --> RL
+classDef new stroke:#f60,stroke-width:3px
+class GW,MB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class DA,MB ext

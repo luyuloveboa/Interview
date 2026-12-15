@@ -1,0 +1,7 @@
+flowchart LR
+AR[Assistant runtime: model calls web_search] -- "search / open · passages" --> ST[Search tool service: search · fetch · cut]
+ST -- "query · top 10" --> SP[Search provider: API or own index]
+ST -- "URLs · text" --> FE[Fetchers: GET · strip tags]
+FE -- "GET" --> WS[Websites: pages · robots.txt]
+classDef ext fill:#fff,stroke:#8c8c8c
+class AR,SP,WS ext

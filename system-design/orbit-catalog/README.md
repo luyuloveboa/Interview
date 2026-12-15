@@ -46,7 +46,8 @@ Below the line: signal processing at the sensor (raw data stays at the site), th
 - **orbit_history** (Postgres, append-only): (object_id, version) PK, catalog_seq, committed_at, epoch, state, covariance, hash of the tracklet set
 - **task** (Postgres): task_id, sensor_id, plan_version, object_id, window, status (planned / observed)
 - **snapshot** (object store, immutable): catalog-{seq} file + delta since the previous snapshot
-- Used by DD2 and DD3: **fit_queue** (Postgres): object_id PK, dirty_seq, due_at, lease_until · **catalog_counter**: one row, last catalog_seq · tracklet.claimed_until (the 60 s claim lease) · **job_lease** (Postgres): job_name PK, holder, lease_until, so one orbit worker at a time runs each periodic job (calibration, linker, snapshot, tasker)
+- Used by DD2 and DD3: **fit_queue** (Postgres): object_id PK, dirty_seq, due_at, lease_until · **catalog_counter**: one row, last catalog_seq · tracklet.claimed_until (the 60 s claim lease)
+- Used by DD1 to DD3: **job_lease** (Postgres): job_name PK, holder, lease_until, so one orbit worker at a time runs each periodic job (calibration, linker, snapshot, tasker)
 
 ## Part 2 · Design, step by step
 

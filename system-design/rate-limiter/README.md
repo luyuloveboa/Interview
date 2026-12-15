@@ -34,7 +34,7 @@ Out of scope: complex querying or analytics on rate limit data, long-term persis
 
 **Below the line**
 
-- Admin CLI: ratelimit rules publish rules.yaml (scope, limit, window, burst, fail_mode, overrides per client key) (ops only, DD4)
+- Admin CLI: ratelimit rules publish rules.yaml (scope, limit, window, burst, fail_mode, overrides per client key) (ops only, DD4; rejects a burst under 1 s of refill, DD2)
 
 Auth: clients send an API key or a user token; the IP comes from our load balancer
 
@@ -118,7 +118,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - A busy legitimate key (a partner API key) costs its shard at most its own limit per second: above it the deny cache answers locally (Retry-After is whole seconds, so \~1 call/s per gateway). A shard has \~15k calls/s of headroom, so only a key whose limit is above \~10k requests/s could crowd it
 - Regions: each region has its own gateways and Redis Cluster and checks only its own Redis, so no check crosses regions. A user or API key that hits two regions gets up to the limit in each (accepted, like IP limits)
 
-**Trade-off:** I chose Redis Cluster plus a deny cache because sharding by client spreads load evenly and the abusers who create hot keys are exactly the ones the deny cache absorbs. Hot-key batching (Lua flags a key above \~1k calls/s; gateways then take up to b = min(10, \~1 s of refill ÷ active gateways) tokens per call, unused ones expire in \~1 s, so it only under-admits) is better when one key's limit passes \~10k/s; I'd add it then.
+**Trade-off:** I chose Redis Cluster plus a deny cache because sharding by client spreads load evenly and the abusers who create hot keys are exactly the ones the deny cache absorbs; the price is that a rule's burst must be at least 1 s of refill (a rule that truly needs a smaller one would skip the deny cache and pay one Redis call per request). Hot-key batching (Lua flags a key above \~1k calls/s; gateways then take up to b = min(10, \~1 s of refill ÷ active gateways) tokens per call, unused ones expire in \~1 s, so it only under-admits) is better when one key's limit passes \~10k/s; I'd add it then.
 
 **When things fail:** one shard overloaded → only its keys slow down; the deny cache sheds abusive load first
 

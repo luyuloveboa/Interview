@@ -1,0 +1,9 @@
+flowchart LR
+DA[Developer app: API key] -- "request · stream" --> GW[Gateway: reserve → settle]
+GW -- "keys · usage" --> PG[(Postgres: keys + change log, usage)]
+GW -- "buckets" --> RL[(Rate limit store: Redis Cluster, buckets · month-to-date)]
+GW --> MB[Model backends: our GPU pools, providers]
+classDef new stroke:#f60,stroke-width:3px
+class GW,PG,RL new
+classDef ext fill:#fff,stroke:#8c8c8c
+class DA,MB ext

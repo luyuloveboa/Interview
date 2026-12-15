@@ -1,0 +1,9 @@
+flowchart LR
+AR[Assistant runtime: model calls web_search] -- "search / open · passages" --> ST[Search tool service: 1.8 s deadline, partial results]
+ST -- "query · top 10" --> SP[Search provider: API or own index]
+ST -- "URLs · text" --> FE[Fetchers: async, parallel, per-fetch deadlines]
+FE -- "GET" --> WS[Websites: pages · robots.txt]
+classDef new stroke:#f60,stroke-width:3px
+class ST,FE new
+classDef ext fill:#fff,stroke:#8c8c8c
+class AR,SP,WS ext

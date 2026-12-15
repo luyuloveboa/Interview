@@ -1,0 +1,11 @@
+flowchart LR
+AR[Assistant runtime: web text = untrusted, confirm side effects] -- "search / open · passages" --> ST[Search tool service: safety classifier · injection + unsafe heads, wrap as untrusted]
+ST -- "query · top 10" --> SP[Search provider: API or own index]
+ST -- "GET text" --> PC[(Page cache: Redis · by URL, TTL by type)]
+ST -- "misses · text" --> FE[Fetchers: robots · domain limits, no private IPs]
+FE -- "write text" --> PC
+FE -- "GET" --> WS[Websites: pages · robots.txt]
+classDef new stroke:#f60,stroke-width:3px
+class AR,ST,FE new
+classDef ext fill:#fff,stroke:#8c8c8c
+class AR,SP,WS ext

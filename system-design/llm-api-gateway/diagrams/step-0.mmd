@@ -1,0 +1,6 @@
+flowchart LR
+DA[Developer app: API key] -- "request · stream" --> GW[Gateway: auth · limits · route]
+GW -- "keys · counters" --> PG[(Postgres: keys · counters, usage)]
+GW --> MB[Model backends: our GPU pools, providers]
+classDef ext fill:#fff,stroke:#8c8c8c
+class DA,MB ext
