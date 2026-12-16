@@ -1,6 +1,6 @@
 # coding-questions
 
-四十八道面试题（大多带 follow-up），Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
+五十道面试题（大多带 follow-up），Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
 新增 / 改动的代码用注释标出来：`// [FU2 NEW]`、`// [FU2 CHANGED]`。
 对比相邻两个版本，就能看到这一步到底改了什么。
 
@@ -54,6 +54,8 @@
 | Card Range Obfuscation（BIN 卡号区间补洞：无重叠、可重叠后写覆盖、多 BIN 查询，base + FU1–FU2）<br>`Stripe` | `src/cardrange/{base,fu1,fu2}/CardRangeFiller.java`、`fu2/CardRangeIndex.java` | [problems/card-range.md](problems/card-range.md) |
 | Split Tender Payment Processing（礼品卡优先的混合支付：单卡、多卡带过期、邮编附加费和退款，base + FU1–FU2）<br>`Stripe` | `src/splittender/{base,fu1,fu2}/SplitTender.java` | [problems/split-tender.md](problems/split-tender.md) |
 | Deployment Window Scheduler（允许部署时段减冻结期：基础、时区和前 k 个、冻结期增删与查询，base + FU1–FU2）<br>`Stripe` | `src/deploywindow/{base,fu1}/DeploymentWindows.java`、`fu2/DeploymentScheduler.java` | [problems/deployment-window.md](problems/deployment-window.md) |
+| Connect Groups（均匀随机连通边集，Prüfer 序列） | `src/connectgroups/base/Solution.java` | [problems/connect-groups.md](problems/connect-groups.md) |
+| Biased Coin Random Number Generator（偏置硬币生成公平随机位，FU1 均匀 0..n-1） | `src/biasedcoin/{base,fu1}/Solution.java` | [problems/biased-coin.md](problems/biased-coin.md) |
 
 ## Multithreading practice
 
@@ -113,7 +115,9 @@ coding-questions/
 │   ├── mergetransactions/base … fu2/
 │   ├── cardrange/base … fu2/       (fu2 + CardRangeIndex.java)
 │   ├── splittender/base … fu2/
-│   └── deploywindow/base … fu2/    (fu2 = DeploymentScheduler.java)
+│   ├── deploywindow/base … fu2/    (fu2 = DeploymentScheduler.java)
+│   ├── connectgroups/base/
+│   └── biasedcoin/base, fu1/
 ├── test/                    # 测试（只依赖 JDK，不需要 JUnit / Maven）
 │   ├── AllTests.java        # 跑全部测试的入口
 │   ├── plantdisease/PlantDiseaseTest.java
@@ -164,6 +168,7 @@ coding-questions/
 │   ├── cardrange/CardRangeSuite.java  (+ Brute.java、base/、fu1/、fu2/)
 │   ├── splittender/SplitTenderSuite.java  (+ Brute.java、base/、fu1/、fu2/)
 │   ├── deploywindow/DeployWindowSuite.java  (+ Brute.java、base/、fu1/、fu2/)
+│   ├── biasedcoin/BiasedCoinTest.java
 │   └── testutil/Check.java
 ├── problems/                # 题面、思路、题目里没说清楚的地方
 ├── run-tests.sh             # macOS / Linux
@@ -209,7 +214,7 @@ coding-questions/
 全部通过时最后一行是：
 
 ```
-ALL PASSED (2521 checks)
+ALL PASSED (2675 checks)
 ```
 
 有失败的话会打印 `FAIL <名字>: got ..., expected ...`，退出码为 1。

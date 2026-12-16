@@ -62,6 +62,7 @@ public class AllTests {
         SUITES.put("Card range", cardrange.CardRangeSuite::run);
         SUITES.put("Split tender", splittender.SplitTenderSuite::run);
         SUITES.put("Deployment window", deploywindow.DeployWindowSuite::run);
+        SUITES.put("Biased coin", biasedcoin.BiasedCoinTest::run);
     }
 
     public static void main(String[] args) throws Exception {
