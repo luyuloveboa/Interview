@@ -96,9 +96,9 @@ public class BiasedCoinTest {
     }
 
     static void fu1() {
-        Check.section("Biased coin: FU1 (uniform 0..n-1 by rejection sampling)");
+        Check.section("Biased coin: FU1 (uniform 0..n-1, rejection that reuses the leftover)");
         Check.eq("ex1: n = 7, p = 0.2", () -> uniform(7, 0.2, 70_000, 21), "ok");
-        Check.eq("ex2: n = 8 (power of two, never rejects), p = 0.8", () -> uniform(8, 0.8, 80_000, 22), "ok");
+        Check.eq("ex2: n = 8 (power of two), p = 0.8", () -> uniform(8, 0.8, 80_000, 22), "ok");
         Check.eq("ex3: n = 10, p = 0.5", () -> uniform(10, 0.5, 100_000, 23), "ok");
         Check.eq("n = 3, p = 0.05", () -> uniform(3, 0.05, 30_000, 24), "ok");
         Check.eq("n = 1000 (just under 2^10), p = 0.3", () -> uniform(1000, 0.3, 400_000, 25), "ok");
@@ -106,12 +106,23 @@ public class BiasedCoinTest {
             ScriptedBits s = new ScriptedBits();
             return s.getRandom0NUniform(1) + " " + s.at;
         }, "0 0");
-        Check.eq("n = 2: one bit is the answer", () -> new ScriptedBits(1).getRandom0NUniform(2), 1);
-        Check.eq("n = 5: 3 bits, 111 = 7 rejected, then 011 = 3", () -> {
-            ScriptedBits s = new ScriptedBits(1, 1, 1, 0, 1, 1);
+        Check.eq("n = 2: one coin is the answer", () -> new ScriptedBits(1).getRandom0NUniform(2), 1);
+        Check.eq("n = 5: coins 1,0,0 -> v = 4 in range 8 -> 4", () -> {
+            ScriptedBits s = new ScriptedBits(1, 0, 0);
             return s.getRandom0NUniform(5) + " " + s.at;
-        }, "3 6");
-        Check.eq("n = 5: 100 = 4 accepted (the largest value)", () -> new ScriptedBits(1, 0, 0).getRandom0NUniform(5), 4);
+        }, "4 3");
+        Check.eq("n = 5: 1,1,1 -> 7 rejected, leftover 2 of 3 kept; one more coin 0 -> 4", () -> {
+            ScriptedBits s = new ScriptedBits(1, 1, 1, 0);
+            return s.getRandom0NUniform(5) + " " + s.at;
+        }, "4 4");
+        Check.eq("n = 3: 1,1 -> 3 rejected, leftover 0 of 1; then 0,1 -> 1", () -> {
+            ScriptedBits s = new ScriptedBits(1, 1, 0, 1);
+            return s.getRandom0NUniform(3) + " " + s.at;
+        }, "1 4");
+        Check.eq("n = 6: 1,1,0 -> 6 rejected, leftover 0 of 2; then 1,0 -> 2 of 8 -> 2 (5 coins, not 6)", () -> {
+            ScriptedBits s = new ScriptedBits(1, 1, 0, 1, 0);
+            return s.getRandom0NUniform(6) + " " + s.at;
+        }, "2 5");
         Check.eq("n = 10^6: in range, mean ~ (n-1)/2, fast", () -> {
             biasedcoin.fu1.Solution s = new biasedcoin.fu1.Solution(0.4, new Random(26));
             long sum = 0, t = System.nanoTime();
@@ -119,11 +130,17 @@ public class BiasedCoinTest {
             double mean = sum / 20_000.0;
             return Math.abs(mean - 499_999.5) < 5 * 288_675 / Math.sqrt(20_000) && (System.nanoTime() - t) / 1_000_000 < 3000;
         }, true);
-        Check.eq("bits per draw < 2 * bits(n-1): n = 513 (worst case, ~1.99 rounds of 10 bits)", () -> {
+        Check.eq("coins per draw close to log2(n): n = 513 (fresh 10-bit rejection would need ~20)", () -> {
             ScriptedCount c = new ScriptedCount(0.5, 27);
             for (int i = 0; i < 50_000; i++) c.getRandom0NUniform(513);
             double perDraw = c.bits / 50_000.0;
-            return perDraw > 18.5 && perDraw < 20.5;
+            return perDraw > 10.5 && perDraw < 11.5;
+        }, true);
+        Check.eq("coins per draw: n = 1000 about 10.2", () -> {
+            ScriptedCount c = new ScriptedCount(0.5, 28);
+            for (int i = 0; i < 50_000; i++) c.getRandom0NUniform(1000);
+            double perDraw = c.bits / 50_000.0;
+            return perDraw > 9.9 && perDraw < 10.6;
         }, true);
     }
 

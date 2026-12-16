@@ -26,16 +26,20 @@ public class Solution {
     }
 
     /**
-     * [FU1 NEW] Rejection sampling: read k = bits(n-1) fair bits as a number x in [0, 2^k); keep it if x < n, else retry.
-     * Every kept value has probability 1/2^k per round, so each of 0..n-1 is equally likely. Since 2^k < 2n,
-     * a round succeeds with probability > 1/2: fewer than 2 rounds (2k bits) expected. n = 1 uses no bits.
+     * [FU1 NEW] Keep v uniform in [0, c). One fair coin doubles the range: 2v + coin is uniform in [0, 2c).
+     * Once c >= n: if v < n return it; otherwise v - n is still uniform in [0, c - n), so keep it instead of
+     * starting over. Uses about log2(n) coins per draw. n = 1 returns 0 without a coin.
      */
     public int getRandom0NUniform(int n) {
-        int bits = 32 - Integer.numberOfLeadingZeros(n - 1);
+        long v = 0, c = 1;
         while (true) {
-            int x = 0;
-            for (int i = 0; i < bits; i++) x = x * 2 + getRandom01Uniform();
-            if (x < n) return x;
+            if (c >= n) {
+                if (v < n) return (int) v;
+                v -= n;                                              // rejected, but the leftover is still uniform
+                c -= n;
+            }
+            v = 2 * v + getRandom01Uniform();
+            c = 2 * c;
         }
     }
 }

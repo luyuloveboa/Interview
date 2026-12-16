@@ -55,7 +55,7 @@
 | Split Tender Payment Processing（礼品卡优先的混合支付：单卡、多卡带过期、邮编附加费和退款，base + FU1–FU2）<br>`Stripe` | `src/splittender/{base,fu1,fu2}/SplitTender.java` | [problems/split-tender.md](problems/split-tender.md) |
 | Deployment Window Scheduler（允许部署时段减冻结期：基础、时区和前 k 个、冻结期增删与查询，base + FU1–FU2）<br>`Stripe` | `src/deploywindow/{base,fu1}/DeploymentWindows.java`、`fu2/DeploymentScheduler.java` | [problems/deployment-window.md](problems/deployment-window.md) |
 | Connect Groups（均匀随机连通边集，Prüfer 序列） | `src/connectgroups/base/Solution.java` | [problems/connect-groups.md](problems/connect-groups.md) |
-| Biased Coin Random Number Generator（偏置硬币生成公平随机位，FU1 均匀 0..n-1） | `src/biasedcoin/{base,fu1}/Solution.java` | [problems/biased-coin.md](problems/biased-coin.md) |
+| Biased Coin Random Number Generator（偏置硬币生成公平随机位，FU1 均匀 0..n-1，拒绝时复用剩余随机性） | `src/biasedcoin/{base,fu1}/Solution.java` | [problems/biased-coin.md](problems/biased-coin.md) |
 
 ## Multithreading practice
 
@@ -214,7 +214,7 @@ coding-questions/
 全部通过时最后一行是：
 
 ```
-ALL PASSED (2675 checks)
+ALL PASSED (2678 checks)
 ```
 
 有失败的话会打印 `FAIL <名字>: got ..., expected ...`，退出码为 1。
