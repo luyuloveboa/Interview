@@ -88,7 +88,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Flink re-keys by ad_id and counts clicks per ad in 1-minute tumbling windows by event time: early partial counts every \~10 s, the final count when the watermark closes the window, so a click shows up within \~10–20 s
 - Flink upserts (ad_id, minute) → clicks into ClickHouse (ReplacingMergeTree: the highest version wins; queries read with FINAL)
 - 1-hour and 1-day points are summed from minutes at query time: 30 days is at most \~43k rows for one ad, still milliseconds
-- Sizing and hot ads: Kafka is keyed by impression_id, so a viral ad spreads across all partitions (one takes \~20k small messages/s) and only its per-ad count meets in one Flink task, which handles tens of thousands of events/s, more than the whole 10k/s peak; if one ad grows 10×, salt the key (ad_id, minute, salt) and sum the salts at query time. The Click service is stateless and autoscales; the redirect URL comes from a cached ad_id → URL map from the ad catalog (out of scope), which Query service also uses to check ownership
+- Sizing and hot ads: Kafka is keyed by impression_id, so a viral ad spreads across all partitions and only its per-ad count meets in one Flink task, which handles tens of thousands of events/s, more than the whole 10k/s peak; if one ad grows 10×, salt the key (ad_id, minute, salt) and sum the salts at query time. The Click service is stateless and autoscales; the redirect URL comes from a cached ad_id → URL map from the ad catalog (out of scope), which Query service also uses to check ownership
 
 **When things fail:** Flink falls behind or a task fails → metrics lag, but Kafka keeps every click and Flink catches up from its checkpointed offset
 

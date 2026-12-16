@@ -33,8 +33,7 @@ Below the line: dispatch, tips and customer charges, taxes and year-end forms, b
 
 - GET /couriers/me/earnings?day= → total, per-order lines (active minutes, concurrency, multiplier), pending orders, available balance
 - POST /couriers/me/cashouts {amount, idempotency_key} → {payout_id, state}
-- GET /couriers/me/payouts → payouts with state (requested / sending / unknown, shown as sending / paid / failed / returned / cancelled)
-- POST /couriers/me/payouts/{payout_id}:cancel (only before it is sent)
+- GET /couriers/me/payouts → payouts with state (requested / sending / unknown, shown as sending / paid / failed / returned)
 - In: order events from the event log {event_id, order_id, courier_id, type, event_time, multiplier on accepted}
 - Out: payout call with idempotency key = payout_id; the service's webhook {payout_id, status} and its daily settlement file
 
@@ -44,7 +43,7 @@ Below the line: dispatch, tips and customer charges, taxes and year-end forms, b
 - **courier_day** (same shard): (courier_id, day) PK, credited_total, version (bumped on each recompute; (courier_id, day, version) is the ledger ref of that delta, so a repeat writes nothing)
 - **ledger_entry** (same shard, append-only, double-entry): entry_id, account (courier available / in_payout; per-shard platform accounts pay_expense, payout_clearing, fees), amount (+/−), ref (a courier_day version, or payout_id + step); unique (ref, account), one row per account per step
 - **balance** (same shard): courier_id → available, in_payout; kept equal to the sum of entries, updated in the same transaction
-- **payout** (same shard): payout_id PK, courier_id, kind (instant / weekly), amount, idempotency_key (unique per courier), state (requested / sending / unknown / paid / failed / returned / cancelled)
+- **payout** (same shard): payout_id PK, courier_id, kind (instant / weekly), amount, idempotency_key (unique per courier), state (requested / sending / unknown / paid / failed / returned)
 - **pay_rule** (config, versioned): rate per active minute by concurrency (1 order $0.30, 2 orders $0.40, 3+ $0.45); peak multipliers by zone and 15-min slot
 
 ## Part 2 · Design, step by step
@@ -110,7 +109,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Request and weekly:** POST /cashouts inserts the payout (unique per courier and idempotency_key) and moves the money available → in_payout in one transaction, after checking on the locked balance row that available ≥ amount + fee; a retried tap returns the same payout. On Monday a cron on the payout workers creates one payout per courier with a positive balance, payout_id = hash(courier_id, week), so a rerun hits the PK and creates nothing; it pays the available balance read on the locked row in the same transaction as the hold, so money already cashed out is never paid twice. Earnings of pending orders aren't available yet
 - **Send, and unknown outcomes:** workers take requested payouts (per shard, skip-locked), move each to sending, and call the service with payout_id as the idempotency key; the service keeps keys for 30 days (assumed), so a retry of the same id never pays twice. A timeout sets unknown, and the worker asks the service for the status by id or retries with the same id. A payout never gets a new id while its outcome is unknown; only a confirmed failure returns the hold
-- **Ledger steps:** each in the same transaction as the payout's state change. Request: available → in_payout, fee → fees. Paid: in_payout → payout_clearing. Failed or cancelled: in_payout → available, with the fee back. Returned by the bank days later: payout_clearing → available, and the app asks the courier to fix the bank account. Entries are never edited, and each (ref, account) is unique, so a duplicate webhook (checked by signature) writes nothing
+- **Ledger steps:** each in the same transaction as the payout's state change. Request: available → in_payout, fee → fees. Paid: in_payout → payout_clearing. Failed: in_payout → available, with the fee back. Returned by the bank days later: payout_clearing → available, and the app asks the courier to fix the bank account. Entries are never edited, and each (ref, account) is unique, so a duplicate webhook (checked by signature) writes nothing
 - **Daily reconciliation:** a second cron on the payout workers compares three ways: payout rows ↔ ledger ↔ the service's settlement file (payout_id, amount, status); it also checks that every shard's entries sum to zero and every cached balance equals its entries. Paid there but unknown here → apply the service's result; ours but missing there for 2 days → alert; failed here but paid there → page and debit the courier's available (taken from future earnings); amounts differ or a payout we never made → page and freeze that courier's payouts
 
 **Size:** Monday: 2M weekly payouts at 200/s ≈ 10,000 s ≈ 2.8 h, plus 500k instant; \~4 ledger rows per weekly payout (hold and settle, 2 each), 5 per instant one (plus the fee) → 2M × 4 + 0.5M × 5 ≈ 10.5M rows, about a quarter of a day's earnings rows. The settlement file has \~2.5M lines and is reconciled in minutes
@@ -131,7 +130,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** payouts are accepted into our ledger whatever the service's state and sent from a queue; instant goes before weekly; the weekly batch starts early enough to absorb a day-long outage
 
-- **Accept, then send:** POST /cashouts only writes our DB (DD2), so it works during an outage; the app shows "requested, sending soon" with an estimate. A courier can cancel a payout not yet sent, and the hold and the fee go back to available
+- **Accept, then send:** POST /cashouts only writes our DB (DD2), so it works during an outage; the app shows "requested, sending soon" with an estimate.
 - **Breaker and retry:** after a run of errors or timeouts the workers stop sending and probe every 30 s; retries use jittered backoff and the same payout_id. Workers send instant payouts before weekly ones and stay under the service's 200/s, so a recovery doesn't trip its rate limit
 - **Weekly buffer:** the week closes Sunday 24:00 in each courier's local time; one batch starts at Monday 00:00 in the latest time zone we operate in, when every courier's week has closed (all times here are on that clock), and submits 2M payouts in \~3 h. To land by Wednesday the service needs them by Tuesday 12:00 (assumed), so there are \~33 h of buffer
 - **Visible state:** the app shows each payout's state; ops sees the breaker, the backlog and the time left to the cutoff. Earnings (DD1) don't depend on the service and keep flowing

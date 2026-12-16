@@ -34,7 +34,7 @@ Below the line: inference serving, the data pipeline, experiment tracking UI, sc
 - POST /jobs {image, command, gpus, priority, team, max_runtime?, checkpoint_dir} → job_id
 - GET /jobs/{id} → status (queued / starting / running / restarting / preempted / done / failed), placement, restarts, last checkpoint step
 - POST /jobs/{id}/cancel
-- In the job: a signal (SIGTERM + a per-job grace period sized to its checkpoint upload) before preemption or drain, so the job can checkpoint; env vars give the rank layout and the last checkpoint to load
+- In the job: a signal (SIGTERM + a per-job grace period sized to its checkpoint upload) before preemption or drain, so the job can checkpoint; env vars give the rank layout and the last checkpoint to load; the training loop writes its step number to a node-local file, which the health agent reports
 
 **Below the line**
 
@@ -115,17 +115,17 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** a health agent on every node reports to the gang scheduler, which also runs the watchdog and restarts failed runs on hot spares
 
-- Health agents watch GPU Xid and ECC errors, NVLink and InfiniBand links, thermals and PCIe errors, and report within seconds; the job reports its step counter
+- Health agents watch GPU Xid and ECC errors, NVLink and InfiniBand links, thermals and PCIe errors, and report within seconds; the agent also reports the job's step counter
 - Hangs: many failures crash nothing (a stuck NCCL collective), so the watchdog restarts a job whose step counter hasn't moved for \~10× its normal step time; NCCL's own timeout is set to match, as a backstop
-- Restart: the scheduler stops the whole gang, cordons the suspect node, swaps in the nearest free spare from one pool (\~3% ≈ 75 nodes, burned in, \~1 per scalable unit, so a leaf-switch failure that takes out a unit leaves spares in nearby units; freed nodes refill it) and restarts every rank from the last complete checkpoint, in \~5 min
+- Restart: the scheduler stops the whole gang, cordons the suspect node, swaps in the nearest free spare from one pool, which takes the failed node's ranks so every survivor keeps its ranks and its local shard (\~3% ≈ 75 nodes, burned in, \~1 per scalable unit, so a leaf-switch failure that takes out a unit leaves spares in nearby units; freed nodes refill it) and restarts every rank from the last complete checkpoint, in \~5 min
 - Triage: a hang with no health signal → each rank's last completed collective (NCCL flight recorder) names the lagging node to cordon; a job that fails 3× in an hour with no hardware signal (its own bug, like an exception, NaN or deadlock, even if the flight recorder named a node each time) is marked failed instead of restarting forever. Cordoned nodes get diagnostics; repeat offenders go to repair, the rest back to the spare pool
-- Goodput: per interruption (\~every 3 h), \~5 min to restart plus \~5–6 min of lost work (half the \~10-min checkpoint interval, DD3) ≈ 11 of 180 min ≈ 6%, plus \~1–2% checkpoint pauses: \~92% goodput
+- Goodput: per interruption (\~every 3 h), \~5 min to restart plus \~7 min of lost work (half the \~10-min checkpoint interval, DD3, plus a full interval for the \~20% of failures that land in the \~2-min upload window) ≈ 12 of 180 min ≈ 7%, plus \~1–2% checkpoint pauses: \~91% goodput
 
-**Trade-off:** I chose restarting the whole gang from the scheduler because it already owns placement and spares, is leader-elected, and \~5 min per 3 h is \~92% goodput. Elastic or in-place recovery (hot-swapping a rank, no reload) also works and is better above \~50k GPUs where failures come every hour; I'd switch if goodput drops below \~90%.
+**Trade-off:** I chose restarting the whole gang from the scheduler because it already owns placement and spares, is leader-elected, and \~12 min per 3 h is \~91% goodput. Elastic or in-place recovery (hot-swapping a rank, no reload) also works and is better above \~50k GPUs where failures come every hour; I'd switch if goodput drops below \~90%.
 
 **When things fail:** the scheduler leader dies → jobs keep running; the new leader takes over watchdog and pending restarts within seconds
 
-**In the interview:** "A health agent on every node watches GPU errors and NVLink and InfiniBand links for the gang scheduler; the job reports its step counter. A stuck NCCL collective crashes nothing, so the watchdog restarts a job whose counter hasn't moved for 10 times its step time. On a failure the scheduler stops the gang, cordons the suspect node, swaps in the nearest of about 75 spares, and restarts every rank from the last complete checkpoint in about 5 minutes. If a hang shows no hardware signal, each rank's last completed collective names the lagging node; a job that fails 3 times in an hour with no hardware signal is marked failed. I chose whole-gang restart because the scheduler already owns placement and spares; I'd switch to elastic recovery above about 50k GPUs. Here I'd do the math: one interruption every 3 hours costs 5 minutes to restart plus 5 to 6 minutes of lost work, about 11 of 180 minutes, plus 1 to 2% checkpoint pauses, so about 92% goodput."
+**In the interview:** "A health agent on every node reports GPU errors, NVLink and InfiniBand links, and the job's step counter to the gang scheduler. A stuck collective crashes nothing, so the watchdog restarts a job whose counter stalls for 10 step times. On a failure the scheduler stops the gang, cordons the suspect node, and swaps in the nearest of about 75 spares, which takes the failed node's ranks so survivors keep their local shards; every rank restarts from the last complete checkpoint in about 5 minutes. If a hang shows no hardware signal, each rank's last collective names the lagging node; a job failing 3 times in an hour with no hardware signal is marked failed. I chose whole-gang restart because the scheduler already owns placement and spares; I'd switch to elastic recovery above about 50k GPUs. Here I'd do the math: every 3 hours, 5 minutes to restart plus about 7 minutes of lost work, counting the upload window, is 12 of 180 minutes; with checkpoint pauses, about 91% goodput."
 
 ### Step 3 · DD3 Checkpoints that barely pause training
 

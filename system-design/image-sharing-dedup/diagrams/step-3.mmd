@@ -1,11 +1,11 @@
 flowchart LR
 CL[Client app] -- "POST /uploads, complete" --> API[API servers: sign URLs, purge, CDN origin resizes on demand]
 CL -- "PUT parts, presigned, resumable" --> OS[(Object store: staging, blobs, renditions by blob)]
-API -- "job keyed by upload_id" --> Q[Processing queue]
-Q --> W[Workers: hash, phash, renditions, outbox relay, 35-day sweeper]
+Q[Processing queue] --> W[Workers: hash, phash, renditions, outbox relay, 35-day sweeper]
+W -- "relay job outbox rows, keyed by upload_id" --> Q
 W -- "staged bytes, new blob + renditions, delete swept bytes" --> OS
-W -- "blob + ref, unref, refcount, sweep" --> DB[(SQL database: images + delete outbox, blobs + refs)]
-API -- "mark deleted + unref outbox" --> DB
+W -- "blob + ref, unref, refcount, sweep" --> DB[(SQL database: images + outbox, blobs + refs)]
+API -- "image + job outbox, mark deleted + unref outbox" --> DB
 V[Viewer] -- "get signed URL, share token" --> API
 V -- "/i/ public, /p/ signed" --> CDN[CDN: keyed by image, signature on /p/]
 API -- "purge on delete or private" --> CDN

@@ -1,6 +1,6 @@
 flowchart LR
 CL[Clients: clock sync, stamp keys since start] -- "join" --> MM[Matchmaker: group players, least-loaded server]
-MM -- "race metadata, once" --> RD[(Redis: race metadata, leaderboard zset)]
+MM -- "race metadata, at start" --> RD[(Redis: race metadata, leaderboard zset)]
 CL -- "WebSocket: stamped keys, 5 pings" --> GS[Game server: check text, stamp window, speed]
 GS -- "start_at in server time, positions" --> CL
 GS -- "checked finish time, flag" --> PG[(Postgres: results + flagged)]

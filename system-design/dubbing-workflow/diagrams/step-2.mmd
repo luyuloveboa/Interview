@@ -1,7 +1,7 @@
 flowchart LR
 ED[Editor browser: editors, reviewers, actors] -- "CAS edits, changes after seq, WebSocket" --> API[Edit service: compare-and-set per cell, outbox loop, holds WebSockets]
 API -- "one txn, up to 20 rows" --> DB[(SQL per project: versions, review states, assignments)]
-API -- "after commit: project, seq" --> PS[Pub/sub: channel per project]
+API -- "after commit: project, seq" --> PS[Redis pub/sub: channel per project]
 PS -- "changes for open projects" --> API
 API -- "stale machine outputs" --> W[Pipeline worker: ASR, MT, TTS, mix]
 W -- "new draft versions" --> API

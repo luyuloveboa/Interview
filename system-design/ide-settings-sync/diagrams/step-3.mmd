@@ -1,7 +1,7 @@
 flowchart LR
 ED[Editors: one sync loop, apply in seq order] -- "gap or big change: pull after v" --> API[Settings API: publish notice after commit]
 AD[Team admin console: rollback as new publish] -- "publish with base_seq per key" --> API
-API -- "lock user row, compare hlc, seq + 1" --> PG[(Postgres: + hlc per key, tombstones 90 days)]
+API -- "lock user row, compare hlc, seq + 1" --> PG[(Postgres: + hlc per key, kept tombstones)]
 DIR[Org directory: SSO provisioning] -- "join, leave, role events" --> API
 API -- "scope, from_seq, to_seq, small changes" --> PS[Redis sharded pub/sub: one channel per scope]
 PS --> GW[WebSocket gateways x80: 50k connections each]

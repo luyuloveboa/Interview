@@ -2,8 +2,7 @@ flowchart LR
 C[Customer] -- "search, browse, cart, checkout" --> API[API: reserves at checkout start; sweeper job expires 10-min holds]
 API -- "one conditional update per line; release HELD once" --> DB[(Postgres: inventory reserved, reservations)]
 API -- "pay via the order's payment intent; sweeper cancels intent first" --> Pay[Payment provider]
-API -- "publish after commit" --> T[Topic / SNS]
-T --> Q1[Fulfilment queue] --> Ful[Fulfilment: decrements stock when it ships]
+API -- "publish after commit" --> Q1[Fulfilment queue] --> Ful[Fulfilment: decrements stock when it ships]
 Ful -- "ship: on_hand and reserved down" --> DB
 classDef new stroke:#f60,stroke-width:3px
 class API,DB,Ful new

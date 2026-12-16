@@ -1,0 +1,14 @@
+flowchart LR
+CL[Clients: web · mobile · TV] -- "upload · watch" --> VS[Video service: presigns parts, completes upload]
+VS -- "rows" --> DB[(Video metadata DB: Postgres, video rows)]
+VS -- "complete · ListParts" --> RAW[(Raw uploads: S3 multipart)]
+CL -- "parts (presigned)" --> RAW
+VS -- "start" --> WF[Processing workflow: Temporal, split · encode · pack]
+WF -- "status" --> DB
+WF -- "tasks" --> TW[Transcode workers: chunk × rendition tasks]
+RAW -- "raw chunks" --> TW
+TW -- "segments · manifests" --> PV[(Processed videos: S3 · segments + manifests)]
+classDef new stroke:#f60,stroke-width:3px
+class WF,TW,PV new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

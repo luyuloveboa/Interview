@@ -91,14 +91,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - get: look up, check expiry, move the node to the head. set: insert or update, move to the head. delete: unlink and remove. All O(1)
 - Eviction: before a set would exceed the memory limit, remove entries from the tail until it fits
 - Expiry: lazily on access, plus a background task that samples \~20 keys every 100 ms and deletes the expired ones, repeating while > 25% of a sample has expired (how Redis does it)
-- Concurrency: \~64 stripes by hash, each with its own map, list and lock; LRU is approximate across stripes, fine for a cache
+- Concurrency: one lock per node, held only for the O(1) map and list update (assume \~1 µs, so \~1M ops/s), far above a shard's \~3k req/s (DD2) and even a 50k req/s hot key (DD4); I'd stripe by hash only if a profile showed contention
 - Size: \~45 GB of data per 64 GB node, after pointers, hash table, \~20% fragmentation and OS headroom
 
 **Trade-off:** I chose an exact hash map + linked list because every operation is O(1) and it's easy to reason about. Redis-style sampled LRU (evict the oldest of \~5 random keys) also works and is better with billions of tiny values, where two pointers per entry cost real memory; I'd switch if pointer overhead passed \~20% of RAM.
 
 **When things fail:** the process restarts → the node comes back empty (durability is out of scope); clients see misses and refill from the source of truth
 
-**In the interview:** "Each node is a hash map plus a doubly linked LRU list. Get moves the node to the head, set inserts at the head, delete unlinks, and before a set would go over the memory limit I evict from the tail. All O(1). Expiry is lazy on read, plus a Redis-style sweep that samples about 20 keys every 100 ms and repeats while more than a quarter are expired, so dead keys don't pile up. For concurrency I use about 64 stripes, each with its own map, list and lock; LRU becomes approximate, which is fine for a cache. I chose the exact list over sampled LRU because it's simple to reason about; I'd switch if pointer overhead passed about 20% of RAM. If the process restarts, the node comes back empty and clients refill from the database. Here I'd do the math: a 64 GB node holds about 45 GB of data after pointers, the hash table, fragmentation and OS headroom."
+**In the interview:** "Each node is a hash map plus a doubly linked LRU list. Get moves the node to the head, set inserts at the head, delete unlinks, and before a set would go over the memory limit I evict from the tail. All O(1). Expiry is lazy on read, plus a Redis-style sweep that samples about 20 keys every 100 ms and repeats while more than a quarter are expired, so dead keys don't pile up. One lock per node is enough at about 3k requests a second per shard; I'd stripe it only if a profile showed contention. I chose the exact list over sampled LRU because it's simple to reason about; I'd switch if pointer overhead passed about 20% of RAM. If the process restarts, the node comes back empty and clients refill from the database. Here I'd do the math: a 64 GB node holds about 45 GB of data after pointers, the hash table, fragmentation and OS headroom."
 
 ### Step 2 · DD2 1 TB: shard with consistent hashing
 

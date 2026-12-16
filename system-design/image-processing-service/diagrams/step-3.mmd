@@ -4,7 +4,7 @@ API -- "batch row; requeue expired, finalize" --> PG[(Postgres x4 shards: batche
 API -- "fast-lane task id" --> DSP[Dispatcher: per-tenant queues, fair share]
 PG -- "pages of queued tasks" --> DSP
 DSP -- "leases in batches" --> PG
-W[Workers: long-poll, header probe, memory admission, sandboxed child per task] -- "free slots, budget, finished ids" --> DSP
+W[Workers: long-poll, header probe, memory admission, sandboxed child per task] -- "free slots, finished ids" --> DSP
 W -- "split, renew, finish if attempt matches" --> PG
 W -- "read input, HEAD or PUT by hash" --> OBJ[(Object store: content-addressed outputs)]
 API -- "results file" --> OBJ

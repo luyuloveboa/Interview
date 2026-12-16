@@ -23,7 +23,7 @@ Out of scope: exactly-once transactions across partitions, cross-region replicat
 - **Durability:** an acknowledged message (acks=all) survives the loss of any one broker or one availability zone
 - **Availability:** a failed partition leader is replaced within \~10 s; writes continue while 2 of 3 replicas are in sync
 - **Latency:** produce p99 < 50 ms with acks=all inside a region; publish → consume < 100 ms p99 for caught-up consumers
-- **Delivery:** at-least-once to consumers; retries never duplicate or reorder messages within a partition (idempotent producer)
+- **Delivery:** at-least-once to consumers; a producer's retries within one session never duplicate or reorder messages within a partition (idempotent producer); a resend after a producer restart can duplicate
 - **Scale (assumed):** 10 GB/s ingress, 1M msgs/s (\~10 KB average); 7 days × 10 GB/s ≈ 6 PB, × 3 replicas ≈ 18 PB on disk; consumers read \~3× ingress (30 GB/s); \~20k partitions
 
 ### API
@@ -50,7 +50,7 @@ Out of scope: exactly-once transactions across partitions, cross-region replicat
 
 **Used by the deep dives**
 
-- **committed offset** (DD3): (group, topic, partition) → offset, in a compacted internal topic
+- **committed offset** (DD3): (group, topic, partition) → offset, plus each group's generation and members, in a compacted internal topic
 - **producer state** (DD4): (producer_id, partition) → epoch, last 5 batch sequences
 
 ## Part 2 · Design, step by step
@@ -97,13 +97,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Consumers read from an offset; tail reads hit the page cache and go out with sendfile (zero-copy disk → socket)
 - Hot key: one key stays on one partition to keep its order, so it is capped at one leader's throughput (far above the average partition's 10 GB/s ÷ 20k = 0.5 MB/s). More partitions don't help one key and salting it breaks its order, so a hot producer picks a finer key or is rate-limited
 
-**Size:** \~200 brokers (12 × 16 TB HDD each) for 18 PB; 30 GB/s of writes incl. replicas ÷ 200 ≈ 150 MB/s sequential per broker (\~1.2 Gbps in, \~2 Gbps out: 25 GbE is plenty); \~200 GB page cache per broker ≈ the last \~22 min of its writes (200 GB ÷ 150 MB/s incl. follower copies)
+**Size:** 18 PB ÷ 192 TB per broker (12 × 16 TB HDD) ≈ 95 brokers; I run \~200 so disks stay about half full, with room to re-replicate after a broker loss; 30 GB/s of writes incl. replicas ÷ 200 ≈ 150 MB/s sequential per broker (\~1.2 Gbps in, \~2 Gbps out: 25 GbE is plenty); \~200 GB page cache per broker ≈ the last \~22 min of its writes (200 GB ÷ 150 MB/s incl. follower copies)
 
 **When things fail:** a broker crash loses unflushed pages: on restart it truncates at the last batch with a valid CRC and refetches the rest from the leader. A consumer far behind reads cold segments sequentially from disk
 
 **Trade-off:** I chose segments on local disk plus the page cache because sequential I/O and sendfile run at disk and network speed and add nothing. Tiered storage (old segments in S3) is better when retention is long or brokers must be replaced fast; I'd switch past \~2 weeks of retention.
 
-**In the interview:** "Each partition is a directory of 1 GB segment files; only the newest is appended to, with a sparse offset index for lookups. Producers wait up to 5 ms, batch per broker and compress, and the broker appends the batch unchanged, so the same bytes go to disk, followers and consumers. Writes land in the page cache with no fsync per message; durability comes from replicas. Tail reads go out with sendfile, zero copy. I chose local disk plus page cache because sequential I/O runs at disk and network speed; I'd move old segments to S3 past about 2 weeks of retention. A crashed broker truncates at the last batch with a valid CRC and refetches the rest from the leader. Here I'd do the math: 18 PB needs about 200 brokers; 30 GB/s of writes with replicas is 150 MB/s each, and 200 GB of page cache holds the last 22 minutes, so tail reads hit memory."
+**In the interview:** "Each partition is a directory of 1 GB segment files; only the newest is appended to, with a sparse offset index for lookups. Producers wait up to 5 ms, batch per broker and compress, and the broker appends the batch unchanged, so the same bytes go to disk, followers and consumers. Writes land in the page cache with no fsync per message; durability comes from replicas. Tail reads go out with sendfile, zero copy. I chose local disk plus page cache because sequential I/O runs at disk and network speed; I'd move old segments to S3 past about 2 weeks of retention. A crashed broker truncates at the last batch with a valid CRC and refetches the rest from the leader. Here I'd do the math: 18 PB fits on about 95 brokers, and I run 200 to keep disks half full; 30 GB/s of writes with replicas is 150 MB/s each, and 200 GB of page cache holds the last 22 minutes, so tail reads hit memory."
 
 ### Step 2 · DD2 Replication: leader, followers, ISR, controller
 
@@ -125,9 +125,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a broker dies → after \~10 s without heartbeats its partitions get new leaders; producers retry (no duplicates, DD4). A zone is lost → \~10 s later the ISR shrinks to 2, writes continue. Controller leader dies → Raft elects another in seconds
 
-**Trade-off:** I chose leader-follower with ISR because the ack waits only for in-sync replicas (a slow follower is dropped, not waited on) and one controller runs every election. Raft per partition is better when no central controller is wanted; I'd switch if controller failover became the bottleneck.
+**Trade-off:** I chose leader-follower with ISR because the ack waits only for in-sync replicas (a slow follower is waited on only until it falls out of the ISR, \~10 s; rare, so p99 holds) and one controller runs every election. Raft per partition is better when no central controller is wanted; I'd switch if controller failover became the bottleneck.
 
-**In the interview:** "Each partition has 3 replicas in 3 zones: the leader takes reads and writes, and followers fetch from it like consumers. With acks=all and a minimum of 2 in sync, the leader acks once every in-sync replica has the batch, and refuses writes below 2; consumers read only up to the high-watermark. When a leader is lost, after about 10 seconds without heartbeats the controller picks a new one from the in-sync set and bumps the leader epoch, and replicas truncate to the new leader's log. If every in-sync replica is gone, the partition waits offline rather than lose data. Losing a zone shrinks the set to 2; writes continue. I chose an in-sync set because a slow follower is dropped, not waited on; I'd use Raft per partition if controller failover became the bottleneck. Here I'd do the math: replication adds 20 GB/s, and 20k partitions times 3 is 60k replicas, about 300 per broker, with leaders spread evenly."
+**In the interview:** "Each partition has 3 replicas in 3 zones: the leader takes reads and writes, and followers fetch from it like consumers. With acks=all and a minimum of 2 in sync, the leader acks once every in-sync replica has the batch, and refuses writes below 2; consumers read only up to the high-watermark. When a leader is lost, after about 10 seconds without heartbeats the controller picks a new one from the in-sync set and bumps the leader epoch, and replicas truncate to the new leader's log. If every in-sync replica is gone, the partition waits offline rather than lose data. Losing a zone shrinks the set to 2; writes continue. I chose an in-sync set because a slow follower is dropped after about 10 seconds instead of blocking writes; I'd use Raft per partition if controller failover became the bottleneck. Here I'd do the math: replication adds 20 GB/s, and 20k partitions times 3 is 60k replicas, about 300 per broker, with leaders spread evenly."
 
 ### Step 3 · DD3 Consumer groups: offsets topic, rebalancing
 
@@ -141,14 +141,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - A group's coordinator is the leader of partition hash(group_id) mod 50 of the __consumer_offsets topic (replicated like any other)
 - Members join and heartbeat; the coordinator assigns each partition to exactly one member, so order per partition holds within the group
-- Each rebalance bumps the group's generation; commits carry it and the coordinator rejects a commit from an old generation, so a consumer that paused past the session timeout can't overwrite the new owner's offset
+- Each rebalance bumps the group's generation; commits carry it and the coordinator rejects a commit from an old generation, so a consumer that paused past the session timeout can't overwrite the new owner's offset; the member list and generation are written to the same offsets partition, so a new coordinator keeps them
 - Rebalances are incremental: only partitions that move are paused; a restarting member keeps its partitions if it rejoins within the session timeout (static membership)
 - A consumer commits (group, topic, partition) → next offset after processing, every \~5 s: at-least-once; the coordinator keeps the latest in memory
 - Lag = high-watermark − committed offset, per partition; alert on it
 
 **Size:** \~3 groups (consumers read \~3× ingress, assumed one full read each) × 20k partitions ≈ 60k pairs, committed every 5 s ≈ 12k tiny writes/s ÷ 50 partition leaders ≈ 240/s each
 
-**When things fail:** a consumer dies → after the \~45 s session timeout its partitions move and the new owner resumes from the last commit (up to \~5 s re-processed). A coordinator dies → the offsets partition's new leader replays it into memory
+**When things fail:** a consumer dies → after the \~45 s session timeout its partitions move and the new owner resumes from the last commit (up to \~5 s re-processed). A coordinator dies → the offsets partition's new leader replays it (offsets, generation, members) into memory
 
 **Trade-off:** I chose a compacted offsets topic because it reuses the log, replication and elections we already have. Storing offsets in the consumer's own database is better when results go there: one transaction makes them effectively exactly-once; I'd do that for consumers writing to a DB.
 

@@ -3,7 +3,7 @@ LAB[Labelers: about 5k · web UI] -- "next · submit" --> LS[Labeling service: c
 RES[Researchers: campaigns · exports] -- "campaign · export" --> LS
 LS -- "sample · tag" --> ME[Model endpoints: checkpoints, + safety classifier]
 LS -- "claim · lease · insert tasks" --> DB[(Labeling DB: + clearance, exposure · audit)]
-LS -- "snapshot" --> S3[(S3: Parquet + manifest, Object Lock)]
+LS -- "snapshot · archive" --> S3[(S3: Parquet + manifest, raw label archive, Object Lock)]
 S3 -- "read v" --> RM[Reward-model training]
 classDef new stroke:#f60,stroke-width:3px
 class LS,DB,ME new

@@ -1,11 +1,11 @@
 flowchart LR
 CL[Client app] -- "POST /uploads, complete" --> API[API servers: presign, complete, check by image]
 CL -- "PUT parts, presigned, resumable" --> OS[(Object store: staging/upload_id, blobs/blob_id)]
-API -- "job keyed by upload_id" --> Q[Processing queue]
-Q --> W[Workers: validate, strip metadata, SHA-256]
+Q[Processing queue] --> W[Workers: validate, strip metadata, SHA-256, outbox relay]
+W -- "relay job outbox rows, keyed by upload_id" --> Q
 W -- "read staged bytes, copy new content to blobs/" --> OS
 W -- "hash to blob + ref, then image to blob_id" --> DB[(SQL database: images by owner, blobs + refs by hash)]
-API --> DB
+API -- "image row + job outbox, one transaction" --> DB
 V[Viewer] -- "GET /images/image_id" --> API
 API -- "resize on every read" --> OS
 classDef new stroke:#f60,stroke-width:3px

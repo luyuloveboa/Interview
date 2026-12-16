@@ -30,7 +30,7 @@ Below the line: personalized suggestions (your own history), spelling correction
 
 **Core**
 
-- GET /suggest?q=<prefix>&locale=en-US → {suggestions: [{query}] (≤ 10)} (scores are not exposed). Cache-Control (CDN-cacheable only for 1–3 character prefixes) lets the CDN cache by (locale, prefix); other prefixes get a browser-only max-age
+- GET /suggest?q=<prefix>&locale=en-US → {suggestions: [{query}] (≤ 10)} (scores are not exposed). Cache-Control: browser-only max-age \~2 min
 - The prefix is normalized first (lowercase, trimmed, Unicode-normalized), so "New York" and "new york " share results
 
 **Input**
@@ -91,9 +91,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** the batch job builds a prefix index with the answers precomputed; every Suggestion server holds all of it in memory
 
 - Scoring: distinct searchers per query per day, exponentially decayed (half-life \~7 days), so last month's hot query fades. The builder reads yesterday's score file from S3, decays it, adds the day's counts and writes it back beside the snapshot, so no Queries DB is needed
-- The Index builder (Spark, daily) keeps \~100M queries above a minimum of distinct searchers (DD4) and builds a trie per locale; each node stores its \~12 best query ids (12 so a takedown or two still leaves 10). Each query is offered to all its prefixes, so lookup is correct at any length (queries over \~20 chars, assumed \~5% at \~10 extra chars, add only their tail nodes: ≈ +15M)
+- The Index builder (Spark, daily) keeps \~100M queries above a minimum of distinct searchers (DD4) and builds a trie per locale; each node stores its \~12 best query ids (12 so a takedown or two still leaves 10). Each query is offered to all its prefixes, so lookup is correct at any length
 - Output: an immutable, versioned snapshot in S3 (array-packed trie, top-\~12 lists, query strings and scores)
-- Size: largest locale (\~30M queries) ≈ \~165M nodes × (12 × 4 B + overhead) + strings ≈ 11–17 GB: fits in RAM. Servers are grouped by locale with RAM for 2× the snapshot; no sharding inside a group
+- Size: largest locale (\~30M queries): assume \~5 new nodes per query after prefix sharing ≈ 150M, plus tail nodes for the \~5% over 20 chars at \~10 chars each (30M × 5% × 10 ≈ 15M) ≈ \~165M nodes × (12 × 4 B + overhead) + strings ≈ 11–17 GB: fits in RAM. Servers are grouped by locale with RAM for 2× the snapshot; no sharding inside a group
 - Lookup = walk the trie by the prefix and return the node's 10: microseconds
 - Deploy: load the new snapshot beside the old one and swap a pointer; roll back by pointing at the previous version
 
@@ -117,13 +117,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - For each of a boosted query's prefixes the job publishes that prefix's boosted set (a few queries, scores; empty when none is left) to a Kafka topic compacted by (locale, prefix). Windows slide each minute, so every active boosted prefix is re-emitted each minute with decay applied then; each entry has TTL = emission + 10 min, so a decayed rank is re-scored or dropped within 10 min
 - Each server keeps prefix → boosted set in a map. Per request: take the trie node's \~12, add the unexpired boosted entries (a query in both keeps the higher score), return the top 10 by score
 - Size: ≤ \~1M boosted prefixes × \~200 B ≈ 200 MB per server
-- Freshness: 5-min windows sliding each minute + \~1 min to propagate + CDN 1 min and client \~2 min caches (DD3) ≈ \~10 min at worst
+- Freshness: 5-min windows sliding each minute + \~1 min to propagate + client \~2 min cache (DD3) ≈ \~8 min at worst
 
 **When things fail:** the Trending job is down → boosted entries expire and the trie answers alone; trends are late. A restarting server reads the compacted topic from the start
 
 **Trade-off:** I chose merging a small boosted set at read time because it applies in seconds, never depends on which snapshot a server has loaded, and costs \~200 MB. A full replacement top 10 per prefix, tied to a snapshot version, also works and is better when ranking needs signals beyond one score; I'd switch then.
 
-**In the interview:** "I don't rebuild the trie for trends. A Flink job counts distinct searchers per query in 5-minute windows. A query far above its usual rate gets a score in the trie's units, if it has at least 50 searchers and passes the classifier. For each of its prefixes the job publishes that prefix's boosted set to a compacted Kafka topic, re-emitted every minute, and each entry expires 10 minutes after emission. Servers keep a map of boosted sets and per request merge them with the trie's 12, returning the top 10 by score. I chose a read-time merge over a full replacement top 10 tied to a snapshot version because it applies in seconds; I'd switch if ranking needed more than one score. If the job dies, boosts expire and the trie answers alone. Here I'd do the math: at most 1M boosted prefixes at 200 bytes is 200 MB per server, and 5-minute windows plus propagation and caches give about 10 minutes."
+**In the interview:** "I don't rebuild the trie for trends. A Flink job counts distinct searchers per query in 5-minute windows. A query far above its usual rate gets a score in the trie's units, if it has at least 50 searchers and passes the classifier. For each of its prefixes the job publishes that prefix's boosted set to a compacted Kafka topic, re-emitted every minute, and each entry expires 10 minutes after emission. Servers keep a map of boosted sets and per request merge them with the trie's 12, returning the top 10 by score. I chose a read-time merge over a full replacement top 10 tied to a snapshot version because it applies in seconds; I'd switch if ranking needed more than one score. If the job dies, boosts expire and the trie answers alone. Here I'd do the math: at most 1M boosted prefixes at 200 bytes is 200 MB per server, and 5-minute windows plus a minute to propagate and the 2-minute client cache give about 8 minutes."
 
 ### Step 3 · DD3 1.5M requests/s under 100 ms
 
@@ -133,18 +133,17 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** \~1.5M requests/s and a < 100 ms budget, of which the network to a far-away region alone can take most
 
-**Changed:** fewer requests from the client, a CDN for short prefixes, servers in every region
+**Changed:** fewer requests from the client, servers in every region
 
 - Client: \~150 ms debounce (keeps it at \~5 requests per search, not \~15), drop out-of-order responses, cache results per prefix for \~2 min so backspace costs nothing
-- CDN: 1–3 character prefixes (a few hundred thousand keys per locale) are the hottest and the same for everyone; served with a \~1 min TTL, they take an assumed \~30–40% of requests. Longer prefixes go to the servers
 - Servers in every region behind geo-DNS/anycast; snapshots replicated to each region's S3, the boosted-set topic mirrored to a regional Kafka (\~1 s more); latency is the distance to the nearest region
-- Size: \~1M req/s after the CDN ÷ \~50k req/s per server ≈ 20 servers of load; every region runs every locale group at N+1, so a few hundred in all, with an L7 load balancer routing by locale
+- Size: \~1.5M req/s at peak ÷ \~50k req/s per server ≈ 30 servers of load; every region runs every locale group at N+1, so a few hundred in all, with an L7 load balancer routing by locale
 
-**When things fail:** a region is down → geo-DNS sends users to the next region (slower, still working); the CDN keeps serving short prefixes
+**When things fail:** a region is down → geo-DNS sends users to the next region (slower, still working); client caches keep recent prefixes working meanwhile
 
-**Trade-off:** I chose the CDN for 1–3 character prefixes only because they're the hottest keys, the same for everyone, and a 1 min TTL keeps trends fresh. Caching every prefix at the edge also works and is better when servers are the bottleneck; I'd switch if long-prefix hit rates were high, but it delays trends and takedowns.
+**Trade-off:** I chose regional in-memory servers plus client caching over a CDN because the servers already answer in microseconds near every user, and a CDN would add a purge path for takedowns and a minute of staleness. An edge cache for 1 to 3 character prefixes (the hottest keys, the same for everyone) also works; I'd add it if origin load or far-region latency missed the 100 ms target.
 
-**In the interview:** "The cheapest request is the one never sent. The client debounces about 150 ms, which keeps it at 5 requests per search instead of 15, and caches each prefix for 2 minutes, so backspace is free. The CDN serves 1 to 3 character prefixes, the hottest keys and the same for everyone, with a 1-minute TTL, taking an assumed 30 to 40 percent. The rest goes to in-memory servers in every region behind geo-DNS, so latency is just distance. I chose the CDN for short prefixes only over caching every prefix at the edge because a 1-minute TTL keeps trends and takedowns fresh; I'd cache more if long-prefix hit rates were high. If a region is down, geo-DNS sends users to the next one, slower but working. Here I'd do the math: 1.5M a second minus the CDN is about 1M, and at 50k per server that's about 20 servers of load, a few hundred with every locale at N plus 1."
+**In the interview:** "The cheapest request is the one never sent. The client debounces about 150 ms, which keeps it at 5 requests per search instead of 15, drops out-of-order responses, and caches each prefix for 2 minutes, so backspace is free. Every request then goes to in-memory servers in the nearest region behind geo-DNS, so latency is just the distance to that region. I chose regional servers plus the client cache over a CDN because the servers already answer near every user, and a CDN would add a purge path for takedowns and another minute of staleness; I'd add an edge cache for 1 to 3 character prefixes if origin load or far-region latency missed 100 ms. If a region is down, geo-DNS sends users to the next one, slower but working. Here I'd do the math: 1.5M requests a second at peak divided by 50k per server is about 30 servers of load, and a few hundred in all with every locale group at N plus 1 in every region."
 
 ### Step 4 · DD4 Safe, private, hard to game
 
@@ -159,10 +158,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Privacy: a query is suggested only if ≥ \~50 distinct searchers (searcher_id) searched it (k-anonymity)
 - Gaming: scores count distinct searchers; accounts or logged-out cookies under \~7 days old don't count and each hashed ip_prefix counts at most a few times, so one bot repeating a query doesn't move it; spikes from new or similar accounts get no boost
 - Content: a blocklist and a classifier (offensive, adult, violent, hateful, defaming a person) run when building the snapshot and before any boost is published
-- Takedown: trust and safety add a query or pattern to the blocklist file in S3; servers poll it every \~30 s and drop matches from each response, the query's own 1–3 character prefixes are purged from the CDN (≤ 3 keys per locale, e.g. 'b', 'ba', 'bad'), client caches expire within \~2 min. A broad pattern may leave some lists short of 10 until the next daily build
+- Takedown: trust and safety add a query or pattern to the blocklist file in S3; servers poll it every \~30 s and drop matches from each response; client caches expire within \~2 min. A broad pattern may leave some lists short of 10 until the next daily build
 
 **When things fail:** the classifier is down → the Trending job stops publishing boosts (fails closed); the snapshot keeps serving. S3 unreachable → servers keep the last blocklist they loaded
 
 **Trade-off:** I chose filtering at build time plus a polled blocklist because the read path stays a lookup, the file is tiny, and 30 s meets "takedowns take effect within a few minutes". Pushing takedowns over a stream also works and is better when takedowns must land in seconds; I'd switch if legal required faster removal.
 
-**In the interview:** "I filter at build time and in the Trending job, so reads stay a lookup. Privacy: a query is suggested only after at least 50 distinct searchers. Gaming: scores count distinct searchers, a hashed user id or, logged out, a cookie; ids under 7 days old don't count, and each hashed IP prefix counts only a few times, so one bot can't move it. Content: a blocklist and a classifier run before the snapshot or any boost ships. For takedowns, a query goes into a blocklist file in S3 that servers poll every 30 seconds, and its few short prefixes are purged from the CDN. I chose a polled file over pushing takedowns on a stream because it's tiny and simple; I'd switch if legal needed removal in seconds. If the classifier is down, boosts stop. Here I'd do the math: a 30-second poll plus the purge clears servers and the CDN within a minute, and 2-minute client caches make it 2 to 3 minutes everywhere, inside our target."
+**In the interview:** "I filter at build time and in the Trending job, so reads stay a lookup. Privacy: a query is suggested only after at least 50 distinct searchers. Gaming: scores count distinct searchers, a hashed user id or, logged out, a cookie; ids under 7 days old don't count, and each hashed IP prefix counts only a few times, so one bot can't move it. Content: a blocklist and a classifier run before the snapshot or any boost ships. For takedowns, a query goes into a blocklist file in S3 that servers poll every 30 seconds, and client caches expire within 2 minutes. I chose a polled file over pushing takedowns on a stream because it's tiny and simple; I'd switch if legal needed removal in seconds. If the classifier is down, boosts stop. Here I'd do the math: a 30-second poll clears every server within a minute, and 2-minute client caches make it 2 to 3 minutes everywhere, inside our target."

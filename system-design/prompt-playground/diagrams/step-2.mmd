@@ -1,7 +1,7 @@
 flowchart LR
 FE[Browser SPA: hashes docs, uploads missing parts] -- "save draft, check missing hashes" --> API[API servers: confirm uploads, part cache, weekly blob GC]
 FE -- "presigned PUT, missing parts only" --> OBJ[(Object store: parts and outputs over 16 KB)]
-API -- "draft row, versions, small blobs, GC mark" --> PG[(Postgres: drafts, versions, blobs, share links)]
+API -- "draft row, versions, small blobs, GC of uncommitted blobs" --> PG[(Postgres: drafts, versions, blobs, share links)]
 API -- "parts by hash, long outputs, GC sweep" --> OBJ
 API -- "stream" --> GW[LLM gateway: org limits, metering]
 GW --> M[Model APIs]

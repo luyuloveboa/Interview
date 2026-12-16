@@ -93,9 +93,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The insert is conditional on the code not existing (primary key), the final guard; if a custom alias already took that code, use the next id
 - Custom alias: insert with the alias as the code; if it exists → 409 "alias taken", unless it already maps to the same long_url (a retry after a lost response) → return that link
 
-**Trade-off:** I chose a Postgres sequence because creates are \~12/s, the sequence is durable and fails over with the DB, and it adds no component. A Redis counter or Snowflake-style ids also work and are better when ids must come from many databases or regions; I'd switch if we sharded writes.
+**Size:** 62^7 ≈ 3.5T codes for 1B links; 1M creates/day ≈ 12/s, so one nextval (1,000 ids) every \~80 s
 
 **When things fail:** an instance crashes holding unused ids → those ids are never used; gaps are fine. A promoted replica continues the sequence; the primary key catches any id reissued
+
+**Trade-off:** I chose a Postgres sequence because creates are \~12/s, the sequence is durable and fails over with the DB, and it adds no component. A Redis counter or Snowflake-style ids also work and are better when ids must come from many databases or regions; I'd switch if we sharded writes.
 
 **In the interview:** "I make codes from a Postgres sequence with increment by 1000, so one nextval reserves 1,000 ids a server hands out from memory. Sequential codes are guessable, so the id goes through a small Feistel cipher first, still one code per id, then base62, 7 characters. I chose a counter over hashing or random codes because it's unique by construction, and a Postgres sequence because it fails over with the database and adds no component; I'd switch to Snowflake-style ids if we sharded writes. The primary key is the final guard: if a custom alias already took that code, I use the next id, and a custom alias that exists gets a 409 unless it maps to the same long URL, which is a retry. A crashed server just leaves a gap. Here I'd do the math: 62 to the 7th is about 3.5 trillion codes for 1B links, and 1M creates a day is about 12 a second, so the sequence is barely touched."
 
@@ -117,9 +119,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** 1B links × \~500 bytes ≈ 500 GB; the \~20% that get almost all clicks (\~100 GB) fit a Redis cluster. At an assumed \~99% hit rate (CDN + Redis), 100k/s × 1% ≈ 1k DB reads/s at peak, easy for Postgres by primary key
 
-**Trade-off:** I chose cache-aside Redis plus a CDN because the hot set is \~100 GB and skewed, so hit rates are very high. Memcached works equally well; writing every new link into the cache is better only if fresh links get heavy traffic before their first miss.
-
 **When things fail:** a Redis node is lost → its keys miss and fall back to URL DB; the CDN is down → traffic goes straight to the URL service, which is sized for full load
+
+**Trade-off:** I chose cache-aside Redis plus a CDN because the hot set is \~100 GB and skewed, so hit rates are very high. Memcached works equally well; writing every new link into the cache is better only if fresh links get heavy traffic before their first miss.
 
 **In the interview:** "Creates are only 12 a second, so one stateless URL service serves both paths. It does cache-aside on Redis: on a miss read the database and fill with SET NX, for 24 hours or until expiry. A CDN caches 302s for popular codes for at most 5 minutes, never past expiry. I use 302, not 301, so we can still expire the link. Unknown codes are cached as not found for 10 seconds and 404s are rate-limited per IP, so guessing can't hammer the database. I chose cache-aside over writing every new link into the cache because traffic is skewed; I'd switch if fresh links got heavy traffic before their first miss. A lost Redis node falls back to the database. Here I'd do the math: 1B links at 500 bytes is 500 GB; the hot 20%, 100 GB, fits one Redis cluster, and at an assumed 99% hit rate, 100k redirects a second leave about 1k database reads a second."
 
@@ -133,20 +135,21 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** URL DB gets one in-region synchronous standby and an async read replica in every region; URL service and cache run in every region
 
-- Size: 1B links × \~500 bytes ≈ 500 GB fits one Postgres primary; writes are \~12/s (peaks of a few hundred)
 - Each region has URL service instances, a Redis cache and a read replica; redirects stay in the region
-- A fresh link may not have reached a region's replica yet: if the cache and the replica both miss, the URL service reads the primary before answering 404 (rare: new links, guessed codes, rate-limited)
+- A fresh link may not have reached a region's replica yet: if the cache and the replica both miss, the URL service reads the primary before answering 404 (rare: new links, guessed codes, rate-limited). These fallback reads share a per-region budget (assumed \~200/s, a token bucket split across that region's URL service instances); over it, answer 404 and cache it 10 s. Only links created a second or so ago need the fallback, so a flood of random codes can't load the primary
 - Creates go to the primary; the in-region synchronous standby has every confirmed link, so a failover loses nothing
 - If writes or size grow 10×, shard by hash of short_code or move to a key-value store (DynamoDB, Cassandra)
 
-**Trade-off:** I chose one sync standby plus async regional replicas because creates are rare and redirects tolerate a second of lag, with a primary read as fallback. A second sync standby in another region is better if a whole-region loss must lose zero links; I'd add it if that became a requirement.
+**Size:** 1B links × \~500 bytes ≈ 500 GB fits one Postgres primary; writes are \~12/s (peaks of a few hundred)
 
 **When things fail:**
 
 - Primary down → the standby is promoted in \~30 s; creates fail briefly, redirects continue from replicas and caches
 - A whole region down → DNS sends redirects to the next region. If it's the primary's region, a remote replica is promoted: the last seconds of creates may be lost, and the sequence is bumped (+1M) so no code is reused
 
-**In the interview:** "Here I'd do the math first: 1B links at 500 bytes is about 500 GB and writes are about 12 a second, so one Postgres primary is enough. For availability it gets an in-region synchronous standby, so a failover loses no confirmed link, and every region gets an async read replica, URL service instances and Redis, so redirects stay local. A fresh link may not have reached the local replica, so if cache and replica both miss, the URL service reads the primary before answering 404. I chose async regional replicas over a second sync standby in another region because creates are rare and redirects tolerate a second of lag; I'd add one if losing a region had to lose zero links. If the primary dies, the standby is promoted in about 30 seconds; only creates fail briefly. If the primary's whole region goes, a remote replica is promoted, the last seconds of creates may be lost, and the sequence is bumped by 1M so no code is reused."
+**Trade-off:** I chose one sync standby plus async regional replicas because creates are rare and redirects tolerate a second of lag, with a primary read as fallback. A second sync standby in another region is better if a whole-region loss must lose zero links; I'd add it if that became a requirement.
+
+**In the interview:** "Here I'd do the math first: 1B links at 500 bytes is about 500 GB and writes are about 12 a second, so one Postgres primary is enough. For availability it gets an in-region synchronous standby, so a failover loses no confirmed link, and every region gets an async read replica, URL service and Redis, so redirects stay local. A fresh link may not have reached the local replica, so if cache and replica both miss, the URL service reads the primary before answering 404, within a per-region budget so random codes can't flood it. I chose async regional replicas over a second sync standby in another region because creates are rare and redirects tolerate a second of lag; I'd add one if losing a region had to lose zero links. A dead primary's standby is promoted in about 30 seconds. If the primary's whole region goes, a remote replica is promoted, losing the last seconds of creates, and the sequence is bumped by 1M so no code is reused."
 
 ### Step 4 · DD4 Expiration, custom aliases, abuse
 
@@ -164,8 +167,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Abuse: on create, the long URL is checked against a malicious-URL list (e.g. Google Safe Browsing, not drawn); the gateway rate-limits creates per IP
 - Takedown: status = disabled on the primary, the disabled entry is written into every region's cache (fills use SET NX, so a lagging replica can't bring the old URL back), then the CDN is purged
 
-**Trade-off:** I chose to check expiry on every read and keep expired rows because storage is small and no job can fall behind. A cleanup job that deletes expired rows is better if storage grows a lot; I'd add one past several TB, keeping a tombstone so codes are never reused.
-
 **When things fail:** Safe Browsing unreachable → creates are allowed and re-checked by a later batch; a region's cache write on takedown fails → retried, CDN purge still applies
+
+**Trade-off:** I chose to check expiry on every read and keep expired rows because storage is small and no job can fall behind. A cleanup job that deletes expired rows is better if storage grows a lot; I'd add one past several TB, keeping a tombstone so codes are never reused.
 
 **In the interview:** "Expiry needs no job: every redirect checks expires_at and status, and an expired link gets a 410. Cached 302s never outlive expires_at, and the 410 itself is cached long. Rows are never deleted, so a code is never handed out again. I chose that over a cleanup job because storage is small and a job can fall behind; I'd add one past several TB, keeping a tombstone. Custom aliases are 3 to 30 characters from a fixed set, with reserved words like admin blocked. On create, the long URL is checked against a malicious-URL list like Safe Browsing and the gateway rate-limits per IP; if Safe Browsing is down, creates go through and a later batch re-checks them. Takedown sets status disabled on the primary, writes the disabled entry into every region's cache, so a lagging replica can't bring the old URL back, and purges the CDN. Here I'd do the math: 1B rows at 500 bytes is about 500 GB, so keeping expired rows forever is cheap."

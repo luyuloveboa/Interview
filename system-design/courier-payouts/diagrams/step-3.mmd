@@ -4,7 +4,7 @@ LOG --> EARN[Earnings service: dedup, recompute day, diff, pay rules by day]
 EARN -- "event, day, delta: one txn" --> DB[(Ledger DB: double-entry ledger, payouts)]
 EARN -- "missing order after 30 min" --> ORD
 EARN -- "push day total" --> APP[Courier app]
-APP -- "cash out, cancel, payout state" --> API[API servers: accept any time, cancel unsent]
+APP -- "cash out, payout state" --> API[API servers: accept any time]
 API --> DB
 PW[Payout workers: breaker, instant first, weekly cron at Monday 00:00] -- "take requested payouts; weekly payout + hold" --> DB
 PW -- "same payout_id, under 200/s" --> PS[External payment service]

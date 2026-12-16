@@ -25,7 +25,7 @@ Out of scope: marketplace sellers, reviews, recommendations. E-books come as a f
 - **Pay exactly once:** a timeout or a failed publish never loses an order or charges it twice
 - **Fresh where it matters:** listings and the "in stock" badge may be a few minutes stale (5-minute cache), search results a few seconds; price and stock at checkout must be exact
 - **Browse survives a release:** a big release that slows checkout must not slow browsing
-- **Scale:** 10M titles, 50M daily visitors (\~30 requests each), \~50k browse/search requests per second at peak; \~200k orders a day (\~2.3/s average), and a big release spikes checkout to \~300/s for minutes. Browse requests outnumber checkout requests about 170 to 1 even at the checkout peak. So the write path is small and fits one Postgres primary (with a replica); the read path needs caching and a search index
+- **Scale:** 10M titles, 50M daily visitors (\~30 requests each), \~50k browse/search requests per second at peak; \~200k orders a day (\~2.3/s average), and a big release spikes checkout to \~300/s for minutes. Browse requests outnumber checkout requests about 170 to 1 even at the checkout peak. Cart writes, assuming \~10 per order, are \~25/s on average and \~3k/s at a release spike. So the write path is small and fits one Postgres primary (with a replica); the read path needs caching and a search index
 
 ### API
 
@@ -51,7 +51,7 @@ Auth: customers sign in; the card itself goes straight to the payment provider a
 - **book**: isbn PK, title, authors, price_cents, version, ...
 - **inventory**: (isbn, warehouse_id), on_hand, reserved; available = on_hand − reserved
 - **cart**: (user_id, isbn), qty
-- **orders**: id, user_id, idempotency_key (unique with user_id), status, total_cents, payment_intent_id, expires_at. States: PENDING_PAYMENT → PAID → FULFILLING → SHIPPED, with PENDING_PAYMENT → CANCELLED (hold expired, or replaced by a new checkout, DD2), PAID → REFUNDED, and CANCELLED → REFUNDED for the rare charge the provider reports after a cancel. A declined card does not cancel: the order stays PENDING_PAYMENT so the customer can try another card
+- **orders**: id, user_id, idempotency_key (unique with user_id), status, total_cents, payment_intent_id, expires_at. States: PENDING_PAYMENT → PAID → FULFILLING → SHIPPED, with PENDING_PAYMENT → CANCELLED (hold expired, or replaced by a new checkout, DD2), and CANCELLED → REFUNDED for the rare charge the provider reports after a cancel. A declined card does not cancel: the order stays PENDING_PAYMENT so the customer can try another card
 - **order_line**: (order_id, isbn), qty, price_cents
 
 **Used by the deep dives**
@@ -75,7 +75,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 3 · pay:** the API charges the card at the provider, then writes the order and decrements on_hand in one transaction
 
-**Core 4 · ship:** after the commit the API publishes "order paid" to a topic; fulfilment reads its queue and ships from a warehouse
+**Core 4 · ship:** after the commit the API publishes "order paid" to fulfilment's queue, which fulfilment reads and ships from a warehouse
 
 **Why one Postgres:** the write path is small (\~2.3 orders/s, \~300/s at a spike) and stock, orders and payments need to change together in transactions
 
@@ -109,7 +109,7 @@ UPDATE inventory SET reserved = reserved + :qty
 
 - Two customers racing for the last copy: the row lock serializes them, the second update matches 0 rows, and the second customer is told before paying. No overselling, no distributed lock
 - Releasing exactly once: every release is `UPDATE reservation SET status = 'RELEASED' WHERE id = ? AND status = 'HELD'`, and reserved is decremented only if that changed a row, in the same transaction as the order's own conditional update. There is one release path for HELD reservations, "cancel the intent at the provider, then release," used by the sweeper and by a new checkout that replaces an open order (DD2), so a retried sweep releases nothing twice. Releases touch inventory rows in the same (isbn, warehouse_id) order as checkout, so they never deadlock
-- Payment success moves HELD to COMMITTED the same way; shipping decrements on_hand and reserved; a refund before shipping releases the COMMITTED reservation with the same kind of conditional update
+- Payment success moves HELD to COMMITTED the same way; shipping decrements on_hand and reserved
 - Expiry: the sweeper picks orders still PENDING_PAYMENT after orders.expires_at (on the order, so e-book orders expire too). Before releasing, it cancels the order's payment intent at the provider. If the cancel works, nobody can pay later, so it releases the hold and cancels the order. If the provider says the payment succeeded, it marks the order PAID. That closes the "paid after the hold expired" hole without a CANCELLED to PAID path. The same provider check also settles orders whose payment result we never heard, so there is no separate reconciliation job
 
 **Size:** a big release is 300 checkouts a second on one ISBN, so 300 updates a second on one row. Each lock is held until the commit is flushed, 1 to 3 ms with a synchronous replica, so that is near what one row can take. If a release is bigger than that, I split that title's stock into N bucket rows and pick one at random; on 0 rows it tries the other buckets before saying sold out, and listings show the sum
@@ -141,7 +141,7 @@ UPDATE inventory SET reserved = reserved + :qty
   3. The hold cannot expire under an in-flight payment, because the sweeper cancels the intent first and waits while it is processing. If the provider ever reports a charge on a cancelled order anyway (rare), the webhook handler calls the provider's refund with key refund:{order_id} and answers 2xx only after that call succeeds, so the provider's webhook retries repeat the same key; the order moves to REFUNDED when the refund webhook confirms it. No refund queue or worker is needed
 - "The DB insert succeeds but the SQS publish fails": never publish in a second step. The PAID update and an outbox row commit in one transaction; a relay job in the API instances (several can run with `FOR UPDATE SKIP LOCKED`) reads unsent rows, publishes, and marks them sent
 - Duplicates come from two places: a crash between publish and mark, and SQS itself, which delivers at least once. So consumers dedupe on (order_id, event): fulfilment's shipment table has a unique key on the order id, inserted in the same transaction as its work, so the second copy is a no-op
-- SNS sends each event to one queue per consumer, because a single SQS message goes to only one consumer
+- The relay sends order events straight to fulfilment's SQS queue; a topic (SNS) in front of it is added only when a second consumer, such as email, appears
 
 **Size:** \~200k orders/day ≈ 2.3/s, \~300/s at a release spike → at most \~300 outbox rows/s (one PAID row per order) and about as many provider webhooks; small for one Postgres primary
 
@@ -163,7 +163,7 @@ UPDATE inventory SET reserved = reserved + :qty
 
 **Added:** a CDN, a cache (5 minutes) and a search index fed through the existing outbox; cache misses read the existing Postgres replica; checkout gets its own API instances, which also run the sweeper and relay jobs
 
-- What can be stale: title, description, images, search results and the "in stock" badge on a listing. These come from the CDN, the cache (5 minutes) and the search index. On a cache miss the browse API reads the Postgres replica and fills the cache: at a \~95% hit rate that is \~2.5k reads/s at peak, easy for one replica, and none of it touches the primary. Catalog and price changes already write outbox rows, and the outbox relay writes those straight to the search index with the row's version, usually within seconds; order events still go to SNS. No indexer queue or service
+- What can be stale: title, description, images, search results and the "in stock" badge on a listing. These come from the CDN, the cache (5 minutes) and the search index. On a cache miss the browse API reads the Postgres replica and fills the cache: at a \~95% hit rate that is \~2.5k reads/s at peak, easy for one replica, and none of it touches the primary. Catalog and price changes already write outbox rows, and the outbox relay writes those straight to the search index with the row's version, usually within seconds; order events still go to fulfilment's queue. No indexer queue or service
 - What must be fresh: price and stock at checkout. The checkout step re-reads both from Postgres. If the price changed since the page was cached, the customer sees the new price and confirms again; if the stock is gone, the conditional update in DD1 says so
 - Availability on listings: the badge reads a coarse value from the cache: "in stock," "only a few left" (fewer than 5), "out of stock." Search results take each book's badge from the same cache by isbn. Coarse values change rarely, so caching them is safe, and a wrong badge is corrected at checkout
 - What breaks first on a big release: the product page and search get the traffic first; both are cache and CDN hits, so they hold. Checkout is the real limit, so it runs on its own API instances, and browse keeps working even when checkout is slow

@@ -25,7 +25,7 @@ Out of scope: range scans, multi-key transactions, secondary indexes, multi-regi
 - **Durability:** an acknowledged write survives the loss of any one node or one whole AZ
 - **Availability:** 99.99%; keeps serving reads and writes with one AZ down
 - **Consistency:** a get returns the latest acknowledged put (linearizable per key; chosen in DD2)
-- **Scale (assumed):** 100 TB of data before replication; keys \~100 B, values \~1 KB → \~100 billion keys; 1M ops/s at peak, 80% get / 20% put or delete (\~200k writes/s); 3 AZs in one region
+- **Scale (assumed):** 100 TB of data before replication; keys \~100 B, values \~1 KB → \~100 billion keys; 1M ops/s at peak, 80% get / 20% put or delete (\~200k writes/s); 3 AZs in one region; nodes with NVMe SSDs
 
 ### API
 
@@ -115,7 +115,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - put / delete → the shard's leader appends it to its Raft log and sends it to both followers; committed once 2 of 3 have it on disk (fsync, batched), then applied and acked. A delete is a tombstone write
 - get → the leader answers from its own data while it holds a leader lease: 0.9 s from when its last acked heartbeat was sent, on a monotonic clock, shorter than the ≥1 s election timeout minus clock drift. A read costs no extra round trip and is never stale
-- version = the write's Raft log index; a conditional put checks the leader's latest log entry for the key, pending ones included; split children start at the parent's index, so versions never go back. Retry after a lost ack: a plain put is safe to repeat; a conditional put that gets a version mismatch re-gets the key: if the value is its own write, it succeeded; otherwise the outcome is unknown (a later write may have replaced it), so it is not simply reported as failed
+- version = the write's Raft log index; a conditional put checks the leader's latest log entry for the key, pending ones included; split children start at the parent's index, so versions never go back. Retry after a lost ack: a plain put is safe to repeat; a retried conditional put that sees a version mismatch returns 'outcome unknown' (its first try may have applied), and the client re-gets the key to decide; equal values can't prove the write was ours
 - The Metadata service spreads leaders evenly (each node leads \~1/3 of its shards). One hot key can't be split: its shard's leader moves to a lightly loaded node; past one leader's capacity the application caches it. Nodes coalesce Raft heartbeats per node pair, and all shards on a node share one batched WAL fsync
 
 **Size:** write ≈ cross-AZ round trip \~1 ms + fsync \~1 ms ≈ 2 ms (\~5 ms p99 with batching); \~1M ops/s / 100 nodes ≈ 10k client ops/s led per node; 200k writes/s × 3 / 100 ≈ 6k writes/s applied per node
@@ -142,7 +142,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Index blocks and bloom filters stay in RAM; a block cache keeps hot data
 - The hash prefix makes a shard (a hash range) one contiguous key range: a split is just a new boundary, a move streams its key range into new SSTables that the target ingests, a drop is one range delete. The cost: key order is lost, so the store serves point get / put / delete only, no ordered range scans by key (out of scope); a client needing them keeps its own index
 
-**Size:** RAM per node: blooms 3B keys × 10 bits ≈ 4 GB + index 3 TB / 16 KB blocks ≈ 190M entries × \~40 B (assumed per entry) ≈ 8 GB, vs \~100 GB per node in Step 0; writes 6k/s × 1 KB × \~15 write amp ≈ 90 MB/s of disk per node
+**Size:** RAM per node: blooms 3B keys × 10 bits ≈ 4 GB + index 3 TB / 16 KB blocks ≈ 190M entries × \~40 B (assumed per entry) ≈ 8 GB, vs \~100 GB per node in Step 0; writes 6k/s × 1 KB × \~15 write amp ≈ 90 MB/s of disk per node; gets: 800k/s ÷ 100 nodes ≈ 8k block reads/s per node (minus block-cache hits), far under an NVMe drive's 100k+ IOPS (assumed)
 
 **When things fail:** crash → replay the Raft log after the last flushed index; a block fails its checksum → the replica is rebuilt from a peer (DD4)
 

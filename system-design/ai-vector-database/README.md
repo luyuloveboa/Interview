@@ -97,7 +97,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - PQ: each vector is cut into dims/8 pieces of 8 dims, each coded as 1 byte → 128 B at 1024 dims (32× smaller)
 - Query: compare with the centroids, scan the nearest \~64 lists (\~200k codes, 26 MB) with lookup tables (\~5 ms on one core), keep the best \~200
 - Re-rank those 200 with full vectors read from local NVMe (200 × 4 KB in parallel ≈ 1–2 ms), return the top k
-- Weekly, a cron in the Vector API takes, per collection, \~1k of the collection's own stored vectors as test queries (no query log needed) and compares the index's top 10 with exact results from one batched scan of the full vectors on the Index nodes (all 1k queries share one read, so 4 TB once for the largest 1B-vector collection, not 1k times), each query excluding itself; every API instance runs the cron, but only the one whose conditional update moves the collection's recall_checked_at forward a week does the check, so each collection is scanned once a week: recall@10 < 0.95 → raise lists probed / re-rank depth; > 0.98 with p99 headroom → lower them. The values live as nprobe and rerank_depth on the collection row in the Metadata DB; the API sends them with each query
+- Weekly, per collection, one API instance (the one whose conditional update moves recall_checked_at forward a week) runs \~1k of the collection's own vectors as queries, each excluding itself, against one batched exact scan of the full vectors (one read, 4 TB once for the largest collection): recall@10 < 0.95 → raise nprobe / rerank_depth; > 0.98 with p99 headroom → lower them. Both live on the collection row; the API sends them with each query
 
 **Size:** 10B × (128 B code + 8 B id) ≈ 1.4 TB RAM per copy (vs \~41 TB for HNSW); 40 TB of full vectors on NVMe; the weekly recall check reads each collection's full vectors once
 
@@ -122,7 +122,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Query: the Router finds the collection's shards (map cached from Postgres), sends to one replica of each, each returns its top k, the Router merges them
 - Tail latency: no answer by \~15 ms (p95) → send the same request to another replica; past the deadline, return partial results, flagged
 
-**Size:** 10B / 50M = 200 shards; a node with 256 GB RAM + 8 TB NVMe holds \~20 (\~140 GB codes, \~4 TB vectors) → \~10 nodes per copy, \~30 with 3 replicas. Kafka keeps 6 h: a replay starts at the manifest's offset, at most \~10 min old (DD3), so 6 h covers a stalled sealer for hours; 50k upserts/s × 4 KB × 21,600 s ≈ 4.3 TB per copy, \~13 TB at replication factor 3
+**Size:** 10B / 50M = 200 shards; a node with 256 GB RAM + 8 TB NVMe holds \~20 (\~140 GB codes, \~4 TB vectors) → \~10 nodes per copy, \~30 with 3 replicas. CPU: assume most queries hit 1 shard (most tenants < 1M vectors), so 20k/s × \~5 ms (DD1) ≈ 100 cores across 30 nodes; a query on a 1B-vector collection hits 20 shards (\~100 core-ms), which is why the largest tenants get dedicated nodes (DD4). Kafka keeps 6 h: a replay starts at the manifest's offset, at most \~10 min old (DD3), so 6 h covers a stalled sealer for hours; 50k upserts/s × 4 KB × 21,600 s ≈ 4.3 TB per copy, \~13 TB at replication factor 3
 
 **When things fail:** replica down → health checks drop it, the Router uses the others; its replacement loads segments (DD3) and replays the log from the manifest's offset; Kafka keeps 6 h, and an alert fires if a shard's last seal is over 1 h old
 
@@ -134,9 +134,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 ![Step 3 · DD3 Fresh writes and deletes: segments, tombstones](diagrams/step-3.png)
 
-#### DD3 · New vectors in seconds, deletes at once
+#### DD3 · New vectors in seconds, deletes that stay deleted
 
-**Problem:** new vectors must be searchable in seconds, but IVF-PQ needs trained centroids; deletes and overwrites must vanish at once
+**Problem:** new vectors must be searchable in seconds, but IVF-PQ needs trained centroids; deletes and overwrites must stop showing within \~2 s and never come back
 
 **Changed:** each shard = a small mutable segment + immutable IVF-PQ segments in S3; tombstones; compaction
 
@@ -165,7 +165,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** metadata bitmaps per segment, filtering during the scan, tenant partitions, quotas in the Router
 
-- Each segment keeps an inverted index on indexed fields (value → roaring bitmap of rows); a filter becomes one bitmap, ANDed with the delete bitmap
+- Each segment keeps an inverted index on indexed fields (value → roaring bitmap of rows); a range is the OR of the bitmaps of the values in it, with high-cardinality numbers bucketed (e.g. by day) and the edge buckets checked per row; a filter becomes one bitmap, ANDed with the delete bitmap
 - Pre-filter in the scan: IVF skips codes whose bit is 0 and probes more lists until it has \~200 candidates
 - Very selective (< \~1%) → skip IVF, scan the matching PQ codes, then re-rank; in the mutable HNSW, brute-force the matching rows (< \~1.5k at < 1%): k results whenever k exist
 - Shared shards: the Router always adds collection_id = X from the API key; past \~5M vectors a collection gets its own segments; past 50M it moves to its own shards: their replicas load its rows from the shared segments and tail the old partition (its writes only) until caught up, then the Router pauses its writes for a moment, flips the shard map once the new shards reach the old partition's last offset, and a filter tombstone removes it from the old shard

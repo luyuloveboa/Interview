@@ -1,9 +1,9 @@
 flowchart LR
 US[User] -- "submit, get MP4" --> API[API servers: admission control, wait estimate]
-API -- "insert job" --> PG[(Jobs DB: state per stage, lease)]
+API -- "insert job, read queue stats" --> PG[(Jobs DB: state per stage, lease)]
 CPU1[Prompt check + text encode: small GPUs] -- "SKIP LOCKED claim, advance" --> PG
-CPU1 -- "text embedding" --> S3[(Object store: per-attempt outputs, orphan sweep)]
-SCH[Denoise scheduler: tier shares, user caps, backfill] -- "jobs ready to denoise" --> PG
+CPU1 -- "text embedding" --> S3[(Object store: per-attempt outputs, tmp/ expires in 1 day)]
+SCH[Denoise scheduler: tier shares, user caps, backfill] -- "poll ready jobs, write queue position" --> PG
 SCH -- "place on one node" --> DN[Denoise pool: H100 nodes, weights loaded]
 DN -. "heartbeat" .-> SCH
 DN -- "latents" --> S3
@@ -13,3 +13,4 @@ classDef new stroke:#f60,stroke-width:3px
 class API,SCH new
 classDef ext fill:#fff,stroke:#8c8c8c
 class US ext
+linkStyle 1,4 stroke:#f60,stroke-width:3px

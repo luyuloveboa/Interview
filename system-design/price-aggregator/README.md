@@ -30,7 +30,7 @@ Below the line: title or author search (assume a catalog maps it to an ISBN), se
 
 ### API
 
-- GET /search?isbn= → event stream (SSE): offers batches {seller, price, shipping, total, condition, age}, then done {answered, timed_out}
+- GET /search?isbn= → event stream (SSE): offers batches {seller, price, shipping, total, condition, age}, then done {full sorted offer list, answered, timed_out}
 - GET /offers/{isbn}/{seller_id}?live=true → the seller's price right now (checkout page)
 - POST /orders {isbn, seller_id, expected_total, address, payment_method, idempotency_key} → {order_id, state}
 - GET /orders/{order_id} → state, seller_order_id, reason
@@ -39,7 +39,7 @@ Below the line: title or author search (assume a catalog maps it to an ISBN), se
 
 - **seller** (SQL DB): seller_id, adapter config (endpoint, format, currency), rate limit, supports_idempotency_key
 - **offer** (price cache): (isbn, seller_id) → price, shipping, currency, condition, stock, fetched_at; or "doesn't carry", fetched_at
-- **order** (SQL DB): order_id, user_id, idempotency_key (unique per user), isbn, seller_id, expected_total, state (pending / placing / placed / cancelling / failed), lease_until, attempts, seller_order_id, reason
+- **order** (SQL DB): order_id, user_id, idempotency_key (unique per user), isbn, seller_id, expected_total, address, payment_method (processor token), auth_id, created_at, state (pending / placing / placed / cancelling / failed), lease_until, attempts, seller_order_id, reason
 
 ## Part 2 · Design, step by step
 
@@ -79,7 +79,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Fan-out:** the search server reads the seller list (cached in memory, refreshed every minute) and starts all calls at once on an event loop, with a keep-alive connection pool per seller; no thread waits on a seller
 - **Adapters:** a library, not a service: one config per seller that builds the request and turns the answer into a common offer (currency converted with the day's rate, shipping added to the total)
-- **Streaming:** the server keeps the offers sorted and pushes the lowest 10 plus a count every 200 ms, so the page updates a few times a second instead of on every answer; at the deadline it sends done with the sellers that didn't answer
+- **Streaming:** the server keeps the offers sorted and pushes the lowest 10 plus a count every 200 ms, so the page updates a few times a second instead of on every answer; at the deadline it sends done with the full sorted list (\~60 offers) and the sellers that didn't answer
 - **Per-seller timeout:** min(2 × the seller's recent p95, time left before the deadline); a fast error (connection refused) is retried once if time remains, a timeout is never retried
 - **Circuit breaker:** per seller, per server: more than 50% errors or timeouts in 30 s opens it for 30 s, then one probe call decides; an open seller is skipped and listed as unavailable
 - **Concurrency cap:** each seller gets at most N calls in flight per server (bulkhead), so a seller that hangs ties up N sockets, not the whole server
@@ -90,7 +90,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose to fan out inside the search server that holds the user's connection because it needs no queue and no hand-off of results. A queue of seller calls survives a server crash mid-search but adds two components for a 3 s request the client can retry; I'd switch only if a search took minutes.
 
-**In the interview:** "One search server owns each search. It starts every call at once on an event loop, so no thread waits on a seller. It keeps the answers sorted and pushes the lowest 10 every 200 ms over one SSE stream; at the 3-second deadline it sends done with who didn't answer. Each seller gets its own timeout, twice its recent p95 capped by the time left, a circuit breaker that opens past 50% errors in 30 seconds, and a cap on calls in flight, so a hung seller ties up a few sockets, not the server. I chose fanning out inside the server that holds the connection over a queue of seller calls because there's no hand-off; I'd switch only if a search took minutes. If the server dies mid-search, the client re-sends to another. Here I'd do the math: before caching, 1,000 searches a second times 200 sellers is 200k calls, about 80k in flight at 0.4 seconds; at 10k per server that's 8, 12 with headroom."
+**In the interview:** "One search server owns each search. It starts every call at once on an event loop, so no thread waits. It keeps the answers sorted and pushes the lowest 10 every 200 ms over one SSE stream; at the 3-second deadline it sends done with the full list and who didn't answer. Each seller gets its own timeout, twice its recent p95 capped by the time left, a circuit breaker that opens past 50% errors in 30 seconds, and a cap on calls in flight, so a hung seller ties up a few sockets, not the server. I chose fanning out inside the server that holds the connection over a queue of seller calls because there's no hand-off; I'd switch only if a search took minutes. If the server dies mid-search, the client re-sends to another. Here I'd do the math: before caching, 1,000 searches a second times 200 sellers is 200k calls, about 80k in flight at 0.4 seconds; at 10k per server that's 8, 12 with headroom."
 
 ### Step 2 · DD2 Cache prices without lying to the user
 
@@ -109,13 +109,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Rate limit:** each seller's limit is split across the search servers (limit ÷ number of servers, a local token bucket); when the bucket is empty the server shows the stale price with its age or skips the seller, and order calls (DD3) get a reserved share
 - **Checkout:** the checkout page calls the chosen seller live; if the price went up the user sees the new one before buying, and expected_total goes into the order so the seller (or our worker) rejects a later rise
 
-**Size:** \~80% of searches hit fresh entries (popular books dominate), the other 20% call stale sellers: 15% are repeat books asking \~60, 5% are a book's first search in a week asking all 200, so seller calls drop to 1,000 × (15% × 60 + 5% × 200) = 19k/s, \~10× fewer than 200k; spread over 200 sellers that is \~100/s each on average, and a big seller that carries nearly every book gets 1,000 × 20% = 200/s. Calls in flight drop to 19k × 0.4 s ≈ 8k, within one server; run 3 for availability. Cache: 1M distinct ISBNs a day × 60 offers × 200 B = 12 GB, plus a week's \~3M ISBNs × 140 "doesn't carry" × 20 B = 8.4 GB; \~20 GB fits in a few shards. Live checks: \~5% of searches open checkout → 50/s at peak
+**Size:** \~80% of searches hit fresh entries (assumed: popular books dominate; check in logs), the other 20% call stale sellers: 15% are repeat books asking \~60, 5% are a book's first search in a week asking all 200, so seller calls drop to 1,000 × (15% × 60 + 5% × 200) = 19k/s, \~10× fewer than 200k; spread over 200 sellers that is \~100/s each on average, and a big seller that carries nearly every book gets 1,000 × 20% = 200/s. Calls in flight drop to 19k × 0.4 s ≈ 8k, within one server; run 3 for availability. At 50% fresh it is 1,000 × (45% × 60 + 5% × 200) = 37k calls/s, \~15k in flight, still 2 servers plus spares. Cache: 1M distinct ISBNs a day × 60 offers × 200 B = 12 GB, plus a week's \~3M ISBNs × 140 "doesn't carry" × 20 B = 8.4 GB; \~20 GB fits in a few shards. Live checks: \~5% of searches open checkout → 50/s at peak
 
 **When things fail:** cache shard down → searches for its ISBNs call sellers directly within each seller's rate limit, slower but correct; a seller is rate-limiting us → stale prices are shown with their age; a cached price turns out wrong → the live check at checkout catches it before any money moves
 
 **Trade-off:** I chose to pull with a short TTL because it works with every seller's existing price API. Price feeds pushed by sellers would keep the cache fresh without calls, but each seller would need to build one; I'd add feeds for the few big sellers that carry most books and keep pulling for the long tail.
 
-**In the interview:** "A shared cache holds one hash per ISBN, one field per seller, with the last offer or 'doesn't carry'. An offer under 10 minutes old is used as is; 10 to 60 minutes old it's shown with its age and refreshed; 'doesn't carry' lasts 7 days, so a repeat search asks about 60 sellers, not 200. For a hot ISBN, a set-if-absent refresh lock per ISBN and seller means each seller gets at most one call per ISBN at a time. Each seller's rate limit is split across servers. Checkout re-checks the price live, and expected_total goes into the order. I chose pulling with a TTL over seller-pushed feeds because it works with every seller's existing API; I'd add feeds for the few big sellers. If a cache shard is down, we call sellers directly within their limits. Here I'd do the math: 80% of searches hit fresh entries, 15% ask 60 sellers and 5% ask 200, so 19k calls a second, about 10 times fewer."
+**In the interview:** "A shared cache holds one hash per ISBN, one field per seller, with the last offer or 'doesn't carry'. An offer under 10 minutes old is used as is; 10 to 60 minutes old it's shown with its age and refreshed; 'doesn't carry' lasts 7 days, so a repeat search asks about 60 sellers, not 200. For a hot ISBN, a set-if-absent refresh lock per ISBN and seller means each seller gets at most one call per ISBN at a time. Each seller's rate limit is split across servers. Checkout re-checks the price live, and expected_total goes into the order. I chose pulling with a TTL over seller-pushed feeds because it works with every seller's existing API; I'd add feeds for the few big sellers. If a cache shard is down, we call sellers directly within their limits. Here I'd do the math: assuming 80% of searches hit fresh entries, 15% ask 60 sellers and 5% ask 200, so 19k calls a second, about 10 times fewer."
 
 ### Step 3 · DD3 Place each order, never lost or doubled
 

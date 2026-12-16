@@ -36,6 +36,7 @@ Below the line: self-hosted runners, concurrency groups, the YAML language itsel
 - Code host → event log: push and pull_request events (event_id, repo, ref, sha, from_fork)
 - GET /runs/{run_id} → jobs and their states · POST /runs/{run_id}:cancel · POST /runs/{run_id}:rerun (reruns the jobs that didn't succeed)
 - GET /jobs/{job_id}/logs?follow=true → server-sent events, resumable from a sequence number
+- Host agent (internal): to the dispatcher, ask for work and renew {held jobs}; to the job service with the job token, POST /job/secrets, POST /job/logs {step, seq, lines}, POST /job/files {kind: artifact | cache, key} → signed URL; to the trigger service, done {job_id, attempt, result}
 
 Below the line: GET /repos/{repo}/runs?ref= (list runs)
 
@@ -46,7 +47,7 @@ Below the line: GET /repos/{repo}/runs?ref= (list runs)
 - **run** (Postgres): run_id, repo_id, event_id, workflow_path, sha, state (running / completed), conclusion, attempt (a rerun adds 1 and, in one transaction, resets each job that didn't succeed, recounting needs_remaining); unique (repo_id, event_id, workflow_path)
 - **job** (Postgres): job_id, run_id, tenant_id, pool (e.g. linux-2cpu), needs, needs_remaining, state (blocked / queued / assigned / running / succeeded / failed / skipped / cancelled), attempt (fencing token), host_id
 
-Secrets, hosts, artifacts and caches come up in their deep dives.
+Secrets and hosts come up in DD3 and DD2. Artifacts and caches need no table: the object path is tenant/repo/scope/key (for caches, scope = ref, DD3).
 
 ## Part 2 · Design, step by step
 

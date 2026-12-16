@@ -1,7 +1,7 @@
 flowchart LR
 ED[Editors: per-key edits in disk outbox, hlc] -- "POST /sync batch, pull after vector" --> API[Settings API: higher hlc per key wins]
 AD[Team admin console: online only] -- "publish with base_seq per key" --> API
-API -- "lock user row, compare hlc, seq + 1" --> PG[(Postgres: + hlc per key, tombstones 90 days)]
+API -- "lock user row, compare hlc, seq + 1" --> PG[(Postgres: + hlc per key, kept tombstones)]
 DIR[Org directory: SSO provisioning] -- "join, leave, role events" --> API
 classDef new stroke:#f60,stroke-width:3px
 class ED,API,AD,PG new

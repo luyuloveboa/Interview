@@ -52,7 +52,7 @@ Auth: SSO for researchers and employees; vendor labelers via their own IdP, scop
 - **campaign**: campaign_id, prompt_set@version, models, task_type, rubric@version, requirements, overlap_rate, status
 - **task**: task_id, campaign_id, item_id (prompt hash), response ids, labels_needed, open_slots, language, skill, priority, severity, sensitive category (DD4), gold flag + expert_answer (DD2; gold tasks are their own pool, no open_slots)
 - **response** (DD3): response_id, prompt_id, model checkpoint hash, sampling settings + seed, system prompt version, text
-- **label** (append-only): label_id, task_id, labeler_id, values, display order (the shuffled order this labeler saw), rubric version, time_spent, created_at
+- **label** (append-only): label_id, task_id, labeler_id, values, display order (the shuffled order this labeler saw), rubric version, time_spent, created_at, excluded_at (nullable; the one field set later, by DD2)
 - **labeler**: labeler_id, languages, skills, clearance + opted-in categories, vendor, trust score per skill
 
 **Used by the deep dives**
@@ -98,7 +98,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** a claim query with leases in the Labeling service; an assignment table in Postgres
 
-- Claim, one transaction: pick the highest-priority task with open_slots > 0 whose language, skill and clearance match the labeler and whose item has no assignment row for them; FOR UPDATE SKIP LOCKED, so concurrent claims never wait on each other (gold claims take a separate branch, DD2)
+- Claim, one transaction: if the labeler already holds a live lease, return that task; otherwise pick the highest-priority task with open_slots > 0 whose language, skill and clearance match the labeler and whose item has no assignment row for them; FOR UPDATE SKIP LOCKED, so concurrent claims never wait on each other (gold claims take a separate branch, DD2)
 - Insert assignment (labeler_id, item_id) with lease_until = now + 30 min and decrement open_slots. The UNIQUE key means no labeler ever gets the same item twice, even from another campaign
 - Overlap: when tasks are created, \~10% (overlap_rate) get labels_needed = 3, picked at random; the unique key makes those 3 different people
 - Submit: accepted only while the lease is held (409 otherwise); while the labeler is active, the open task page renews the lease every \~5 min, so a long rewrite keeps it and only abandoned work expires; a cron in the Labeling service expires leases every minute and gives the slot back (gold: just drops the lease)
@@ -149,15 +149,16 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Lineage: each response stores checkpoint hash, sampling settings + seed, system prompt version; each prompt its dataset@version; each label its rubric version and display order
 - Labels are append-only: a correction is a new row; exclusions (DD2) are timestamped flags, so state "as of T" in the hot window is queryable
 - Export job: one query as of T (created_at ≤ T, flags set ≤ T) applies the filter policy (not excluded; overlap → majority or keep all) and writes Parquet to S3. Trust acts only through timestamped exclusions, so reruns match
-- A version is a manifest listing the Parquet files, T, the filter policy and a content hash; files are written once (S3 Object Lock); a closed week's file is reused only if it has the same campaigns and filter policy and no exclusion or correction touched it since. A version row records parent and manifest; training records name@v
+- A version is a manifest listing the Parquet files, T, the filter policy and a content hash; files are written once (S3 Object Lock). A version row records parent and manifest; training records name@v
+- Archive: weeks older than \~6 months move out of Postgres into a raw label archive in S3 (every label with its flags, written once); an export reads Postgres for the hot window and the archive for older weeks, so a new filter policy can still be applied to old weeks. Exclusions (DD2) only touch labels since a labeler's last good score, so archived weeks never change
 
-**Size:** \~1M labels/week × \~10 KB (rows carry prompt + responses) ≈ 10 GB/week raw, \~3 GB Parquet; \~6 months hot in Postgres (\~250 GB), older weeks only in their Parquet files
+**Size:** \~1M labels/week × \~10 KB (rows carry prompt + responses) ≈ 10 GB/week raw, \~3 GB Parquet; \~6 months hot in Postgres (\~250 GB), older weeks only in the raw archive
 
 **When things fail:** export crashes → no manifest, so a half export is invisible; rerun as of T gives the same files
 
 **Trade-off:** I chose Postgres plus Parquet manifests because data is \~150 GB/year of Parquet and one job writes it. Iceberg or Delta (time travel) is better when many teams query labels ad hoc; I'd switch past tens of TB or many writers.
 
-**In the interview:** "I keep lineage and never edit labels. Each response stores its checkpoint hash, sampling settings and seed, and system prompt version; each label its rubric version. Labels are append-only: a correction is a new row and an exclusion is a timestamped flag, so the state as of time T is queryable. The export job runs one query as of T, applies the filter policy, and writes Parquet to S3, plus a manifest with T, the policy and a content hash. Training cites name at version. If the export crashes, there's no manifest, so a half export is invisible, and rerunning as of T gives the same files. I chose Postgres plus Parquet manifests over Iceberg or Delta because one job writes about 150 GB a year; at tens of terabytes or many writers I'd switch. Here I'd do the math: 1M labels a week at 10 KB is 10 GB raw, about 3 GB of Parquet, and 6 months hot in Postgres is about 250 GB."
+**In the interview:** "Each response stores its checkpoint hash, sampling settings, seed and system prompt version. Labels are append-only: a correction is a new row and an exclusion is a timestamped flag, so the state as of time T is queryable. The export job runs one query as of T, applies the filter policy, and writes Parquet plus a manifest with T and a content hash to S3. After 6 months, raw labels with their flags move to a write-once archive in S3, so a new policy still works on old weeks. A crashed export leaves no manifest, so it is invisible, and a rerun gives the same files. I chose Postgres plus Parquet manifests over Iceberg or Delta because one job writes about 150 GB a year; at tens of terabytes or many writers I'd switch. Here I'd do the math: 1M labels a week at 10 KB is 10 GB raw, about 3 GB of Parquet, and 6 months hot in Postgres is about 250 GB."
 
 ### Step 4 · DD4 Sensitive content and labeler wellbeing
 
@@ -175,10 +176,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - UI: sensitive text and images are blurred until clicked; counselling one click away
 - Access: a task is visible only with a live lease, no bulk view or download, watermarked; user-derived prompts are PII-scrubbed first; vendor and region limits are claim filters; every view is audit-logged
 
-**Size:** \~10% sensitive ≈ 100k tasks/week ≈ 20k/workday; at a cap of 50/day that needs ≥ \~400 cleared labelers online each day
+**Size:** \~10% sensitive ≈ 100k tasks/week ≈ 20k/workday; a labeler does \~40 labels a workday (1M ÷ 5k ÷ 5), so at a cap of 20/day (half a typical day) that needs ≥ \~1k cleared labelers each workday, about a fifth of the 5k
 
-**When things fail:** classifier down → new tasks get the highest severity (fail closed), so only top-clearance labelers see them
+**When things fail:** classifier down → the generate job stops creating tasks and retries (fail closed on creation); it is a background batch, so it can wait, and no task ever gets a guessed severity
 
 **Trade-off:** I chose one pool with clearance filters because it reuses the claim query and keeps one QC system. A fully separate pool and tool is better when legal or a vendor contract requires physical isolation; I'd switch if a campaign demanded that.
 
-**In the interview:** "Harmful content hurts labelers to see and users if it leaks. A safety classifier tags every prompt and response with a category and severity, and the task keeps the highest; illegal material never becomes a task. The claim query then adds filters: severity within the labeler's clearance, a category they opted into, and their daily exposure row under its cap, which also forces breaks. Skipping as distressing never hurts trust. Sensitive content is blurred until clicked, a task is visible only under a live lease, and every view is audited. If the classifier is down, new tasks get the highest severity, so it fails closed. I chose one pool with clearance filters because it reuses the claim query and one quality system; a physically separate pool is better when legal or a vendor contract demands it. Here I'd do the math: about 10% sensitive is 100k tasks a week, 20k a workday; at a cap of 50 a day that needs at least 400 cleared labelers online."
+**In the interview:** "A safety classifier tags every prompt and response with a category and severity, and the task keeps the highest; illegal material never becomes a task. The claim query then adds filters: severity within the labeler's clearance, a category they opted into, and their daily exposure row under its cap, which also forces breaks. Skipping as distressing never hurts trust. Sensitive content is blurred until clicked, a task is visible only under a live lease, and every view is audited. If the classifier is down, the generate job waits, so nothing untagged ever becomes a task. I chose one pool with clearance filters because it reuses the claim query and one quality system; a physically separate pool is better when legal or a vendor contract demands it. Here I'd do the math: about 10% sensitive is 20k tasks a workday; a labeler does about 40 a day, so at a cap of 20 a day that needs about 1k cleared labelers, a fifth of the 5k."

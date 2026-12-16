@@ -1,0 +1,16 @@
+flowchart LR
+CL[Clients: web · mobile · TV] -- "upload · watch" --> VS[Video service: + in-process copy of hot rows]
+VS -- "rows" --> DB[(Video metadata DB: Postgres primary · replicas, + Redis cache)]
+VS -- "complete · ListParts" --> RAW[(Raw uploads: S3, to Glacier IR after 30 days)]
+CL -- "parts (presigned)" --> RAW
+VS -- "start" --> WF[Processing workflow: Temporal, split · encode · pack]
+WF -- "status" --> DB
+WF -- "tasks" --> TW[Transcode workers: chunk × rendition tasks]
+RAW -- "raw chunks" --> TW
+TW -- "segments · manifests" --> PV[(Processed videos: S3 Intelligent-Tiering)]
+CL -- "segments · fail over A to B" --> CDN[Multi-CDN: CDN A and B + ISP caches, edges to regional shield]
+CDN -- "shield miss" --> PV
+classDef new stroke:#f60,stroke-width:3px
+class VS,DB,RAW,PV new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,CDN ext

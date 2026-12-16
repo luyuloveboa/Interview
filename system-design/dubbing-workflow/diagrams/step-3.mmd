@@ -1,7 +1,7 @@
 flowchart LR
 ED[Editor browser: editors, reviewers, actors] -- "CAS edits, changes after seq, WebSocket" --> API[Edit service: enqueue by hash, attach if wanted, holds WebSockets]
 API -- "cells, jobs unique per hash" --> DB[(SQL per project: versions, cells, jobs table)]
-API -- "after commit: project, seq" --> PS[Pub/sub: channel per project]
+API -- "after commit: project, seq" --> PS[Redis pub/sub: channel per project]
 PS -- "changes for open projects" --> API
 DB -- "render jobs" --> SCH[Scheduler: interactive and bulk lanes]
 SCH -- "ingest, MT, TTS, mix jobs" --> W[Pipeline workers: one pool by job type, GPU and CPU hosts]

@@ -1,9 +1,9 @@
 flowchart LR
 CL[Client: firm user or outside guest] -- "list, share, POST /uploads, complete" --> API[API servers: role check, presign 8 MB parts]
-CL -- "PUT 8 MB parts, resumable" --> OBJ[(Object store: staging prefix, encrypted blobs)]
-API -- "version + job row, one txn" --> DB[(SQL DB by tenant: nodes, grants, versions, blobs)]
-WK[Ingest workers: hash, encrypt, dedup, sweeper cron] -- "claim job, SKIP LOCKED; lock blob row" --> DB
-WK -- "read staged parts, write encrypted blob, free zero-ref blobs" --> OBJ
+CL -- "PUT 8 MB parts, resumable" --> OBJ[(Object store: staging prefix, encrypted files and page versions)]
+API -- "version + job row, one txn" --> DB[(SQL DB by tenant: nodes, grants, versions)]
+WK[Ingest workers: encrypt, render pages, cleanup cron] -- "claim job, SKIP LOCKED" --> DB
+WK -- "read staged parts, write encrypted file and pages, delete old objects" --> OBJ
 WK -- "wrap new data key" --> KS[Key service: per-firm key in HSM]
 CL -- "download via presigned URL, 1 h" --> OBJ
 API -- "log lines" --> LOGS[App logs]

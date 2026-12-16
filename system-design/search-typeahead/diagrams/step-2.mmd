@@ -1,0 +1,14 @@
+flowchart LR
+CL[Clients: search box] -- "search" --> SS[Search service: existing · logs every search]
+CL -- "prefix" --> SUG[Suggestion service: + merge boosted entries]
+SS -- "log" --> LOG[Search log: Kafka · query, user, ts]
+PI[(Prefix index: S3 snapshots · per locale)] -- "load" --> SUG
+LOG -- "batch" --> IB[Index builder: Spark · daily · top 12 per prefix]
+IB -- "snapshot" --> PI
+LOG -- "stream" --> TJ[Trending job: Flink · 5-min windows to boosts]
+TJ -- "boosted sets · compacted Kafka topic" --> SUG
+classDef new stroke:#f60,stroke-width:3px
+class SUG,TJ new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,SS,LOG ext
+linkStyle 6,7 stroke:#f60,stroke-width:3px

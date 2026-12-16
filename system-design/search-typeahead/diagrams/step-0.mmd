@@ -1,0 +1,9 @@
+flowchart LR
+CL[Clients: search box] -- "search" --> SS[Search service: existing · logs every search]
+CL -- "prefix" --> SUG[Suggestion service: LIKE prefix% · ORDER BY score]
+SS -- "log" --> LOG[Search log: Kafka · query, user, ts]
+SUG -- "query" --> QDB[(Queries DB: Postgres · query, score)]
+LOG -- "batch" --> CJ[Count job: Spark · nightly · score per query]
+CJ -- "scores" --> QDB
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,SS,LOG ext

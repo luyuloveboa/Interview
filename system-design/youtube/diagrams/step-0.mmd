@@ -1,0 +1,6 @@
+flowchart LR
+CL[Clients: web · mobile · TV] -- "upload · watch" --> VS[Video service: upload · watch, proxies the bytes]
+VS -- "rows" --> DB[(Video metadata DB: Postgres, video rows)]
+VS -- "file" --> S3[(Video storage: S3, original files)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

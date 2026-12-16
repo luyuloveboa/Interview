@@ -120,7 +120,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Per doc: 5-word shingles → 112 MinHash values; P(two values match) = the docs' Jaccard similarity
 - LSH: 14 bands × 8 rows; docs sharing a whole band are candidates. Jaccard 0.8 → caught 92%, 0.5 → 5%
 - Shuffle by (band, band hash); in each bucket emit an edge from every doc to the bucket's smallest doc id (a star, so a 1M-doc bucket is 1M edges, not 10¹²)
-- Union-find over the edges with dense integer ids; keep one doc per component (newest snapshot; ties → smallest doc_id) and write a versioned drop list; later stages anti-join it, nothing is rewritten
+- Union-find over the edges with dense integer ids, set in the signature pass: the part file's start offset (a prefix sum of the input parts' row counts, read from their file footers at job start, since a listing gives only sizes) + row number, so numbering needs no shuffle; keep one doc per component (newest snapshot; ties → smallest doc_id) and write a versioned drop list, mapped back to doc_ids; later stages anti-join it, nothing is rewritten
 
 **Size:** signatures 10B × 112 × 4 B ≈ 4.5 TB; band keys 14 × 10B = 140B rows ≈ 2.2 TB shuffle, a few hours on \~2k cores; union-find 10B ids × 8 B = 80 GB RAM; star edges ≤ 140B (≤ \~2.2 TB streamed) at \~10M/s ≤ \~4 h, typically \~1 h
 

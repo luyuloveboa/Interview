@@ -34,7 +34,7 @@ Out of scope: admin tools to add or edit businesses, map view, recommendations
 - GET /businesses/search?q=&category=&lat=&long=&radius=&location=&place_id=&cursor= → businesses (name, avg rating, distance), next_cursor; location = a place name (DD4), and an ambiguous one returns suggestions [{place_id, name, parent}] instead, which the client repeats with place_id; lat/long are still sent when known
 - GET /businesses/{id} → details, avg_rating, review_count
 - GET /businesses/{id}/reviews?cursor= → reviews, newest first
-- POST /businesses/{id}/reviews {rating 1–5, text?} + Idempotency-Key → review_id (409 if you already reviewed it)
+- POST /businesses/{id}/reviews {rating 1–5, text?} → review_id (409 with your existing review if you already reviewed it)
 
 **Below the line**
 
@@ -52,7 +52,7 @@ Auth: search and view are public; writing a review needs a logged-in user
 
 **Used by the deep dives**
 
-- **business** + rating_sum, review_count, updated_at (indexed, read by the re-index cron); **review** + idempotency_key, UNIQUE (business_id, user_id) (DD2); **reindex state** (one row: last run's timestamp) (DD1)
+- **business** + rating_sum, review_count, updated_at (indexed, read by the re-index cron); **review** + UNIQUE (business_id, user_id) (DD2); **reindex state** (one row: last run's timestamp) (DD1)
 - **search doc** (Elasticsearch): name, category, geo_point, avg rating, review_count, place_ids
 - **place** (Elasticsearch): place_id, name, type (city / neighborhood), boundary polygon
 
@@ -120,15 +120,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - In one transaction: insert the review and UPDATE business SET rating_sum = rating_sum + r, review_count = review_count + 1, updated_at = now(); average = sum / count
 - Contention is low: \~12 reviews/s overall, a few a minute even for popular businesses, and the row lock lasts milliseconds
-- Editing a review adjusts the sum by (new − old); deleting subtracts (same transaction, same updated_at bump and DEL)
-- UNIQUE (business_id, user_id): a second insert fails → 409 "you already reviewed this; edit it instead". A check-then-insert in code alone would race
-- Retries: the Idempotency-Key is stored with the review; on a UNIQUE violation the server re-reads the row and returns it if the key matches, else 409
+- Edit and delete (below the line) adjust the sum the same way (new − old, or − old), in the same transaction with the same updated_at bump
+- UNIQUE (business_id, user_id): a second insert fails → 409 with the existing review, "you already reviewed this; edit it instead". A check-then-insert in code alone would race
+- Retries: a retried POST hits the same UNIQUE row, so it can't create a second review; its 409 carries the existing review, which the client shows
 
 **Trade-off:** I chose a stored sum and count in the review's transaction because it's exact, one short row lock, and \~12 reviews/s is nothing. A periodic batch recompute also works and is better when one business takes hundreds of writes/s; I'd switch (or split the counter) if that row showed lock contention.
 
 **When things fail:** the transaction fails → neither the review nor the rating changes; the client retries
 
-**In the interview:** "I keep rating_sum and review_count on the business row. One transaction inserts the review, adds its rating to the sum, and bumps the count and updated_at, so the average is sum over count, always exact. For one review per user, a UNIQUE constraint on business and user does the enforcing, because a check-then-insert in code would race across two devices; a second insert gets a 409 saying edit instead. For retries, the idempotency key is stored with the review; on a unique violation the server re-reads the row and returns it if the key matches. I chose a stored sum in the same transaction over a periodic batch recompute because it's exact with one short row lock; I'd switch, or split the counter, if one business took hundreds of writes a second. Here I'd do the math: 1M reviews a day is about 12 a second, a few a minute even on popular businesses, so contention is nothing."
+**In the interview:** "I keep rating_sum and review_count on the business row. One transaction inserts the review, adds its rating to the sum, and bumps the count and updated_at, so the average is sum over count, always exact. For one review per user, a UNIQUE constraint on business and user does the enforcing, because a check-then-insert in code would race across two devices; a second insert gets a 409 saying edit instead. A retried POST hits the same constraint, so its 409 carries the existing review and the client just shows it. I chose a stored sum in the same transaction over a periodic batch recompute because it's exact with one short row lock; I'd switch, or split the counter, if one business took hundreds of writes a second. Here I'd do the math: 1M reviews a day is about 12 a second, a few a minute even on popular businesses, so contention is nothing."
 
 ### Step 3 · DD3 Fast business pages: cache, cursors
 
@@ -141,11 +141,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Redis cache for business pages; cursor pagination for reviews; read replicas
 
 - Business service caches the details + first page of reviews in Redis with a \~1 min TTL; a miss takes a short rebuild lock (SET NX, \~2 s) so one request rebuilds from a read replica while others wait briefly
-- Invalidation: after the commit, the Business service deletes the page key once. If a lagging replica refills the old page, the TTL fixes it within a minute
+- Invalidation: after any review commit (insert, edit, delete), the Business service deletes the page key once. If a lagging replica refills the old page, the TTL fixes it within a minute
 - The author sees their own review at once: the POST returns it and the client shows it
 - Reviews come newest first, paged by a cursor (created_at, review_id) on an index (business_id, created_at DESC, review_id DESC), never OFFSET
 - Page reads go to read replicas; the primary takes writes. Photos come from a CDN (not drawn)
-- Size: \~20k page views/s at peak. With a 1-minute TTL at most 20k × 60 = 1.2M keys are live; assuming \~10 KB each (details + first page of reviews) that's \~12 GB, one Redis node. A hot page costs one rebuild a minute whatever its traffic; each page misses about once a minute, plus once per new review on it (\~12/s across all pages), and misses go to replicas
+- Size: 1B reviews × \~0.5 KB ≈ 500 GB plus indexes, under 1 TB: one primary with read replicas holds it, and writes are \~12/s, so no sharding. \~20k page views/s at peak. With a 1-minute TTL at most 20k × 60 = 1.2M keys are live; assuming \~10 KB each (details + first page of reviews) that's \~12 GB, one Redis node. A hot page costs one rebuild a minute whatever its traffic; each page misses about once a minute, plus once per new review on it (\~12/s across all pages), and misses go to replicas
 
 **Trade-off:** I chose delete-on-write plus a 1-minute TTL because it's one line in the write path and pages may lag anyway. CDC-driven invalidation with a delayed second delete also works and is better when many services write the same data or stale pages must clear in seconds; I'd switch if writes started bypassing the Business service.
 
@@ -170,7 +170,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - When the re-index cron indexes a business, it looks up the places containing its location (city, neighborhood) and stores their ids on the doc. A search by place becomes a term filter on place_ids
 - The user types the place in a separate "Near" box (as on Yelp), sent as location=; Search service resolves it in the places index, then filters by that place_id instead of a radius. Distance is measured from the user's lat/long if sent, else from the place's center
 - No place matches → fall back to lat/long + radius if sent; an ambiguous name ("Mission") → offer the top matches
-- When the places dataset changes (rare), the re-index cron re-tags all businesses: a routine boundary update
+- When the places dataset changes (rare), the cron runs one full pass over all 10M businesses by business_id range, upserting with the same updated_at version (external_gte lets it apply)
 
 **Trade-off:** I chose precomputed place ids because each polygon check runs once per indexed business, not on every search. Filtering each search by the polygon (geo_shape) also works and is better when boundaries change often or users draw their own areas; I'd switch if place data changed daily.
 

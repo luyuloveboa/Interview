@@ -93,7 +93,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Kafka (one topic per channel), Channel workers, Redis
 
-- Accept: notification_id = hash(sender, idempotency_key); upsert one row per channel, every column except status and attempts (missing status = queued), produce one message per channel keyed by user_id → 202. A retry rewrites the same rows without touching status and produces again; the send claim drops the duplicate
+- Accept: notification_id = hash(sender, idempotency_key); push splits into channels push-apns and push-fcm by the user's device platforms; upsert one row per channel, every column except status and attempts (missing status = queued), produce one message per channel keyed by user_id → 202. A retry rewrites the same rows without touching status and produces again; the send claim drops the duplicate
 - 202 only after the Kafka ack: a failed produce or a crash returns no 202 and the caller retries with the same key. Only deferred rows (future send_at; quiet hours in DD3) go in the scheduled table. Cost: a caller that gives up leaves a queued row unsent
 - Workers per topic (push-apns, push-fcm, SMS, email, in-app) consume, render, send and set status; each scales on its own topic's lag
 - Kafka is at-least-once, so before sending a worker SETs claim id:channel = sending NX EX 1 min, then sent EX 24h. A copy that sees sent is skipped; one that sees sending goes to a 30 s retry topic
@@ -141,18 +141,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** Notification service checks preferences, quiet hours and per-user limits before enqueue; Redis counters; a scheduled table in Notification DB
 
-- Category decides the rules: security and OTP bypass quiet hours and limits; transactional respects opt-outs; marketing also needs explicit opt-in (email unsubscribe, SMS consent)
+- Category decides the rules: security and OTP bypass quiet hours and limits; transactional respects opt-outs and is never rate-limited; social (likes, follows) respects opt-outs and limits; marketing also needs explicit opt-in (email unsubscribe, SMS consent)
 - Preferences come from Notification DB with a 1-min local cache; an opt-out applies within a minute
 - Quiet hours (user's time zone): non-urgent → a row in the scheduled table for when they end; the minute poller re-runs it through the same checks
-- Per-user limits: INCR user:channel:hour and user:marketing:day in Redis (e.g. ≤ 5 pushes/hour, ≤ 3 marketing/day); over the limit → suppressed
+- Per-user limits (marketing and social only): INCR user:channel:hour (push counts once, before its platform split) and user:marketing:day in Redis (e.g. ≤ 5 pushes/hour, ≤ 3 marketing/day); over the limit → suppressed
 
-**Size:** 500M preference rows × \~200 B ≈ 100 GB; counters \~60k INCR/s at peak, trivial for Redis
+**Size:** 500M preference rows × \~200 B ≈ 100 GB; counters at most \~60k INCR/s at peak (only marketing and social count), trivial for Redis
 
-**When things fail:** Redis down → limits fail open for transactional, closed for marketing; preferences unreadable → send only security, delay the rest; a retried accept can count twice against per-user limits; rare, accepted
+**When things fail:** Redis down → limits fail closed for marketing, open for social; preferences unreadable → send only security, delay the rest; a retried accept can count twice against per-user limits; rare, accepted
 
-**Trade-off:** I chose checking once at accept time plus a re-check when scheduled rows fire because it keeps workers simple and the window is about a minute. Checking in the worker right before sending is better when queues back up for hours; I'd add it if lag regularly passed minutes.
+**Trade-off:** I chose checking once at accept time plus a re-check when scheduled rows fire because it keeps workers simple and the window is about a minute for the critical and normal lanes; bulk, which can lag, re-checks quiet hours in the worker (DD4). A full re-check in every worker right before sending is better when all queues back up for hours; I'd add it if lag regularly passed minutes.
 
-**In the interview:** "Before enqueue, the Notification service applies the category's rules. Security and OTP bypass quiet hours and limits; transactional respects opt-outs; marketing also needs explicit opt-in. During quiet hours in the user's time zone, a non-urgent send becomes a row in the scheduled table, and the minute poller re-runs it through the same checks. Per-user limits are Redis counters per channel per hour and marketing per day; over the limit it's suppressed. If Redis is down, limits fail open for transactional and closed for marketing; if preferences are unreadable, only security goes and the rest waits. I chose checking at accept time, plus a re-check when scheduled rows fire, over checking in the worker right before sending, because workers stay simple; I'd add the worker check if lag regularly passed minutes. Here I'd do the math: 500M preference rows at about 200 bytes is 100 GB, and about 60k counter increments a second is trivial for Redis."
+**In the interview:** "Before enqueue, the Notification service applies the category's rules. Security and OTP bypass quiet hours and limits; transactional respects opt-outs and is never rate-limited; marketing also needs explicit opt-in. During quiet hours in the user's time zone, a non-urgent send becomes a row in the scheduled table, and the minute poller re-runs it through the same checks. Per-user limits apply only to marketing and social, as Redis counters per channel per hour and marketing per day; over the limit it's suppressed. If Redis is down, limits fail closed for marketing and open for social; if preferences are unreadable, only security goes and the rest waits. I chose checking at accept time, plus a re-check when scheduled rows fire, over checking in the worker right before sending, because workers stay simple; I'd add the worker check if lag regularly passed minutes. Here I'd do the math: 500M preference rows at about 200 bytes is 100 GB, and about 60k counter increments a second is trivial for Redis."
 
 ### Step 4 · DD4 100M-user campaigns in their own lane
 
@@ -165,9 +165,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** campaign fan-out in Notification service; topics per channel × lane (critical, normal, bulk); a worker pool per lane
 
 - A campaign is split into \~1,000 chunks of 100k user ids from the segment's export; fan-out instances claim chunks, run the DD3 checks per user and produce to the bulk topics
-- Each chunk keeps its own cursor, so a crash resumes mid-chunk; notification_id = hash(campaign_id, user_id), and its upsert leaves status alone, so a re-run chunk never double-sends
-- Lanes: critical (OTP, security), normal (transactional), bulk (campaigns). Separate pools, so bulk never queues ahead of an OTP
+- Each chunk keeps its own cursor, so a crash resumes mid-chunk; notification_id = hash(campaign_id, user_id), so a re-run chunk rewrites the same row (status untouched) and the DD1 send claim drops the repeat
+- Lanes: critical (OTP, security), normal (transactional, social), bulk (campaigns). Separate pools, so bulk never queues ahead of an OTP
 - Bulk gets at most \~50% of each provider's token bucket and a total cap (e.g. 50k/s), leaving headroom for the other lanes
+- The bulk lane can lag 35 min (hours in an outage), so bulk messages carry the user's next quiet-hours start and end; a bulk worker that finds now inside that window writes a scheduled row for the end instead of sending
 - Cancel sets campaign status = cancelled (fan-out stops) and adds its id to a Redis set (TTL 7 days). Bulk messages carry campaign_id; workers check the set (1-min local cache) before sending and mark hits cancelled
 
 **Size:** 100M pushes at 50k/s ≈ 35 min; 100M rows × \~500 B ≈ 50 GB
@@ -176,4 +177,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose separate topics and worker pools per lane because isolation is guaranteed and easy to reason about. One shared topic with weighted fair consumption uses capacity better when bulk is rare; I'd switch if idle lane pools became costly.
 
-**In the interview:** "A campaign is split into about 1,000 chunks of 100k users; fan-out instances claim chunks, run the preference checks and produce to bulk topics. Each chunk keeps a cursor, and notification_id is a hash of campaign and user whose upsert leaves status alone, so if a fan-out instance dies, another resumes from the cursor and never double-sends. Critical, normal and bulk lanes have their own topics and worker pools, so a campaign never queues ahead of an OTP. Bulk gets at most half of each provider's token bucket and a total cap of about 50k a second. Cancel stops the fan-out and puts the id in a Redis set that workers check. I chose separate pools over one shared topic with weighted fair consumption because isolation is guaranteed; I'd switch if idle lane pools became costly. Here I'd do the math: 100M pushes at 50k a second is about 35 minutes; cancel takes up to a minute, so up to about 3M sends can still go out."
+**In the interview:** "A campaign is split into about 1,000 chunks; fan-out instances claim them and run the preference checks. Each chunk keeps a cursor, so a dead instance's chunk resumes from it; notification_id is a hash of campaign and user, so a re-run chunk rewrites the same row and the send claim drops the repeat; cancel puts the id in a Redis set workers check. Critical, normal and bulk lanes have their own topics and pools, so a campaign never queues ahead of an OTP. Bulk gets half of each provider's quota, at most 50k a second. Because bulk can lag, its messages carry the user's next quiet hours, and a worker that finds the user inside them schedules the send for their end. I chose separate pools over one shared topic with weighted fair consumption because isolation is guaranteed; I'd switch if idle pools got costly. Here I'd do the math: 100M pushes at 50k a second is about 35 minutes, too long to trust a quiet-hours check made at fan-out."

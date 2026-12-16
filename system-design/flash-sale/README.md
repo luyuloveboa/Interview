@@ -53,7 +53,7 @@ Auth: logged in to reserve and pay (session token); viewing is anonymous
 
 **Used by the deep dives**
 
-- **free list** (DD1, Redis): free:{sale} = list of available unit_nos
+- **free list** (DD1, Redis): free:{sale} = list of available unit_nos; loaded:{sale} set when the list is built
 - **sold-out flag** (DD2): in Sale service memory, \~1 s; status JSON cached 1 s at the CDN
 - **payment intent** (DD3, at the provider): idempotency key = reservation_id, manual capture
 
@@ -94,18 +94,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Redis as the gate; Postgres unit rows stay the truth
 
-- When the sale is created, Postgres gets 10k unit rows and Redis a list free:{sale} of their unit_nos
-- Reserve = one Lua script that LPOPs a unit_no; an empty list → 409 sold out, so losers never reach Postgres (\~10k winner writes plus one per released unit)
+- When the sale is created, Postgres gets 10k unit rows and Redis a list free:{sale} of their unit_nos, then a key loaded:{sale}
+- Reserve = one Lua script that LPOPs a unit_no; loaded:{sale} missing → 503, an empty list (Redis deletes it) with loaded:{sale} present → 409 sold out, so losers never reach Postgres (\~10k winner writes plus one per released unit)
 - Then a conditional write on that unit's row: UPDATE unit SET status = held, holder, reservation_id, expires_at WHERE unit_no = n AND status = available. Each winner touches a different row, so no lock contention. 0 rows updated (a replayed or duplicate unit) → pop again
 - One unit per user: the partial UNIQUE on (sale_id, holder_user_id) is the guarantee. A user who already holds a unit (a double-click, a retry) gets a UNIQUE violation; the unit is RPUSHed back and the existing reservation is returned. Any other write error also RPUSHes the unit back
 
 **Size:** the Lua script runs \~10 µs on the shard, so one Redis shard runs \~100k scripts/s; a winner's reserve ≈ \~1 ms Redis round trip + \~5 ms row update ≈ 6 ms, \~10 ms with network (assumed); free list = 10k ints. Postgres gets one update per winner, so while units last its write rate is DD2's admitted rate: 20k single-row updates/s for \~0.5 s, each on a different row, \~200 in flight at 10 ms (a pool of a few hundred connections)
 
-**When things fail:** Redis down → reserve returns 503 (fail closed) and a replica is promoted; the list is rebuilt from the available rows. Sale service crashes after a pop → the DD3 sweeper re-adds the unit within 10 s
+**When things fail:** Redis down → reserve returns 503 (fail closed) and a replica is promoted; the list is rebuilt from the available rows, then loaded:{sale} is set, so a Redis that restarts empty answers 503, never a false sold out. Sale service crashes after a pop → the DD3 sweeper re-adds the unit within 10 s
 
 **Trade-off:** I chose a Redis list + conditional row update because the gate is O(1) in memory and Postgres still guards every unit. Postgres alone with FOR UPDATE SKIP LOCKED on unit rows also works and is better for small sales (≤ \~5k req/s); I'd use it when no Redis is available.
 
-**In the interview:** "Redis is the gate and Postgres unit rows are the truth. At sale creation, Redis gets a free list of the 10k unit numbers. Reserve is one Lua script that pops a unit number; an empty list is an instant sold out, so losers never reach Postgres. The winner then flips that unit's row to held with a conditional update where status is available; each winner touches a different row, so there's no lock contention. One unit per user is guaranteed by a partial unique index on the holder: a double click gets a violation, the unit goes back on the list and we return the existing hold. If Redis is down, reserve fails closed with a 503 and the list is rebuilt from the rows. Postgres alone with SKIP LOCKED is fine for small sales, under about 5k requests a second. Here I'd do the math: one Redis shard runs about 100k scripts a second, and only about 10k winner writes reach Postgres, about 10 ms each."
+**In the interview:** "Redis is the gate and Postgres unit rows are the truth. Redis holds a free list of the 10k unit numbers. Reserve is one Lua script that pops a unit number; an empty list is an instant sold out, so losers skip Postgres. The winner then flips that unit's row to held with a conditional update where status is available; each winner touches a different row, so no lock contention. One unit per user is guaranteed by a partial unique index on the holder: a double click gets a violation, the unit goes back on the list and we return the existing hold. If Redis is down or restarts empty, a missing loaded flag makes reserve fail closed with a 503 until the list is rebuilt from the rows. Postgres alone with SKIP LOCKED is fine for small sales, under 5k requests a second. Here I'd do the math: one Redis shard runs about 100k scripts a second, and only about 10k winner writes reach Postgres, about 10 ms each."
 
 ### Step 2 · DD2 The spike and fairness: CDN, admission, limits
 

@@ -4,7 +4,7 @@ DV -- "GET /commands every 60 s" --> API[API servers]
 BR -- "by device_id" --> KF[(Kafka: raw telemetry)]
 KF --> SP[Stream processor: 10 s rollups, 2 s watermark, late uploads]
 SP -- "latest values, rollups" --> RD[(Redis: latest value per device, rollups)]
-SP -- "history, late 1-min rollups" --> TS[(Time-series DB: rollups)]
+SP -- "history, late 1-min rollups" --> TS[(Cassandra: rollup tables by scope and day)]
 KF -- "raw Parquet, 30 days" --> OB[(Object store: raw Parquet)]
 US[Homeowner / operator] --> API
 API -- "live view" --> RD

@@ -3,12 +3,10 @@ CL[Client] -- "POST /v1/classify" --> API[API servers: idempotent job create, he
 CL -- "upload by signed URL" --> OS[(Object store: input, chunk files, output)]
 CL -- "POST /v1/jobs + idempotency key" --> API
 API -- "rows, wait at most 5 ms" --> EMB[Real-time embedding pool: fixed, 6 GPUs]
-API -- "create job once, page results" --> DB[(SQL DB: jobs, 1k-row chunks, epoch, lease)]
-W[Batch workers: split, fair-share lease, commit on epoch, assemble] -- "lease chunk, commit if epoch mine" --> DB
+API -- "create job once, page results, answer cache, spend" --> DB[(SQL DB: jobs, 1k-row chunks, epoch, lease, LLM answer cache, spend)]
+W[Batch workers: split, fair-share lease, commit on epoch, assemble] -- "lease chunk, cache first, commit results + spend if epoch mine" --> DB
 W -- "read byte range, write file per epoch, output CSV" --> OS
 W -- "full batches of 256" --> BP[Batch embedding pool: autoscaled 2-20 GPUs]
-API -- "cache first, spend +=" --> C[(Key-value store, replicated: result cache, spend counters)]
-W -- "cache first, spend +=" --> C
 API -- "unsure rows, 2.5 s cap" --> LLM[LLM provider A]
 W -- "unsure rows" --> LLM
 API -- "breaker open or invalid" --> PB[LLM provider B]

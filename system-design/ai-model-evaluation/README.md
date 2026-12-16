@@ -90,7 +90,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** sequential scripts take days for a release suite and restart from zero on a crash
 
-**Changed:** the Eval API expands each run into per-sample work items on a Work queue; Workers process them in parallel against the inference fleet; results are keyed rows in Postgres
+**Changed:** the Eval API expands each run into per-sample work items on a Work queue (SQS; the visibility timeout is the lease); Workers process them in parallel against the inference fleet; results are keyed rows in Postgres
 
 - Expansion: run × suites × samples × n (sample index i, n ≥ k for pass@k) → \~500k items for a release suite; each is keyed (run, suite, sample, i), so a retry overwrites its own row: idempotent
 - Workers render the prompt, call the inference fleet in large batches (reserved replicas for release runs) and write the output to S3 by content hash, pointed to by its row

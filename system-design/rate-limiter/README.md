@@ -42,7 +42,7 @@ Auth: clients send an API key or a user token; the IP comes from our load balanc
 
 **Core**
 
-- **rule**: rule_id PK, scope (client type: user / IP / API key; endpoint or all; tier), limit, window, burst, fail_mode (open / closed), overrides per client key (limit)
+- **rule**: rule_id PK, scope (client type: user / IP / API key; endpoint or all; tier), limit, window, burst, fail_mode (open / closed), overrides per client key (a partner's own limit, which the gateway passes to the script in place of the rule's)
 
 **Used by the deep dives**
 
@@ -118,7 +118,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - A busy legitimate key (a partner API key) costs its shard at most its own limit per second: above it the deny cache answers locally (Retry-After is whole seconds, so \~1 call/s per gateway). A shard has \~15k calls/s of headroom, so only a key whose limit is above \~10k requests/s could crowd it
 - Regions: each region has its own gateways and Redis Cluster and checks only its own Redis, so no check crosses regions. A user or API key that hits two regions gets up to the limit in each (accepted, like IP limits)
 
-**Trade-off:** I chose Redis Cluster plus a deny cache because sharding by client spreads load evenly and the abusers who create hot keys are exactly the ones the deny cache absorbs; the price is that a rule's burst must be at least 1 s of refill (a rule that truly needs a smaller one would skip the deny cache and pay one Redis call per request). Hot-key batching (Lua flags a key above \~1k calls/s; gateways then take up to b = min(10, \~1 s of refill ÷ active gateways) tokens per call, unused ones expire in \~1 s, so it only under-admits) is better when one key's limit passes \~10k/s; I'd add it then.
+**Trade-off:** I chose Redis Cluster plus a deny cache because sharding by client spreads load evenly and the abusers who create hot keys are exactly the ones the deny cache absorbs; the price is that a rule's burst must be at least 1 s of refill (a rule that truly needs a smaller one would skip the deny cache and pay one Redis call per request). Hot-key batching (gateways take several tokens per call, unused ones expire in \~1 s) is better when one key's limit passes \~10k/s; I'd add it then.
 
 **When things fail:** one shard overloaded → only its keys slow down; the deny cache sheds abusive load first
 
@@ -135,15 +135,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** each shard gets a replica with automatic failover; each rule has a failure mode; gateways fall back to local buckets at 1/N of the rule
 
 - Each primary has a replica in another zone; Redis Cluster promotes it in \~10–20 s. Async replication may lose a few seconds of counts, which is fine
-- Fail open (most rules): if Redis doesn't answer within \~5 ms, the gateway uses a local bucket at 1/N of the rule (N = live gateways in the region from service discovery, assume about 100; refill limit/N, capacity burst/N, at least 1 token) and counts it in a "limiter_fail_open" metric that alerts. The LB already spreads requests evenly, so the total across gateways stays near the limit for user, API key and IP rules alike; tiny limits get at most about N extra requests (the 1-token floor)
+- Fail open (most rules): if Redis doesn't answer within \~5 ms, the gateway uses a local bucket at 1/N of the rule (N = live gateways in the region from service discovery, assume about 100; refill limit/N, capacity burst/N, at least 1 token) and counts it in a "limiter_fail_open" metric that alerts. Our L7 load balancer spreads each request (not each connection) evenly, so the total across gateways stays near the limit for user, API key and IP rules alike; tiny limits get at most about N extra requests (the 1-token floor)
 - Fail closed (login, password reset, other sensitive endpoints): reject with 503, because brute force costs more than a short outage there
 - A circuit breaker stops calling a dead shard for a few seconds, so timeouts don't pile up
 
-**Trade-off:** I chose local buckets at 1/N of the rule because, with the LB spreading requests evenly, they keep each client near its limit during an outage with no new store and no routing change, and the API stays up. Plain fail open (allow all) is simpler and fine when backends can absorb unlimited traffic for a whole outage.
+**Trade-off:** I chose local buckets at 1/N of the rule because, with the LB spreading requests evenly, they keep each client near its limit during an outage with no new store and no routing change, and the API stays up; behind an L4 balancer a client pinned to one long-lived connection would get only about 1/N for the 10 to 20 s failover, which I'd accept. Plain fail open (allow all) is simpler and fine when backends can absorb unlimited traffic for a whole outage.
 
 **When things fail:** a whole region's Redis down → that region runs on local buckets (closed for sensitive endpoints) until it recovers, with an alert
 
-**In the interview:** "Each primary has a replica in another zone, promoted in 10 to 20 seconds, losing a few seconds of counts at most. For the gap, each rule has a failure mode. Most fail open: if Redis doesn't answer in 5 ms, the gateway uses a local bucket at one Nth of the rule, where N is the live gateways from service discovery, and bumps a fail-open metric that alerts. The load balancer already spreads requests evenly, so the local buckets add up to about the limit for user, key and IP rules alike. Login and password reset fail closed with 503, because brute force costs more than a short outage. I chose this over plain allow-all because it keeps limits with no new store; allow-all is fine only if backends absorb unlimited traffic. Here I'd do the math: about 100 gateways each run one hundredth of the rule, so the total stays near 1x; the 1-token floor adds at most about 100 extra requests for tiny limits."
+**In the interview:** "Each primary has a replica in another zone, promoted in 10 to 20 seconds, losing a few seconds of counts at most. For the gap, each rule has a failure mode. Most fail open: if Redis doesn't answer in 5 ms, the gateway uses a local bucket at one Nth of the rule, where N is the live gateways from service discovery, and bumps a fail-open metric that alerts. Our L7 load balancer spreads each request evenly, so the local buckets add up to about the limit for user, key and IP rules alike. Login and password reset fail closed with 503, because brute force costs more than a short outage. I chose this over plain allow-all because it keeps limits with no new store; allow-all is fine only if backends absorb unlimited traffic. Here I'd do the math: about 100 gateways each run one hundredth of the rule, so the total stays near 1x; the 1-token floor adds at most about 100 extra requests for tiny limits."
 
 ### Step 4 · DD4 Change rules without a redeploy
 

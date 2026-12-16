@@ -4,13 +4,13 @@ BR -- "push whole desired state" --> DV
 BR -- "by device_id" --> KF[(Kafka: telemetry, reported)]
 KF --> SP[Stream processor: 10 s rollups, 2 s watermark, late uploads]
 SP -- "latest values, rollups" --> RD[(Redis: values, conn registry, pending set)]
-SP -- "history, late 1-min rollups" --> TS[(Time-series DB: rollups)]
+SP -- "history, late 1-min rollups" --> SH[(Cassandra: rollups, devices, shadows)]
 KF -- "raw Parquet, 30 days" --> OB[(Object store: raw Parquet)]
 US[Homeowner / operator] --> API[API servers: versioned desired writes, reconciler loop]
 API -- "live view, registry, pending set" --> RD
-API -- "history" --> TS
+API -- "history" --> SH
 API -- "WebSocket live usage" --> US
-API -- "settings version + 1, update reported" --> SH[(Cassandra: devices, shadows)]
+API -- "settings version + 1, update reported" --> SH
 API -- "publish desired, resend after 30 s" --> BR
 KF -- "reported" --> API
 classDef new stroke:#f60,stroke-width:3px

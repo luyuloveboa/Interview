@@ -4,7 +4,7 @@
 
 Whiteboard (Claude artifact): https://claude.ai/artifact/PvhQkQdU4qGNcRxAGi3SbA · PDF: [payment.pdf](payment.pdf)
 
-> Part 2 · Design: start simple; each deep dive adds components
+> Part 2 · Design: one Postgres transaction writes the idempotency record, the intent CAS and the attempt, whose id is the PSP idempotency key; cards stay in a PCI zone behind tokens and a PCI service that forwards them to the PSP; a worker on the same DB settles timeouts and 3DS and delivers merchant webhooks from an outbox
 
 ## Part 1 · Requirements, API and data model
 
@@ -74,7 +74,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 
 **Below the line**
 
-- Fraud: Cloudflare WAF, bot detection and per-IP rate limits at the edge (serving the iframe JS puts it in PCI scope); limits per BIN and card fingerprint (an HMAC of the PAN) inside Tokenization; a risk score can ask for 3DS
+- Fraud: Cloudflare WAF, bot detection and per-IP rate limits at the edge (serving the iframe JS puts it in PCI scope); limits per BIN and card fingerprint (an HMAC of the PAN) inside the PCI service; a risk score can ask for 3DS
 - Reconciliation and cold data: a daily job matches attempts ↔ ledger ↔ PSP settlement files (T+1 to T+3) by attempt_id over a 3 to 5 day window, unmatched → manual review; after 18 months rows go to S3 as Parquet, kept 7 years
 - Keys: restricted keys, rotation with a grace period of up to 7 days, a leaked key revoked at once; PSP credentials and DB passwords in Secrets Manager; mTLS between services
 - Second PSP: fail over only requests that were definitely never sent; never an `unknown` attempt
@@ -117,23 +117,23 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 
 **Problem:** card numbers flow through the gateway and Payment service → both are in PCI scope
 
-**Added:** Tokenization, Card vault and PCI proxy in an isolated PCI zone
+**Added:** a PCI service (tokenizes, and swaps pm_id for the card when forwarding to the PSP) and the Card vault, in an isolated PCI zone
 
 - The card form is an iframe on the PCI zone's domain. It encrypts the card with the zone's public key, so nothing in between can read the number
-- Tokenization checks the pk_ key, binds the token to that merchant and returns a single-use token (15 min)
+- The PCI service checks the pk_ key, binds the token to that merchant and returns a single-use token (15 min)
 - At confirm, Payment exchanges the token for a payment_method bound to the intent; it's idempotent per (token, intent_id), so a retried confirm gets the same pm_id. A new card after a decline creates a new one
-- Our services only pass token / pm_id; the PCI proxy swaps them for the card inside the zone and forwards it to the PSP (vault-and-forward)
+- Our services only pass token / pm_id; the PCI service swaps them for the card inside the zone and forwards it to the PSP (vault-and-forward)
 - Envelope encryption: a DEK encrypts the card, the KEK lives in KMS / CloudHSM; rotation only re-wraps DEKs. CVC: PCI DSS forbids keeping it after authorization, even encrypted, so it's deleted when the result is known, or after 15 min at most
 
-**Why:** PCI scope shrinks to the zone; the zone gets its own AWS account + mTLS; the proxy can only call PSP domains
+**Why:** PCI scope shrinks to the zone; the zone gets its own AWS account + mTLS; the PCI service can only call PSP domains
 
-**Size:** every confirm passes the proxy once → up to \~1.5k/s at peak; tokens live 15 min, so at most 1.5k × 900 s ≈ 1.35M live tokens
+**Size:** every confirm passes the PCI service once → up to \~1.5k/s at peak; tokens live 15 min, so at most 1.5k × 900 s ≈ 1.35M live tokens
 
-**When things fail:** Vault and proxy run in multiple AZs and health checks remove bad nodes; an attempt not yet sent to the PSP is safe to retry
+**When things fail:** the vault and the PCI service run in multiple AZs and health checks remove bad nodes; an attempt not yet sent to the PSP is safe to retry
 
-**Trade-off:** I chose our own vault and proxy over the PSP's hosted card fields, because the card stays under our pm_id instead of being locked to one PSP. Hosted fields are better if we will only ever use one PSP and want the smallest PCI scope; then I'd drop the vault and proxy.
+**Trade-off:** I chose our own vault and PCI service over the PSP's hosted card fields, because the card stays under our pm_id instead of being locked to one PSP. Hosted fields are better if we will only ever use one PSP and want the smallest PCI scope; then I'd drop the vault and PCI service. One PCI service does both tokenizing and forwarding; a separate egress proxy is better when the zone is big enough to split duties.
 
-**In the interview:** "I keep card data in an isolated PCI zone. The card form is an iframe on the zone's domain that encrypts the card with the zone's public key, so nothing in between can read it. Tokenization checks the pk_ key and returns a single-use token for that merchant, valid 15 minutes. At confirm, Payment swaps it for a payment_method bound to the intent, idempotent, so a retried confirm gets the same pm_id. Our services only pass tokens; the PCI proxy swaps in the card and forwards it to the PSP. I chose our own vault over the PSP's hosted card fields so the card isn't locked to one PSP; if we only ever use one PSP, hosted fields give a smaller PCI scope. The CVC is deleted once authorization is known, or after 15 minutes at most. Here I'd do the math: every confirm passes the proxy once, so the zone carries up to 1.5k a second at peak, and 15-minute tokens mean at most about 1.35M live."
+**In the interview:** "I keep card data in an isolated PCI zone. The card form is an iframe on the zone's domain that encrypts the card with the zone's public key, so nothing in between can read it. A PCI service checks the pk_ key and returns a single-use token for that merchant, valid 15 minutes. At confirm, Payment swaps it for a payment_method bound to the intent, idempotent, so a retried confirm gets the same pm_id. Our services only pass tokens; the same service swaps in the card for the PSP. I chose our own vault over the PSP's hosted card fields so the card isn't locked to one PSP; if we only ever use one PSP, hosted fields give a smaller PCI scope. The CVC is deleted once authorization is known, or after 15 minutes at most. Here I'd do the math: every confirm passes the PCI service once, so the zone carries up to 1.5k a second at peak, and 15-minute tokens mean at most about 1.35M live."
 
 ### Step 3 · DD3 PSP timeouts and async results: add Payment worker
 
@@ -145,7 +145,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 
 **Added:** Payment worker (same codebase, background jobs on Payment DB); PSP webhooks into Payment service; webhook_delivery rows (delivery_id, event_id, endpoint_id, next_attempt_at, status) as the outbox
 
-- Timeouts: each PSP call has a 20 s timeout and a circuit breaker. A timeout returns no psp_ref, so attempt_id goes as both the PSP idempotency key and the merchant reference. Within 15 min the worker resends the identical request through the proxy with the same key (CVC still kept): the PSP returns the original result or charges once. After 15 min the CVC is gone: status lookups only, straight to the PSP over mTLS (no card data)
+- Timeouts: each PSP call has a 20 s timeout and a circuit breaker. A timeout returns no psp_ref, so attempt_id goes as both the PSP idempotency key and the merchant reference. Within 15 min the worker resends the identical request through the PCI service with the same key (CVC still kept): the PSP returns the original result or charges once. After 15 min the CVC is gone: status lookups only, straight to the PSP over mTLS (no card data)
 - Still unclear → the attempt stays `unknown` and blocks new attempts (the merchant sees `processing`). It closes when the PSP confirms it never got the request, or reconciliation finds the result; a late authorization on a closed attempt is voided automatically, with an alert. A sweep every 5 min picks up attempts stuck in pending / unknown
 - 3DS: the PSP returns a challenge; attempt and intent become `requires_action` and confirm returns next_action with a redirect_url. PSP webhooks (3DS results, late authorizations) are verified by signature, deduped by PSP event_id and applied only as a forward transition (pending / requires_action / unknown → succeeded / failed), committed with a CAS on the attempt's version. After 15 min the worker asks the PSP to cancel and marks the attempt failed only once the PSP confirms; if the PSP says it was authorized, take the success
 - Merchant webhooks: a state change writes a webhook_delivery row in the same transaction (outbox). The worker claims due rows in a short transaction (SELECT … FOR UPDATE SKIP LOCKED, set next_attempt_at = now + backoff, commit), then, outside any transaction, sends to the endpoint's url with an HMAC-SHA256 signature (its signing_secret) + timestamp and marks the row done; backoff up to 3 days. Events carry event_id, created_at and version (at least once, may reorder); private IPs are blocked (SSRF)

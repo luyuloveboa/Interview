@@ -8,8 +8,7 @@ API -- "cache miss: read replica" --> DB[(Postgres + replica: inventory reserved
 CK -- "re-read price and stock; order + holds, PAID + outbox row in one tx" --> DB
 CK -- "one intent, key = order id; refund key = refund:order_id" --> Pay[Payment provider]
 Pay -- "webhook" --> CK
-CK -- "relay: publish, mark sent" --> T[Topic / SNS]
-T --> Q1[Fulfilment queue] --> Ful[Fulfilment: dedupe on order id]
+CK -- "relay: publish, mark sent" --> Q1[Fulfilment queue] --> Ful[Fulfilment: dedupe on order id]
 Ful -- "shipment row, unique order id; stock down" --> DB
 CK -- "relay: catalog and price rows, upsert by version" --> Search
 classDef new stroke:#f60,stroke-width:3px

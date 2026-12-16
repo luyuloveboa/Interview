@@ -40,7 +40,7 @@ Below the line: reviews, friends and chat, multiplayer servers, the developer up
 
 ### Entities
 
-- **app**: app_id, title, prices by region, release_at, current build_id (plus next build_id and switch_at while a mandatory patch is pending)
+- **app**: app_id, title, prices by region, release_at, current build_id (plus next build_id and switch_at while a mandatory patch is pending), depot_key (one per game, encrypted under a master key from the API servers' secret config, cached in API memory, returned only after the entitlement and release_at checks); the launch-token signing key is in that secret config too
 - **order** (Postgres, sharded by user_id): order_id (embeds the user's shard), user_id, idempotency_key (unique per user), amount, state (created / fulfilled / refunded / failed)
 - **order_item** (same shard): order_id, user_id, app_id, open (true while the order is created); unique (user_id, app_id) where open
 - **entitlement** (Postgres, sharded by user_id): (user_id, app_id) PK, source order_id, state (active / revoked), granted_at
@@ -94,7 +94,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** sale peak 5k orders/s → \~20k Postgres writes/s across user shards (order and order_item insert, state change, entitlement); library reads come from client caches. Tokens: 30M online users, \~5k launches/s, refreshed once a day per owned-and-played game, a few thousand signatures/s. Store reads: the catalog is small (100k apps) and public per region, so app pages and search results come from CDN and in-memory caches keyed by app and region (a sale brings \~100× the order rate in reads, \~500k/s); the price is re-read from Postgres only at POST /orders, and the "owned" badge comes from the client's cached library
 
-**When things fail:** payment provider slow → orders wait in created and the reconciler finishes them; a reload and a second Buy → the open-order index returns the first order, so no second charge; API down → games keep launching on cached tokens for up to 14 days; a stolen token works only on its device_id, which is bound to the client's device key
+**When things fail:** payment provider slow → orders wait in created and the reconciler finishes them; a reload and a second Buy → the open-order index returns the first order, so no second charge; API down → games keep launching on cached tokens for up to 14 days; a copied token works on any machine until it expires (at most 14 days); accepted, as for any offline launch check, since a refresh needs the owner's session
 
 **Trade-off:** I chose a signed 14-day token over checking ownership at each launch because it lets people play through our outages and offline, at the cost of a refunded game launching for up to 14 days on a device that stays offline. I'd shorten it only for games with in-game purchases, where the server checks anyway.
 

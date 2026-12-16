@@ -1,9 +1,8 @@
 flowchart LR
 CL[Puzzle app or user] -- "POST grid + clues" --> API[API servers: candidates, bitset index, DFS fill search with top 20 fills]
 API -- "best fill + confidence per entry" --> CL
-API -- "lookup, fill on miss" --> RC[(Redis: clue candidate cache)]
 API -- "exact clue match counts" --> PG[(Postgres: past clues and answers)]
-API -- "clue batch on miss" --> GPU[Clue model on GPUs: top 200 per clue]
+API -- "one clue batch per puzzle" --> GPU[Clue model on GPUs: top 200 per clue]
 OBJ[(Object store: word list, rebuilt daily)] -- "load list, build index" --> API
 classDef new stroke:#f60,stroke-width:3px
 class API new

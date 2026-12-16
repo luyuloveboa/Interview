@@ -1,12 +1,12 @@
 flowchart LR
 CL[Puzzle app or user] -- "POST /solves" --> API[API servers: puzzle_key, lookup, enqueue, SSE]
 API -- "server-sent events" --> CL
-API -- "lookup solution; poll latest fill" --> RC[(Redis: candidates, solutions, latest fill)]
+API -- "lookup solution; poll latest fill" --> RC[(Redis: solutions, latest fill)]
 API -- "miss: insert or join open job" --> PG[(Postgres: past clues, solve jobs)]
 PG -- "lease: SKIP LOCKED, oldest first" --> W[Solver workers: candidates, bitset index, fill search, 4 seeds per job]
 W -- "exact clue match counts" --> PG
-W -- "clue batch on miss" --> GPU[Clue model on GPUs: top 200 per clue]
-W -- "candidate cache; latest fill, solution: compare-and-set" --> RC
+W -- "one clue batch per job" --> GPU[Clue model on GPUs: top 200 per clue]
+W -- "latest fill, solution: compare-and-set" --> RC
 W -- "final solution" --> OBJ[(Object store: word list, solutions)]
 OBJ -- "load word list" --> W
 classDef new stroke:#f60,stroke-width:3px

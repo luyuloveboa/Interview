@@ -14,8 +14,8 @@ Core requirements (an HR web app already stores one row per employee behind `GET
 
 1. An admin schedules a change that takes effect on a future date ("title becomes Director on Jan 1"); the effective date is a calendar date in the company's time zone; fields are manager, department, salary, title; several fields can change in one submission
 2. The History tab shows scheduled and past changes
-3. Part 2: a scheduled change becomes effective on its date
-4. Part 3: backdated changes
+3. (Interview prompt, part 2) a scheduled change becomes effective on its date
+4. (Interview prompt, part 3) backdated changes
 5. Cancel a pending change (in scope for the API version)
 
 Out of scope: cancel in the UI version. Payroll learns of applied and backdated changes through the existing event bus (if not, payroll polls the outbox table)
@@ -114,19 +114,19 @@ index (status, company_id, effective_date) -- for the applier, per company time 
 - The API read path runs it and always returns the winner's `new_value`, whatever its status; it never trusts the row for a field that has history. One indexed query on a handful of rows, so there is no gap between reading the row and reading history for the applier to commit into. So the API is right at the boundary whether or not the job ran, and an older pending row can never cover a newer applied one
 - Existing EmployeeHistory entries get the new columns when this ships: status APPLIED at their own dates and the lowest revisions, in date order; a field with no history (and each field of a new hire, when the employee is created) gets one APPLIED row dated the hire date (or the creation date, if the hire date is still ahead), with the lowest revision, holding the row's current value. So the rule can read them from day one, and history alone answers "what was it on date D" (DD3)
 - The applier still folds due rows into `employees` (still the daily job here; DD2 makes it run every few minutes per company time zone, so readers that query the table directly are right within minutes), and the row usually agrees with the overlay
-- Every code path that reads the row today goes through one repository function; I list them (profile, org chart, search indexer, exports) and switch them to it. Direct table readers that can't move are told the row may lag by the job's delay
+- Every code path that reads the row today goes through one repository function; I list them (profile, org chart, search indexer, exports) and switch them to it; list reads run the same rule once for the page's ids (`WHERE employee_id = ANY(...)`), one query per page. Direct table readers that can't move are told the row may lag by the job's delay
 - Every write (schedule, PATCH, cancel, apply) first locks the employee row with `SELECT ... FOR UPDATE` and only then takes the revision, so revision order is commit order
 - One submission with three fields writes three rows with the same revision. Per-field rows make the same-day rule simple: for each field, the row with the highest revision wins; rows for different fields never overwrite each other
 - Changes due now are written like a PATCH: a direct PATCH, and any scheduled change whose effective date is today or earlier (a backdated one), is written as an APPLIED history row with a new revision and the row update (by the rule above), in one transaction (DD2 adds its outbox row to the same transaction). So the applier only ever handles future rows that become due
 - A PATCH wins for today. A pending change for a later date still applies on its date; the UI shows "a change to this field is scheduled for Jan 1" when the admin edits, so nobody is surprised
 
-**Size:** \~5k reads/s at peak, each one indexed query on a handful of history rows for one employee; one relational database handles it
+**Size:** \~5k reads/s at peak, each one indexed query on a handful of history rows for one employee; one relational database handles it. One-time backfill: 20M employees × 4 fields ≈ 80M baseline rows, written in batches before the read path switches
 
 **When things fail:** the applier is late or fails → API reads are still right, direct table readers lag by the job's delay; the applier commits in the middle of a read → the read is one query, so it still returns the new value
 
 **Trade-off:** I chose an overlay on reads plus a background fold, over pure write-time application, because correctness at midnight no longer depends on a job; pure write-time is better when every reader hits the raw table and minutes of lag are fine; I'd switch if the overlay query showed up in read latency.
 
-**In the interview:** "The first question is what a reader sees at 00:01 on January 1 if the job hasn't run. Applying only at write time makes every reader wrong until the job finishes, and silently wrong if it fails; applying only at read time is always right but changes every reader. So I do both. One rule per field: among rows that aren't cancelled or failed and are dated today or earlier, the largest effective date, then revision, wins. The API read path runs that rule in one indexed query, so it's right at midnight even if the job is late, and the employees row is just a cache the job updates. Revision is a server sequence taken after locking the employee row, so same-day submissions order by commit, never by a client clock. Here I'd do the math: about 5k reads a second at peak, each an indexed lookup on a handful of rows, which one database handles easily."
+**In the interview:** "The first question is what a reader sees at 00:01 on January 1 if the job hasn't run. Applying only at write time makes every reader wrong until the job finishes; applying only at read time is always right but changes every reader. So I do both. One rule per field: among rows that aren't cancelled or failed and are dated today or earlier, the largest effective date, then revision, wins. The API read path runs that rule in one indexed query, so it's right at midnight even if the job is late, and the employees row is just a cache the job updates. Revision is a server sequence taken after locking the employee row, so same-day submissions order by commit. A PATCH or a change dated today or earlier is written as an applied row in the same transaction, so it wins for today. Here I'd do the math: about 5k reads a second at peak, each an indexed lookup on a handful of rows, which one database handles."
 
 ### Step 2 · DD2 Apply safely: row lock, conditional update, outbox
 

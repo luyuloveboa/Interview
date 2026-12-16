@@ -52,7 +52,6 @@ Auth: tenant API keys; files and batches belong to one tenant
 **Used by the deep dives**
 
 - **shard** (DD1): PK batch_id, SK shard_id; LSI (batch_id, status); claim index GSI (status, deadline), so workers claim earliest deadline first (DD1, DD3); up to \~1k requests of one batch, the unit a worker leases; status (open / leased / done / cancelled / expired), deadline, lease (worker, epoch, expires_at), result chunks written, succeeded / failed counters
-- **tenant counter** (DD3): tenant_id → leased shards, changed in the claim and close transactions
 
 ## Part 2 · Design, step by step
 
@@ -131,7 +130,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** workers claim shards earliest-deadline-first from the claim GSI; a backlog-due alert and autoscale rule adds capacity hours ahead
 
-- Order: the claim Query returns open shards sorted by deadline (with equal 24 h windows, oldest batch first); a worker picks at random among the first \~20 to avoid racing; a per-tenant leased-shard counter, checked and incremented in the claim transaction, keeps one huge batch from taking every worker; closing a leased shard decrements it in the same transaction (condition: prior status = leased; open shards closed by cancel/expiry don't touch it), and taking over an expired lease keeps its slot (no increment), so a dead worker never leaks one
+- Order: the claim Query returns open shards sorted by deadline (with equal 24 h windows, oldest batch first); a worker picks at random among the first \~20 to avoid racing. A batch is at most 50k requests (≤ \~50 shards), so one batch can't take every worker, and older batches always go first
 - Backlog due: a metric of estimated tokens due in the next \~6 h (deadline minus a \~30 min finalization margin) vs recent batch throughput; when it projects a miss, an autoscale rule adds reserved batch replicas and an alert pages
 - Prefix grouping: requests sharing a long prefix are in the same shard; workers route by prefix hash to one replica, so its KV cache is computed once and reused
 - Expiry: the \~5 min sweep (DD4) finds batches past their 24 h deadline and runs the expiry path: unfinished requests become expired, not charged
@@ -140,7 +139,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose plain earliest-deadline-first on the claim index: with equal 24 h windows it meets every deadline whenever capacity suffices, and it's one sort key. A least-slack scheduler with per-batch work estimates is better with mixed windows (1 h and 24 h tiers) or very uneven batches; I'd build it when we add tiers.
 
-**In the interview:** "For the 24 hour deadline, workers claim earliest deadline first from the same claim index, so there's no separate scheduler. A worker picks at random among the first 20 open shards to avoid racing, and a per-tenant leased-shard counter in the claim transaction keeps one huge batch from taking every worker. Requests sharing a long prefix go in one shard and route by prefix hash to one replica, so the KV cache is computed once. I chose plain earliest deadline first over a least-slack scheduler because with equal 24 hour windows it meets every deadline whenever capacity suffices; I'd build least slack when we add 1 hour tiers. If the fleet is short for hours, an alert pages and autoscaling adds reserved replicas; if still short, the oldest deadlines finish first and the rest expire uncharged. Here I'd do the math: compare tokens due in the next 6 hours with recent throughput, about 115k output tokens a second on average, so a miss shows up hours ahead."
+**If there's time:** a work-conserving per-tenant share of leased shards, if one tenant's many batches start delaying others.
+
+**In the interview:** "Workers claim earliest deadline first from the same claim index, so there's no separate scheduler. A worker picks randomly among the first 20 open shards to avoid racing; a batch is at most about 50 shards, so it can't take every worker. Requests sharing a long prefix go in one shard and route by prefix hash to one replica, so the KV cache is computed once. I chose plain earliest deadline first over a least-slack scheduler because with equal 24 hour windows it meets every deadline whenever capacity suffices; I'd build least slack when we add 1 hour tiers. If the fleet is short for hours, an alert pages and autoscaling adds reserved replicas; if still short, the oldest deadlines finish first and the rest expire uncharged. Here I'd do the math: 6 hours at the 115k output tokens a second average is about 2.5B tokens; if more is due in the next 6 hours than recent throughput delivers, autoscaling adds replicas hours before a deadline slips."
 
 ### Step 4 · DD4 Results and billing, exactly once
 

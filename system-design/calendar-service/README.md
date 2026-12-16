@@ -37,6 +37,7 @@ Below the line: calendar sharing and delegation, rooms, working hours, search, a
 - PATCH /events/{id} {changes, version, scope: this / following / all, original_start?} → {version} or 409 · DELETE /events/{id}?scope=&original_start=
 - PUT /events/{id}/rsvp {response, time_version, original_start?, seen_start?} → 200 or 409 (the time changed, look again)
 - GET /users/me/events?from=&to= → instances in the window with my RSVP
+- GET /events/{id}/attendees?cursor=&original_start=? → pages of 1k {email, rsvp} (organizer only; original_start gives that instance's answers)
 - POST /freebusy {users, from, to, min_slot?} → busy intervals per user, and common free slots of at least min_slot
 
 ### Entities
@@ -49,10 +50,11 @@ All on Postgres; the key columns and indexes are in DD1.
 - **occurrence**: one row per instance (a single event has one): original start, actual range, cancelled, modified
 - **occurrence_rsvp**: an attendee's answer (by email) for one instance only
 
-Used by the deep dives (DD3):
+Used by the deep dives:
 
-- **outbox**: (event_id, version, kind) rows written in the edit's transaction
-- **event mirror columns**: origin_event_id and origin_version on a mirror of another org's event
+- **directory** (DD1): org → shard; **worker cursor** (DD3, DD4): per shard, the notifier's saved page and the scanner's last minute handed off
+- **outbox** (DD3): (event_id, version, kind) rows written in the edit's transaction
+- **event mirror columns** (DD3): origin_event_id and origin_version on a mirror of another org's event
 
 ## Part 2 · Design, step by step
 
@@ -118,9 +120,9 @@ Window query: start from my attendee rows (`a.user_id = :u AND a.span && :w`), j
 **Changed:** events.rrule is the truth; occurrences hold one row per instance for 12 months ahead, per event and not per attendee; exceptions are instance rows marked modified; a new shard worker (one per shard, with a standby) runs the materializer loop
 
 - **Time zones:** the rule is expanded in the event's time_zone, so "9:00 every Monday" stays 9:00 local across daylight saving; a series' span runs from its first start to its last end (or is open-ended), so DD1 doesn't change
-- **Exceptions:** move one instance → new during, modified = true, and original_start stays as its identity (the RECURRENCE-ID); every attendee except the organizer gets a needs_action occurrence_rsvp row for it (one INSERT … SELECT), since their answers were for the old time; a move outside the span widens the span on the event and its attendee copies. Cancel one → cancelled = true. "Decline only this one" is an occurrence_rsvp row
+- **Exceptions:** move one instance → new during, modified = true, and original_start stays as its identity (the RECURRENCE-ID); every attendee except the organizer gets a needs_action occurrence_rsvp row for it (one INSERT … SELECT … ON CONFLICT (event_id, original_start, email) DO UPDATE SET rsvp = needs_action, so an earlier per-instance answer is reset, not a unique-key abort), since their answers were for the old time; a move outside the span widens the span on the event and its attendee copies. Cancel one → cancelled = true. "Decline only this one" is an occurrence_rsvp row
 - **Rule edit ("all"):** one transaction: bump version, upsert the generated instances `ON CONFLICT (event_id, original_start) DO UPDATE … WHERE NOT modified`, delete instances the new rule no longer produces. A start-time change gives every instance a new original_start, so exceptions are dropped (the UI warns). "This and following" sets UNTIL on the old series before the chosen instance and creates a new series from it, in one transaction
-- **Horizon:** the materializer extends series below 11 months to 13 months, one series per transaction with the same upsert, after locking the events row, so a rerun is harmless and a concurrent rule edit can't be overwritten. A view past the horizon expands the rule in the API
+- **Horizon:** the materializer extends series below 11 months to 13 months, one series per transaction with the same upsert, after locking the events row, so a rerun is harmless and a concurrent rule edit can't be overwritten. A view or free/busy window past the horizon expands the rule in the API
 
 **Size:** 50M active series × \~60 instances a year ≈ 3B rows × \~175 B ≈ 525 GB, \~33 GB per shard; per attendee it would be × 5 = 15B rows.
 
@@ -141,7 +143,7 @@ Window query: start from my attendee rows (`a.user_id = :u AND a.span && :w`), j
 **Changed:** version checks; RSVPs tied to the time they answer; an outbox and a notifier loop in the shard worker; versioned mirrors for other orgs
 
 - **Edit and lost updates:** title or location → one events row, seen by everyone on their next read. A time change → events, its instances and one UPDATE over its attendees in the same transaction: new span, rsvp = needs_action (the organizer's row stays accepted, DD1), time_version = the new version. Every edit is `UPDATE … WHERE version = :seen`; 0 rows → 409, reload and reapply
-- **RSVP race:** `UPDATE attendees SET rsvp = :r WHERE event_id = :id AND user_id = :me AND time_version = :seen`. Edit and RSVP lock the same row, and the second re-checks its WHERE on the newest row, so an accept for the old time matches 0 rows → 409. A per-instance answer is an occurrence_rsvp upsert that matches only if the instance still starts at the seen_start the user saw, so a move of that instance gives 409 the same way
+- **RSVP race:** `UPDATE attendees SET rsvp = :r WHERE event_id = :id AND user_id = :me AND time_version = :seen`. Edit and RSVP lock the same row, and the second re-checks its WHERE on the newest row, so an accept for the old time matches 0 rows → 409. A per-instance answer first locks its instance: `SELECT … FROM occurrences WHERE event_id = :id AND original_start = :os AND lower(during) = :seen_start FOR SHARE` (0 rows → 409), then upserts occurrence_rsvp. A move of that instance UPDATEs the same row, so the two serialize: an RSVP that waited re-checks against the new start and gets 409, and a move that waited resets the answer to needs_action (DD2)
 - **Notices:** the edit inserts an outbox row (event_id, version, kind). The notifier waits for 60 s with no newer row (at most 5 min), so a burst of edits is one notice, then pages through attendees 1k at a time with a saved cursor and hands each to the notification system with key (event_id, version, email). A newer version mid-way restarts it with that one; removed attendees are listed in the outbox row, skipped versions' lists included
 - **Other orgs and non-users:** our users in another org get a mirror (event keyed by origin_event_id, instances, their attendee row) on their own shard, while their attendee row here has no user_id, so only the mirror shows and reminds them. The notifier writes the mirror at once, and it is applied only if its origin_version is newer; their RSVP comes back through their shard's outbox with the same time_version check. Non-users get an iCalendar email with SEQUENCE = time_version
 

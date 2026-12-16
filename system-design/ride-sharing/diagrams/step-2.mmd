@@ -7,6 +7,7 @@ DS -- "route · ETA" --> MAPS[Maps API: route · ETA]
 DS -- "nearby · offer" --> LS
 LS -- "HSET drv · ZADD cell" --> LST[(Location store: Redis, drv hash · H3 cell sets)]
 DA[Driver app: GPS every 4 s, accept · trip steps] -- "GPS · offers · steps" --> LS
+LS -- "on connect: driver state" --> RS
 classDef new stroke:#f60,stroke-width:3px
 class RS,RDB,DS new
 classDef ext fill:#fff,stroke:#8c8c8c

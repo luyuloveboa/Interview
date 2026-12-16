@@ -1,11 +1,11 @@
 flowchart LR
 CL[Client: firm user or outside guest] -- "list, share, upload, download or view" --> API[API servers: sessions, primary reads, download role re-checks]
-CL -- "PUT 8 MB parts, resumable" --> OBJ[(Object store: staging prefix, encrypted blobs, write-once audit prefix 7 years)]
+CL -- "PUT 8 MB parts, resumable" --> OBJ[(Object store: staging prefix, encrypted files and page versions, write-once audit prefix 7 years)]
 API -- "session, grants, version + job, audit row before answer" --> DB[(SQL DB by tenant: grants, sessions, audit table)]
-API -- "stream 8 MB segments" --> OBJ
+API -- "stream 8 MB segments, watermark pages" --> OBJ
 API -- "unwrap data key" --> KS[Key service: per-firm key in HSM]
-WK[Workers: ingest, sweeper, audit batcher] -- "claim jobs; drain audit rows older than 1 h" --> DB
-WK -- "staged parts, encrypted blobs, hash-chained hourly audit batches" --> OBJ
+WK[Workers: ingest, cleanup cron, audit batcher] -- "claim jobs; drain audit rows older than 1 h" --> DB
+WK -- "staged parts, encrypted files and pages, hash-chained hourly audit batches" --> OBJ
 WK -- "wrap new data key" --> KS
 classDef new stroke:#f60,stroke-width:3px
 class API,DB,WK,OBJ new

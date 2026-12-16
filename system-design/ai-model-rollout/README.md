@@ -22,7 +22,7 @@ Below the line: training, writing eval suites, autoscaling outside rollouts, LoR
 ### Non-functional requirements
 
 - **Fast:** weights on every node of a region in < \~15 min; a step is gated by analysis, not by copying
-- **No capacity dip:** ready replicas (both versions) never fall below forecast demand; the shift itself fails no requests
+- **No capacity dip:** ready replicas (both versions) never fall below forecast demand; the shift itself drops no in-flight request; at worst a follow-up turn gets a retryable error if its version's pool is saturated (DD3)
 - **Safe:** the first step exposes ≤ 1% of traffic; a bad version gets no new traffic within \~1 min of detection (past 50%, traffic moves back as old replicas return, \~3 min per batch)
 - **Integrity:** a node never serves a partial or corrupt shard (checksums)
 - **Consistent:** a conversation stays on one version while the split moves
@@ -119,11 +119,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Capacity floor: floor_replicas = ceil(forecast req/s next hour ÷ per-replica req/s × 1.05); a batch drains only if ready replicas (both versions) − batch size ≥ floor_replicas; otherwise wait. Big steps (25% → 100%) run off-peak, when demand is \~60% of peak
 - The 1% canary runs on the existing headroom nodes, so the first step drains nothing
-- Swap: the router stops sending a replica new requests; in-flight streams finish (cap 5 min; longer ones resume on another replica from prompt + tokens sent); the engine restarts with the new version from local NVMe
+- Swap: the router stops sending a replica new requests; in-flight streams finish (cap 5 min; longer ones resume on another replica of the same version from prompt + tokens sent); the engine restarts with the new version from local NVMe
 - Warmup: load (\~1 TB at \~20 GB/s ≈ 50 s), CUDA graphs from a compile cache (\~1 min), \~200 replayed prompts; ready only when golden prompts give the expected greedy outputs
 - New replicas get a ramped share over \~2 min (their prefix cache is empty)
 
-**Size:** a batch takes \~5–8 min (drain ≤ 5 + load \~1 + warmup \~2); off-peak, \~30% of a region can swap at once, so 50% → 100% ≈ 2 batches ≈ \~16 min, including the wait for sticky old-version conversations to move (DD3)
+**Size:** assume the fleet is sized at \~1.15× forecast peak, so per region 500 − 500 ÷ 1.15 × 1.05 ≈ 43 nodes sit above the floor: the 1% canary (5 nodes) and the 5% step (25 nodes) fit even at peak. A batch takes \~5–8 min (drain ≤ 5 + load \~1 + warmup \~2); off-peak, \~30% of a region can swap at once, so 50% → 100% ≈ 2 batches ≈ \~16 min, including the wait for sticky old-version conversations to move (DD3)
 
 **When things fail:** a replica fails readiness → retried once on another node, the node is marked bad; > 5% of a batch fails → rollout paused. Rollback skips the drain: streams are cut and resume on old replicas, which load from NVMe (\~3 min per batch)
 

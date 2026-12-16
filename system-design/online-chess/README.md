@@ -57,8 +57,8 @@ Auth: user session for HTTP; the WebSocket uses the short-lived game_token
 
 **Used by the deep dives**
 
-- **ticket** (Redis hash, TTL \~10 min): ticket_id → player, time_control, rating, deviation, region, enqueued_at, status, game_id; player_ticket:{player_id} → ticket_id (SET NX, same TTL, deleted on match / cancel); one sorted set per time control: player → rating
-- **active_game** (Game DB): player_id PK → game_id, so nobody is in two games
+- **ticket** (Redis hash, TTL \~10 min): ticket_id → player, time_control, rating, deviation, region, enqueued_at, status, claimed_at, game_id; player_ticket:{player_id} → ticket_id (SET NX, same TTL, deleted on match / cancel); one sorted set per time control: player → rating
+- **active_game** (Game DB; from DD3: an item in the Game store): player_id PK → game_id, so nobody is in two games
 - **shard_owner** (etcd): shard (= hash(game_id) mod \~4k) → game server, epoch
 - **leaderboard** (same Redis as the queue): sorted set per time control + rating hash {rating, deviation}
 - **processed_game** (Game store): game_id PK, so a game's rating update is applied once
@@ -102,15 +102,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Join: one Lua script does SET player_ticket:{player} NX EX 600, HSET the ticket and ZADD the player; if the key exists, it returns that ticket. Tickets expire after \~10 min; the matchmaker drops members whose ticket is gone
 - One matchmaker per time control (Redis leader lease) scans every \~100 ms and pairs neighbors whose windows fit, same region first: ±50, ±100 after 10 s, ±200 after 30 s (new players start wider)
-- A Lua script claims both atomically (ZREM both only if both queued). The game is created with an active_game row per player; if one exists, the other is re-queued: the final guard
+- A Lua script claims both atomically (only if both are queued, it sets both to matching with claimed_at). The game is created with an active_game row per player; if one exists, that player's ticket gets the game_id it points to and leaves the set (that is their real game, maybe one made just before a matchmaker crash), and the other is re-queued: the final guard. On success both are ZREMed and their tickets get game_id. Each sweep, including a new leader's first, puts any ticket matching for over 5 s with no game_id back to queued
 - Size: \~1,600 joins/s. Assumed split blitz 50% / bullet 30% / rapid 20% → \~1.6k / \~1k / \~640 waiting (Little's law, \~2 s mean)
 - Wait: \~3 blitz players per rating point centrally, so ±50 holds \~300 and a central player matches on the first sweep; \~90% in \~0.5 s including the long-poll return, \~10% \~15 s → ≈ 2 s. Split and wait: assumptions to check in match logs
 
-**When things fail:** no-show → aborted after \~20 s without a first move, the other re-queued at the original enqueued_at. Redis primary lost → a replica takes over; GET returns 404 → client re-joins; a new ticket is created
+**When things fail:** no-show → aborted after \~20 s without a first move, the other re-queued at the original enqueued_at. Matchmaker dies mid-match → the new leader's first sweep re-queues both tickets after 5 s, not the 10-min TTL; if the game was already made, their next pairing finds the active_game rows and hands each that game. Redis primary lost → a replica takes over; GET returns 404 → client re-joins; a new ticket is created
 
 **Trade-off:** I chose the Lua claim plus one active_game row because the guard sits where it must be right and Redis loss only means re-queueing. Claiming players in a DB transaction per pairing is stricter but costs a round trip per attempt; I'd switch if failovers caused many re-queues.
 
-**In the interview:** "I keep one Redis sorted set per time control, scored by rating. One matchmaker per time control sweeps every 100 ms and pairs neighbors, same region first, within plus or minus 50, widening to 100 after 10 seconds and 200 after 30. A Lua script claims both only if both are still queued, and an active_game row per player in the DB is the real guard; if one exists, the other is re-queued. A no-show is aborted after about 20 seconds and the other player goes back in at their original enqueued_at. I chose this over a DB transaction per pairing, which is stricter but costs a round trip per attempt; I'd switch if Redis failovers caused many re-queues. Here I'd do the math: 800 games a second is 1,600 joins; half are blitz, so with a 2 second mean wait about 1.6k blitz players are queued, roughly 3 per rating point near the middle, so plus or minus 50 holds about 300 and most match on the first sweep."
+**In the interview:** "I keep one Redis sorted set per time control, scored by rating. One matchmaker per time control sweeps every 100 ms and pairs neighbors within plus or minus 50, widening to 100 after 10 seconds and 200 after 30. A Lua script marks both as matching only if both are still queued, and an active_game row per player in the DB is the real guard; if one exists, the other is re-queued. If the matchmaker dies mid-match, the next sweep re-queues tickets stuck in matching after 5 seconds. A no-show is aborted after about 20 seconds and the other player goes back in. I chose this over a DB transaction per pairing, which costs a round trip per attempt; I'd switch if Redis failovers caused many re-queues. Here I'd do the math: 800 games a second is 1,600 joins; half are blitz, so with a 2 second mean wait about 1.6k blitz players wait, roughly 3 per rating point near the middle, so most match on the first sweep."
 
 ### Step 2 · DD2 One server per game: add etcd, server-owned clocks
 
@@ -131,12 +131,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **When things fail:**
 
 - A game server dies → a controller moves its shards; clients ask GET /games/{id}/server for the new owner and reconnect (DD3)
-- etcd unavailable → servers can't renew leases; after the TTL they stop accepting moves and games pause (consistency over availability)
+- etcd unavailable → servers keep running the games they own, because DD3's epoch check on every move write fences any stale owner; only failover waits for etcd, so only games on a server that dies meanwhile pause
 - A delayed or duplicated message can't change the game, because the ply must match
 
 **Trade-off:** I chose direct WebSockets because \~10k sockets per server is easy, it removes a hop and a tier, and one lookup handles failover. A WebSocket gateway tier is better when deploys must not drop sockets or spectators far outnumber players; I'd add one if either became real. Server-only clocks with a capped lag credit can't be tampered with; trusting client-reported think time is fairer on jittery mobile links, and I'd switch if mobile time-loss complaints grew.
 
-**In the interview:** "Each live game lives in memory on exactly one game server. The game id hashes into about 4k shards, and etcd maps each shard to a server and epoch, with a lease per server. Both clients get the owner's address from matchmaking and connect straight to it. Each move carries its ply, and the server accepts only the next one, so a delayed or repeated message can't change the game. The server owns both clocks: it charges the mover since the opponent's move was sent, credits ping-measured lag capped at half a second, and a server timer decides flags. If a server dies, a controller moves its shards; if etcd is down, games pause. I chose direct WebSockets over a gateway tier because it removes a hop; I'd add one if deploys must not drop sockets. Here I'd do the math: 1M connections over about 100 servers is 10k sockets each, and a move is about 30 ms in, 1 to validate, 30 out, about 65 ms."
+**In the interview:** "Each live game lives in memory on exactly one game server. The game id hashes into about 4k shards, and etcd maps each shard to a server and epoch, with a lease per server. Both clients connect straight to the owner. Each move carries its ply, and the server accepts only the next one, so a delayed or repeated message can't change the game. The server owns both clocks: it charges the mover since the opponent's move was sent, credits ping-measured lag capped at half a second, and a server timer decides flags. If a server dies, a controller moves its shards; if etcd is down, games keep going and only failover waits. I chose direct WebSockets over a gateway tier because it removes a hop; I'd add one if deploys must not drop sockets. Here I'd do the math: 1M connections over about 100 servers is 10k sockets each, and a move is about 30 ms in, 1 to validate, 30 out, about 65 ms."
 
 ### Step 3 · DD3 Crashes and reconnects: add DynamoDB game store
 
@@ -171,7 +171,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** leaderboard sorted sets in the existing match-queue Redis; a retried, idempotent rating call
 
 - On game end the game server's result transaction (not an abort) also sets ended_bucket on the header; then it calls Rating service, retrying with backoff. Rating service computes Glicko-2 and commits both rating items and a processed_game item in one TransactWriteItems in the Game store (processed_game put only if absent; each rating put only if games_played is still the value it read, else reread and retry), so a retry skips the math. Then it writes both players to Redis (ZADD leaderboard:{time_control} and the rating hash that matchmaking reads) and finally removes ended_bucket from the header (idempotent). So the ended_bucket GSI is sparse: it holds only games not yet rated. A sweeper every minute queries its 10 keys for games that ended over a minute ago and rates each one (if processed_game exists, it only redoes the Redis write and the remove); a game stays there until it is rated, however long Rating service is down. The 10 keys spread \~800 sets plus \~800 removes a second to \~160 GSI writes/s per key, under DynamoDB's \~1,000 writes/s per key
-- My rank: ZREVRANK in O(log n); top 100: ZREVRANGE, cached \~5 s; players around me: ZREVRANGE rank − 5 … rank + 5
+- My rank: ZREVRANK in O(log n); top 100: ZREVRANGE, cached \~5 s; players around me: ZREVRANGE rank − 5 … rank + 5; names for a page come from one BatchGetItem on the player items (cached with the top 100)
 - Size: \~800 game ends/s; 10M × \~100 B ≈ 1 GB per time control; read replicas serve ranks
 
 **When things fail:** Redis lost → clients re-join the queue and the leaderboard is rebuilt by scanning the rating items in a few minutes; Rating service down → retries and the sweeper catch up

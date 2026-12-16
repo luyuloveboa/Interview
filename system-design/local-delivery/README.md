@@ -22,6 +22,7 @@ Out of scope: payments, driver routing and deliveries, search and catalog APIs, 
 - **Fast availability:** an availability query answers in < 100 ms (p95)
 - **No overselling:** two orders can never take the same unit; an order with several items succeeds or fails as a whole (strong consistency for ordering)
 - **Availability vs consistency:** availability shown while browsing may be up to \~10 s stale; the order step is the source of truth
+- **Durable and available:** a confirmed order survives losing the database primary; ordering resumes within \~30 s of a failure; browsing keeps working throughout
 - **Scale:** 10k DCs, \~100k items in the catalog; 10M orders/day (\~120/s average, \~1k/s peak); \~20 availability queries per order (\~2.5k/s average, \~20k/s peak)
 
 ### API

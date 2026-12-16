@@ -1,0 +1,13 @@
+flowchart LR
+CL[Clients: + debounce · + 2-min prefix cache] -- "search" --> SS[Search service: existing · logs every search]
+CL -- "prefix · geo-DNS" --> SUG[Suggestion service: + blocklist poll every 30 s]
+SS -- "log" --> LOG[Search log: Kafka · query, user, ts]
+PI[(Prefix index: S3 snapshots · + blocklist file)] -- "load" --> SUG
+LOG -- "batch" --> IB[Index builder: + k-anon · blocklist · classifier]
+IB -- "snapshot" --> PI
+LOG -- "stream" --> TJ[Trending job: + classifier · fails closed]
+TJ -- "boosted sets · regional Kafka mirror" --> SUG
+classDef new stroke:#f60,stroke-width:3px
+class SUG,PI,IB,TJ new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,SS,LOG ext

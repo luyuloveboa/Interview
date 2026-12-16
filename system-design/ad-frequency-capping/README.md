@@ -30,7 +30,7 @@ Below the line: targeting, auction and pacing, budgets, billing and reporting (s
 
 ### API
 
-- POST /ad-decisions {viewer_id, device, content_id, break: slots and durations} → ads [{creative url, beacon url with signed token}] (internal, from the player or our ad stitcher)
+- POST /ad-decisions {viewer_id, device, tz, content_id, break: slots and durations} → ads [{creative url, beacon url with signed token}] (internal, from the player or our ad stitcher)
 - GET /beacons/impression?t={signed token} → 204 (the player sends it when the ad starts)
 - PUT /cap-rules/{level}/{entity_id} [{max, window}] → saved; live within a minute
 
@@ -80,7 +80,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** keep counts, not rows: one record per viewer in a replicated in-memory store, keyed by viewer_id, holding small per-day counters for every key the viewer has seen; the ad server reads the whole record once per ad break and checks every candidate in memory
 
 - **Keys:** an impression adds 1 to four keys: (line_item, id), (campaign, id), (advertiser, id), (category, id). All four are always counted, even without a cap today, so a cap added later already sees past impressions (requirement 4)
-- **Buckets:** under each key, a short list of (local_day, count) pairs, only for days with impressions, at most the last 30 days. local_day is the date in the viewer's time zone at decision time; the ad server puts it in the signed beacon token, so the writer and the checker always agree on "today"
+- **Buckets:** under each key, a short list of (local_day, count) pairs, only for days with impressions, at most the last 30 days. local_day is the date in the viewer's time zone at decision time (tz from the player, else IP geolocation); the ad server puts it in the signed beacon token, so the writer and the checker always agree on "today"
 - **Windows:** a calendar-day cap reads today's bucket; a rolling 14-day cap sums today and the 13 days before. The oldest day drops off whole at local midnight, so "14 days" is exact to the day, not the minute, which is how such caps are usually sold
 - **Check:** for each candidate the ad server looks up the cap rules on its four keys and tests count < max for each; while it fills the 4 slots of a break, it adds its own picks to the counts in memory, so one break can't break a cap by itself
 - **Trim:** each write drops buckets older than 30 days and keys with no buckets left; the record has a 30-day TTL from its last write, so viewers who stop watching cost nothing

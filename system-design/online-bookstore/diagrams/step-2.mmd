@@ -3,8 +3,7 @@ C[Customer] -- "search, browse, cart, checkout" --> API[API: order first, then i
 API -- "order + holds; PAID + outbox row in one tx; relay reads unsent rows" --> DB[(Postgres: inventory reserved, reservations, outbox)]
 API -- "one intent, key = order id; refund key = refund:order_id" --> Pay[Payment provider]
 Pay -- "webhook" --> API
-API -- "relay: publish, mark sent" --> T[Topic / SNS]
-T --> Q1[Fulfilment queue] --> Ful[Fulfilment: dedupe on order id]
+API -- "relay: publish, mark sent" --> Q1[Fulfilment queue] --> Ful[Fulfilment: dedupe on order id]
 Ful -- "shipment row, unique order id; stock down" --> DB
 classDef new stroke:#f60,stroke-width:3px
 class API,DB,Ful new

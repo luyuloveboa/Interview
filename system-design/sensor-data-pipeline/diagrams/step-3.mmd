@@ -11,7 +11,7 @@ OS -- "segment byte range" --> GPU
 GPU -- "labels at version + attempt key" --> OS
 CPU -- "read labels; unpinned raw over 90 days to cold" --> OS
 CPU -- "commit rows every few minutes" --> TBL[(Columnar tables: segments, scenarios, by day + geo cell)]
-ENG[Engineer] -- "time, polygon, tags, similar" --> QE[SQL query engine: newest promoted labels]
+ENG[Engineer] -- "time, polygon, tags, scenarios" --> QE[SQL query engine: newest promoted labels]
 QE --> TBL
 ENG -- "reprocess, save dataset" --> API
 API -- "segment list" --> QE

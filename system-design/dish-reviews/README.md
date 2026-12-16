@@ -30,12 +30,12 @@ Below the line: rewards for top reviewers, photos, moderation and spam, search, 
 ### API
 
 - POST /dishes/{dish_id}/reviews {rating, text, idempotency_key} → review
-- PUT /reviews/{review_id}/vote {value: up | down} · DELETE /reviews/{review_id}/vote → {up, down, my_vote}
+- PUT /reviews/{review_id}/vote {value: up | down} · DELETE /reviews/{review_id}/vote → {my_vote} (counts catch up within seconds; the client adds its own change to the shown counts meanwhile)
 - GET /dishes/{dish_id}/reviews?sort=top|new&cursor= → 20 reviews with up, down, my_vote, next_cursor (same for /restaurants/{id}/reviews)
 
 ### Entities
 
-- **review** (Postgres, sharded by restaurant_id): review_id (embeds the shard), restaurant_id, dish_id, author_id, rating, text, idempotency_key (unique with author_id, so a retried POST returns the same review), created_at, up, down, score (= up − down), version (bumped on each count update)
+- **review** (Postgres, sharded by restaurant_id): review_id (embeds the shard), restaurant_id, dish_id (embeds restaurant_id, so a dish's endpoints find the shard), author_id, rating, text, idempotency_key (unique with author_id, so a retried POST returns the same review), created_at, up, down, score (= up − down), version (bumped on each count update)
 - **vote** (Postgres): (review_id, user_id) PK, value (+1 / −1, 0 once removed); on the restaurant's shard, moved to the voter's shard in DD3
 
 Internal, in the deep dives: vote_delta rows (DD1) and a last_applied_seq per vote shard (DD3)
@@ -125,7 +125,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Cross-shard counts, exactly once:** every second each vote shard, in one local transaction, stamps the deltas it takes with a batch_seq, one batch per review shard; the stamped rows are the stored batch, so a resend sums the same rows. It sends each review shard its batches in order, resending the stored batch until acked. The review shard applies a batch only if batch_seq > last_applied_seq for that vote shard, updating counts, versions and last_applied_seq in one transaction, so a retried batch is skipped; the ack's new counts go to Redis set-if-newer as in DD1. Only then does the vote shard delete the deltas with that batch_seq. No distributed transaction, and a review's row takes at most 16 updates/s, whatever the vote rate
 - **Local cache, one rebuild:** the shared part of a first page (snapshot slice and review rows, no per-user data) lives 1 s in each API server's memory, so a key gets at most one Redis read per server per second. A rebuild takes one SET NX lock per key; others keep serving the old snapshot, or wait \~50 ms and re-read, so an evicted hot key costs one database query, never 50k/s
 
-**Size:** 5k votes/s ÷ 16 shards ≈ 310 votes/s ≈ 940 writes/s extra per shard (\~1.9k total, within the \~3k budget), instead of 15k on one. Reads: 200 API servers → at most 200 page reads/s to Redis for the hot key instead of 50k. My-votes lookups: 50k/s over 16 vote shards' replicas ≈ 3.1k primary-key lookups/s each. Counts are at most \~2 s behind: 1 s aggregation + 1 s local cache
+**Size:** 5k votes/s ÷ 16 shards ≈ 310 votes/s ≈ 940 writes/s extra per shard (\~1.9k per shard with the DD1 base, within the \~3k budget), instead of 15k on one. Reads: 200 API servers → at most 200 page reads/s to Redis for the hot key instead of 50k. My-votes lookups: 50k/s over 16 vote shards' replicas ≈ 3.1k primary-key lookups/s each. Counts are at most \~2 s behind: 1 s aggregation + 1 s local cache
 
 **When things fail:** a vote shard fails over → its users can't vote for under a minute, everyone else can, and its pending deltas apply afterwards; a review shard is down → pages come from caches and deltas wait on the vote shards; an API server restarts → its local cache is empty for a second
 
