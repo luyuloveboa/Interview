@@ -62,6 +62,8 @@ public class AllTests {
         SUITES.put("Card range", cardrange.CardRangeSuite::run);
         SUITES.put("Split tender", splittender.SplitTenderSuite::run);
         SUITES.put("Deployment window", deploywindow.DeployWindowSuite::run);
+        SUITES.put("Payout reserve", payoutreserve.PayoutReserveSuite::run);
+        SUITES.put("Partner routing", partnerrouting.PartnerRoutingSuite::run);
         SUITES.put("Biased coin", biasedcoin.BiasedCoinTest::run);
     }
 
