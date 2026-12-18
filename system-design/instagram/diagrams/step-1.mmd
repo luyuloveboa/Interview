@@ -1,0 +1,14 @@
+flowchart LR
+APP[Mobile app: post · follow · scroll feed] -- "post (photo or video + caption) · follow" --> PS[Post service: posts, follows, media bytes]
+APP -- "GET /feed" --> FD[Feed service: read my feed, hydrate]
+APP -- "GET media" --> S3[(Object store: S3, photos · videos)]
+PS -- "put bytes" --> S3
+PS --> PDB[(Main DB: DynamoDB, posts · media · follows · users)]
+PDB -- "change streams: published posts · follows; follower pages" --> FW[Fan-out workers: push post ids to followers' feeds]
+FW -- "ZADD · trim 200" --> RC[(Cache: Redis, feeds · post bodies)]
+FD -- "ZREVRANGEBYSCORE feed · pipelined GETs" --> RC
+FD -- "misses · cold rebuild" --> PDB
+classDef new stroke:#f60,stroke-width:3px
+class FD,FW,RC new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP ext

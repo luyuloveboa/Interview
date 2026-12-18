@@ -1,0 +1,15 @@
+flowchart LR
+APP[Mobile app: watchlist, orders, portfolio] -- "SSE: symbols on screen" --> SG[Stream gateway: SSE, full price table, 500 ms frames]
+MD[Market data feed: exchange quotes · trades] -- "quotes · trades" --> PS[Price service: conflate per symbol, 250 ms batches]
+PS -- "all symbols, every batch" --> SG
+APP -- "place · cancel · poll status" --> OS[Order service: insert pending_new, idempotency key]
+OS -- "insert order · cancel flag" --> DB[(Brokerage DB: Postgres, orders · fills · FIX session seq)]
+EG[Exchange gateway: owns FIX sessions by lease, applies reports in order] -- "poll pending_new · apply reports" --> DB
+EG -- "FIX: ClOrdID = order_id, cancel · status" --> EX[Exchange: FIX sessions]
+EX -- "execution reports, seq numbers" --> EG
+CF[Clearing firm: nightly trades · positions] -- "nightly file" --> EG
+classDef new stroke:#f60,stroke-width:3px
+linkStyle 3,4 stroke:#f60
+class OS,DB,EG new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,MD,EX,CF ext

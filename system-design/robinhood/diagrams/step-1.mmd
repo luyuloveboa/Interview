@@ -1,0 +1,12 @@
+flowchart LR
+APP[Mobile app: watchlist, orders, portfolio] -- "SSE: symbols on screen" --> SG[Stream gateway: SSE, full price table, 500 ms frames]
+MD[Market data feed: exchange quotes · trades] -- "quotes · trades" --> PS[Price service: conflate per symbol, 250 ms batches]
+PS -- "all symbols, every batch" --> SG
+APP -- "place · cancel · status" --> OS[Order service: check buying power, send order]
+OS -- "SELECT, then UPDATE" --> DB[(Brokerage DB: Postgres, accounts · positions · orders)]
+OS -- "send order, wait" --> EX[Exchange: order API, fill callbacks]
+EX -- "fill callbacks" --> OS
+classDef new stroke:#f60,stroke-width:3px
+class SG,PS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,MD,EX ext

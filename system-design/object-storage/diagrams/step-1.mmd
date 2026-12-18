@@ -1,0 +1,8 @@
+flowchart LR
+CL[Clients: SDKs, apps, CLI] -- "PUT · GET · DELETE · LIST" --> API[API service: auth, range map cache]
+API -- "to range leader · sorted scan" --> MS[(Metadata store: key ranges, Raft per range)]
+API -- "write 3 copies · read 1" --> DN[(Data nodes: one file per object, 3 AZs)]
+classDef new stroke:#f60,stroke-width:3px
+class API,MS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

@@ -1,0 +1,6 @@
+flowchart LR
+U[Users: web and mobile, post · bid · watch] -- "post · bid · poll every 2 s" --> AS[Auction service: create · bid · view, end cron each minute]
+AS -- "read high bid, then write" --> DB[(Auction DB: Postgres, auctions · bids)]
+AS -- "winner · seller" --> NS[Notification service: email · push]
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,NS ext

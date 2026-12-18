@@ -1,0 +1,9 @@
+flowchart LR
+U[Users: web app · browser extension] -- "history · subscribe · page prices" --> API[API service: history · subscriptions · reports]
+API -- "read rows · insert reports" --> DB[(Price DB: Postgres, products · price rows · subscriptions)]
+CR[Crawler: round-robin over all products] -- "fetch page" --> AMZ[Amazon: product pages]
+CR -- "INSERT price row per fetch" --> DB
+AJ[Alert job: hourly scan of all subscriptions] -- "join subscriptions × latest price" --> DB
+AJ -- "email" --> MAIL[Email provider]
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,AMZ,MAIL ext

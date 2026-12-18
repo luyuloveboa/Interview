@@ -1,0 +1,14 @@
+flowchart LR
+BR[Brokers: place · cancel orders, read market data] -- "FIX orders · cancels" --> GW[Order gateway: FIX sessions, risk check, route by symbol]
+GW -- "credit limits" --> DB[(Reference DB: Postgres, symbols · limits · trade copy)]
+GW -- "order · cancel, session msg_seq" --> SEQ[Sequencer: Raft leader, seq per shard]
+SEQ -- "append · replicate to 2 of 3" --> LOG[(Event log: journal per shard, snapshots)]
+SEQ -- "committed entries in seq order" --> ME[Matching engine: replica on each of 3 hosts, leader publishes]
+ME -- "acks · fills, out_seq" --> GW
+LOG -- "trades copied after the fact" --> DB
+MD[Market data service: polls book · trades] -- "poll every 100 ms" --> DB
+MD -- "book · trades" --> BR
+classDef new stroke:#f60,stroke-width:3px
+class SEQ,LOG,ME,DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class BR ext

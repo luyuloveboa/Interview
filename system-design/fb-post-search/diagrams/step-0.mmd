@@ -1,0 +1,9 @@
+flowchart LR
+U[Users: post · like · search] -- "create post · like" --> PS[Post service: create post · like]
+U -- "search" --> SS[Search service: tokenize, query, hydrate]
+PS -- "post · like row" --> PDB[(Post DB: DynamoDB, posts · likes)]
+PS -- "keyword rows · like_count on every row" --> IDB[(Index DB: Postgres, keyword → post_id, created_at, like_count)]
+SS -- "keyword query, ORDER BY" --> IDB
+SS -- "hydrate text · author" --> PDB
+classDef ext fill:#fff,stroke:#8c8c8c
+class U ext

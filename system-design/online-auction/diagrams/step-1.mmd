@@ -1,0 +1,9 @@
+flowchart LR
+U[Users: web and mobile, post · bid · watch] -- "post · bid · poll every 2 s" --> AS[Auction service: one conditional UPDATE per bid]
+AS -- "UPDATE … WHERE amount ≥ min_next + bid row" --> DB[(Auction DB: Postgres, high bid on auction row · bids)]
+AS -- "winner · seller" --> NS[Notification service: email · push]
+classDef new stroke:#f60,stroke-width:3px
+class AS,DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,NS ext
+linkStyle 1 stroke:#f60

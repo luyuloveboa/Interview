@@ -1,0 +1,13 @@
+flowchart LR
+U[Users: web and mobile, post · bid · watch] -- "post · bid · open page" --> AS[Auction service: closer every 1 s, outbox relay]
+U -- "SSE stream per auction page" --> LG[Live gateway: latest per auction, at most every 250 ms]
+AS -- "bids · ended + outbox in one transaction" --> DB[(Auction DB: Postgres, sync standby · outbox)]
+AS -- "read cached price · set if newer · SPUBLISH" --> R[(Redis: price cache · channel per auction)]
+LG -- "subscribe · snapshot" --> R
+AS -- "ended, key = auction_id" --> NS[Notification service: email · push]
+AS -- "checkout, key = auction_id" --> ORD[Orders: checkout · payment]
+classDef new stroke:#f60,stroke-width:3px
+class AS,DB,ORD new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,NS,ORD ext
+linkStyle 2,5 stroke:#f60

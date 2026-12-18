@@ -1,0 +1,13 @@
+flowchart LR
+U[Users: post · like · search] -- "create post · like" --> PS[Post service: create post · like]
+U -- "search" --> SS[Search service: cursor = last post_id]
+PS -- "post · like row" --> PDB[(Post DB: DynamoDB, posts · likes)]
+PDB -- "change stream via bridge, with stream seq no." --> K[(Kafka: posts · likes, keyed by post_id, 1k partitions)]
+K -- "own partitions" --> IX[Index nodes: hourly segments, newest first, 7 days in RAM]
+SS -- "query every node" --> IX
+IX -- "sealed segments · hourly checkpoints" --> S3[(S3: segments · checkpoints)]
+SS -- "hydrate text · author" --> PDB
+classDef new stroke:#f60,stroke-width:3px
+class SS,IX new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U ext

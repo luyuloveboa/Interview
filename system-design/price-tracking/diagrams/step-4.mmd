@@ -1,0 +1,11 @@
+flowchart LR
+U[Users: web app · browser extension] -- "history · subscribe · price reports (rate-limited)" --> API[API service: downsample ≤ 1k points, 10 min cache]
+API -- "index-only range scan" --> DB[(Price DB: change-only points, covering index on asin, ts)]
+CR[Crawler: point only on change] -- "fetch page" --> AMZ[Amazon: product pages]
+CR -- "insert point on change · write result" --> DB
+NT[Notifier: per-product job, fire armed target ≥ price, batches of 1k] -- "disarm + insert notification · re-arm" --> DB
+NT -- "send, key = notification id" --> MAIL[Email provider]
+classDef new stroke:#f60,stroke-width:3px
+class API,DB,CR new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,AMZ,MAIL ext

@@ -1,0 +1,15 @@
+flowchart LR
+AA[Athlete app: records to SQLite offline, live batch every 15 s] -- "create · complete · live batch" --> AS[Activity service: derive summary, live trails]
+AA -- "PUT track · GET streams" --> TS[(Track store: S3, raw + streams files, lifecycle)]
+AS -- "read raw · write streams" --> TS
+AS -- "summary row, fanout_status = pending" --> ADB[(Activity DB: sharded by athlete_id, summary + polyline)]
+AS -- "ZADD trail · check viewer" --> RD[(Redis: live trails · feed lists)]
+FS[Feed service: fan-out workers poll pending rows, merge big accounts at read] -- "ZADD feed:follower if list exists" --> RD
+FS -- "poll pending (SKIP LOCKED) · followers · hydrate" --> ADB
+FA[Friend app: watch live · feed] -- "poll every 15 s, since seq" --> AS
+FA -- "feed" --> FS
+AA -- "map tiles, cached for offline" --> MT[Map tiles: CDN]
+classDef new stroke:#f60,stroke-width:3px
+class FS,RD new
+classDef ext fill:#fff,stroke:#8c8c8c
+class AA,FA,MT ext

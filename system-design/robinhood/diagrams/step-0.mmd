@@ -1,0 +1,9 @@
+flowchart LR
+APP[Mobile app: watchlist, orders, portfolio] -- "poll quotes every 1 s" --> PS[Price service: latest quote per symbol]
+MD[Market data feed: exchange quotes · trades] -- "quotes · trades" --> PS
+APP -- "place · cancel · status" --> OS[Order service: check buying power, send order]
+OS -- "SELECT, then UPDATE" --> DB[(Brokerage DB: Postgres, accounts · positions · orders)]
+OS -- "send order, wait" --> EX[Exchange: order API, fill callbacks]
+EX -- "fill callbacks" --> OS
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,MD,EX ext

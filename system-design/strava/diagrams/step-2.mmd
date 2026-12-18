@@ -1,0 +1,13 @@
+flowchart LR
+AA[Athlete app: records to SQLite offline, stats on device, upload queue] -- "create · complete · details" --> AS[Activity service: derive totals · splits · polyline · streams]
+AA -- "PUT track · GET streams" --> TS[(Track store: S3, raw + streams files, lifecycle)]
+AS -- "read raw · write streams" --> TS
+AS -- "summary row" --> ADB[(Activity DB: sharded by athlete_id, summary + polyline)]
+FA[Friend app: watch live · feed] -- "poll live points" --> AS
+FA -- "feed" --> FS[Feed service: followees' latest activities]
+FS -- "WHERE athlete_id IN followees" --> ADB
+AA -- "map tiles, cached for offline" --> MT[Map tiles: CDN]
+classDef new stroke:#f60,stroke-width:3px
+class AS,TS,ADB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class AA,FA,MT ext

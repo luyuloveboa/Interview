@@ -1,0 +1,11 @@
+flowchart LR
+U[Users: web app · browser extension] -- "history · subscribe · price reports (rate-limited)" --> API[API service: report differs → verify request]
+API -- "price_report · priority 0, next_crawl now" --> DB[(Price DB: sharded by asin, + pending reports · user trust)]
+CR[Crawler: verify crawls first (≤ 300/s), scores reporters] -- "fetch page" --> AMZ[Amazon: product pages]
+CR -- "claim · write result · good / bad reports" --> DB
+AJ[Alert job: hourly scan of all subscriptions] -- "join subscriptions × latest price" --> DB
+AJ -- "email" --> MAIL[Email provider]
+classDef new stroke:#f60,stroke-width:3px
+class API,DB,CR new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,AMZ,MAIL ext

@@ -1,0 +1,9 @@
+flowchart LR
+CSA[Services in region A: call local region only] -- "POST /ids {count}" --> IDA[ID service A: region bits 0, leased worker id]
+CSB[Services in region B: call local region only] -- "POST /ids {count}" --> IDB[ID service B: region bits 1, leased worker id]
+IDA -- "claim · renew 30 s · release" --> DBA[(ID DB A: worker_lease rows 0–255)]
+IDB -- "claim · renew 30 s · release" --> DBB[(ID DB B: worker_lease rows 0–255)]
+classDef new stroke:#f60,stroke-width:3px
+class IDA,IDB,DBA,DBB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CSA,CSB ext

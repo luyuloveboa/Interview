@@ -1,0 +1,13 @@
+flowchart LR
+U[Users: post · like · search] -- "create post · like" --> PS[Post service: create post · like]
+U -- "search" --> SS[Search service: tokenize, fan out to all nodes, merge]
+PS -- "post · like row" --> PDB[(Post DB: DynamoDB, posts · likes)]
+PDB -- "change stream via bridge, with stream seq no." --> K[(Kafka: posts · likes, keyed by post_id, 1k partitions)]
+K -- "own partitions" --> IX[Index nodes: 100 × 3 replicas, sharded by post_id]
+SS -- "query every node" --> IX
+IX -- "sealed segments · hourly checkpoints" --> S3[(S3: segments · checkpoints)]
+SS -- "hydrate text · author" --> PDB
+classDef new stroke:#f60,stroke-width:3px
+class SS,K,IX,S3 new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U ext

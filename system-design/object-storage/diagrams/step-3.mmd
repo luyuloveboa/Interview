@@ -1,0 +1,11 @@
+flowchart LR
+CL[Clients: SDKs, apps, CLI] -- "parts in parallel · complete" --> API[API service: multipart, stitch at complete]
+API -- "upload · part rows, one-range complete" --> MS[(Metadata store: key ranges, uploads · parts)]
+API -- "append blob · read fragment" --> DN[(Data nodes: 1 GB extents, 3 copies then 8+4 EC)]
+API -- "open new extent" --> CM[Cluster manager: stateless, placement, encode, repair]
+CM -- "heartbeats · encode · rebuild" --> DN
+CM -- "extent map · node health · leader lease" --> MS
+classDef new stroke:#f60,stroke-width:3px
+class API,MS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

@@ -1,0 +1,8 @@
+flowchart LR
+H[Hosts 200k: services write log files, agent tails them] -- "batches of lines" --> IG[Ingest service: auth · parse]
+IG -- "index every line" --> ES[(Search DB: Elasticsearch, full-text index, 30 days)]
+ES -- "snapshot after 30 d" --> S3[(Archive: S3, index snapshots, 1 year)]
+U[Engineers: search UI] -- "service · time · keyword · fields" --> QS[Query service: run searches]
+QS -- "search" --> ES
+classDef ext fill:#fff,stroke:#8c8c8c
+class H,U ext

@@ -1,0 +1,19 @@
+flowchart LR
+APP[Mobile app: post · follow · scroll feed] -- "create media · complete · post · follow" --> PS[Post service: follows, presign parts, publish when media ready]
+APP -- "PUT 8 MB parts (presigned)" --> S3[(Object store: S3, staging · originals · variants)]
+APP -- "GET /feed" --> FD[Feed service: merge celebrity posts, 5 s in-process cache]
+APP -- "GET media" --> S3
+PS -- "start · complete multipart" --> S3
+PS -- "media job" --> Q[(Job queue: SQS, photo · video queues)]
+Q --> MW[Media workers: validate, strip EXIF, resize · transcode to HLS]
+MW -- "read original · write variants" --> S3
+MW -- "media ready · publish post" --> PDB
+PS --> PDB[(Main DB: DynamoDB, posts · media status · follows · users)]
+PDB -- "change streams: published posts · follows; follower pages" --> FW[Fan-out workers: skip celebrities, follower counts]
+FW -- "ZADD feeds · celeb lists" --> RC[(Cache: Redis, feeds · post bodies · celebrity recent posts)]
+FD -- "feed · celeb lists · posts" --> RC
+FD -- "followee ids · misses · cold rebuild" --> PDB
+classDef new stroke:#f60,stroke-width:3px
+class PS,S3,Q,MW,PDB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP ext

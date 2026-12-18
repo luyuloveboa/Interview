@@ -1,0 +1,10 @@
+flowchart LR
+APP[Mobile app: map, route, turn-by-turn] -- "tiles" --> TS[Tile service: renders PNG per request]
+APP -- "route · reroute" --> RS[Route service: A* on road graph in memory]
+APP -- "GPS every 1 s" --> LS[Location service: GPS ingest, minute speed job]
+TS -- "roads in tile" --> MDB[(Map DB: PostGIS, roads · GPS points · speeds)]
+RS -- "load graph · read speeds" --> MDB
+LS -- "INSERT point · speeds per segment" --> MDB
+FEED[Map data feeds: roads, edits] -- "road changes" --> MDB
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,FEED ext

@@ -1,0 +1,11 @@
+flowchart LR
+CL[Clients: SDKs, apps, CLI] -- "PUT · GET · DELETE · LIST" --> API[API service: auth, range map cache]
+API -- "to range leader · sorted scan" --> MS[(Metadata store: key ranges, extent map)]
+API -- "append blob · read fragment" --> DN[(Data nodes: 1 GB extents, 3 copies then 8+4 EC)]
+API -- "open new extent" --> CM[Cluster manager: stateless, placement, encode, repair]
+CM -- "heartbeats · encode · rebuild" --> DN
+CM -- "extent map · node health · leader lease" --> MS
+classDef new stroke:#f60,stroke-width:3px
+class DN,CM new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

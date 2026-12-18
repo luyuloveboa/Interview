@@ -1,0 +1,14 @@
+flowchart LR
+APP[Mobile app: post · follow · scroll feed] -- "post (photo or video + caption) · follow" --> PS[Post service: posts, follows, media bytes]
+APP -- "GET /feed" --> FD[Feed service: merge celebrity posts, 5 s in-process cache]
+APP -- "GET media" --> S3[(Object store: S3, photos · videos)]
+PS -- "put bytes" --> S3
+PS --> PDB[(Main DB: DynamoDB, posts · media · follows · users)]
+PDB -- "change streams: published posts · follows; follower pages" --> FW[Fan-out workers: skip celebrities, follower counts]
+FW -- "ZADD feeds · celeb lists" --> RC[(Cache: Redis, feeds · post bodies · celebrity recent posts)]
+FD -- "feed · celeb lists · posts" --> RC
+FD -- "followee ids · misses · cold rebuild" --> PDB
+classDef new stroke:#f60,stroke-width:3px
+class FD,FW,RC,PDB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP ext

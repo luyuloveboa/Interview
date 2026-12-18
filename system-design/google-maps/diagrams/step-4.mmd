@@ -1,0 +1,18 @@
+flowchart LR
+APP[Mobile app: draws vector tiles, navigates offline, refresh every 2 min] -- "tiles · traffic tiles" --> CDN[CDN: base tiles 1 day, traffic tiles 30 s]
+CDN -- "base tile miss" --> OBJ[(Object store: S3, vector tiles · graph · speeds · profiles)]
+CDN -- "traffic tile miss" --> RS[Route service: time-walk ETA, traffic tiles]
+APP -- "route · reroute · refresh" --> RS
+APP -- "GPS batch every 15 s" --> LS[Location service: validate, no storage]
+LS -- "points, key = 10 km cell" --> K[Kafka: GPS points by cell]
+K --> TW[Traffic workers: Flink, live speeds + hour-of-week profiles]
+TW -- "speeds every 60 s · profiles daily" --> OBJ
+OBJ -- "graph · speeds · profiles" --> RS
+OBJ -- "cell roads" --> TW
+FEED[Map data feeds: roads, edits] -- "road changes" --> MDB[(Map DB: PostGIS, roads)]
+MB[Map build job: nightly graph file + changed vector tiles] -- "read roads" --> MDB
+MB -- "graph file · changed tiles" --> OBJ
+classDef new stroke:#f60,stroke-width:3px
+class APP,CDN,RS,MB,OBJ new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,FEED,CDN ext

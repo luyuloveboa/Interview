@@ -1,0 +1,7 @@
+flowchart LR
+CS[Calling services: need IDs for rows · events] -- "POST /ids {count}, retry other node" --> IDS[ID service: Snowflake in memory, time · worker · seq]
+IDS -- "worker id at start" --> DB[(ID DB: Postgres, worker id config)]
+classDef new stroke:#f60,stroke-width:3px
+class IDS,DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CS ext

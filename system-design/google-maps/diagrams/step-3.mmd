@@ -1,0 +1,17 @@
+flowchart LR
+APP[Mobile app: navigates offline, off-route check, refresh every 2 min] -- "tiles" --> TS[Tile service: renders PNG per request]
+APP -- "route · reroute · refresh" --> RS[Route service: time-walk ETA, stateless refresh]
+APP -- "GPS batch every 15 s" --> LS[Location service: validate, no storage]
+TS -- "roads in tile" --> MDB[(Map DB: PostGIS, roads)]
+LS -- "points, key = 10 km cell" --> K[Kafka: GPS points by cell]
+K --> TW[Traffic workers: Flink, live speeds + hour-of-week profiles]
+TW -- "speeds every 60 s · profiles daily" --> OBJ[(Object store: S3, graph · speeds · profiles)]
+OBJ -- "graph · speeds · profiles" --> RS
+OBJ -- "cell roads" --> TW
+FEED[Map data feeds: roads, edits] -- "road changes" --> MDB
+MB[Map build job: nightly graph file, cell partition] -- "read roads" --> MDB
+MB -- "graph file" --> OBJ
+classDef new stroke:#f60,stroke-width:3px
+class APP,RS,TW,OBJ new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,FEED ext

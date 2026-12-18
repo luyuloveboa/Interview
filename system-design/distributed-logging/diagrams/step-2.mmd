@@ -1,0 +1,14 @@
+flowchart LR
+H[Hosts 200k: agent tails files, 2 GB disk buffer, backoff] -- "zstd batches, line_id" --> IG[Ingest gateway: validate · 202 after Kafka · 429]
+IG -- "produce, acks=all" --> K[Kafka: by stream, RF 3, 24 h]
+K -- "consume" --> IN[Ingesters 100: chunks per stream + bloom, 15 min in memory]
+IN -- "one block every 15 min" --> S3[(Chunk store: S3, blocks of chunks + blooms)]
+IN -- "streams · chunk refs" --> IDX[(Index DB: DynamoDB, labels → streams → chunks)]
+U[Engineers: search UI] -- "service · time · keyword · fields" --> QS[Query service: split, scan in parallel, newest first]
+QS -- "labels → chunk refs" --> IDX
+QS -- "blooms, then chunks" --> S3
+QS -- "last 15 min" --> IN
+classDef new stroke:#f60,stroke-width:3px
+class K,IN,S3,IDX,QS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class H,U ext

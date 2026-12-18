@@ -1,0 +1,12 @@
+flowchart LR
+BR[Brokers: place · cancel orders, read market data] -- "FIX orders · cancels" --> GW[Order gateway: FIX sessions, risk check, route by symbol]
+GW -- "credit limits" --> DB[(Order DB: Postgres, orders · trades · limits)]
+GW -- "one queue per shard" --> ME[Matching engine: in-memory book, one thread per shard]
+ME -- "group commit orders · trades" --> DB
+ME -- "acks · fills" --> GW
+MD[Market data service: polls book · trades] -- "poll every 100 ms" --> DB
+MD -- "book · trades" --> BR
+classDef new stroke:#f60,stroke-width:3px
+class GW,ME new
+classDef ext fill:#fff,stroke:#8c8c8c
+class BR ext

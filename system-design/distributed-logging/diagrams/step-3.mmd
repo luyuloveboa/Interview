@@ -1,0 +1,16 @@
+flowchart LR
+H[Hosts 200k: agent tails files, 2 GB disk buffer, backoff] -- "zstd batches, line_id" --> IG[Ingest gateway: validate · 202 after Kafka · 429]
+IG -- "produce, acks=all" --> K[Kafka: by stream, RF 3, 24 h]
+K -- "consume" --> IN[Ingesters 100: one block per retention class]
+IN -- "block per class, 15 min" --> S3[(Chunk store: S3 Standard, prefix per class, 30 days)]
+S3 -- "lifecycle after 30 d" --> GL[(Archive: S3 Glacier, same keys, 1 year)]
+IN -- "streams · chunk refs, TTL" --> IDX[(Index DB: DynamoDB, rows expire with class)]
+U[Engineers: search UI] -- "search · archive search" --> QS[Query service: hot search · restore jobs]
+QS -- "labels → chunk refs" --> IDX
+QS -- "blooms, then chunks" --> S3
+QS -- "restore blocks, then scan" --> GL
+QS -- "last 15 min" --> IN
+classDef new stroke:#f60,stroke-width:3px
+class IN,S3,GL,IDX,QS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class H,U ext

@@ -1,0 +1,9 @@
+flowchart LR
+APP[Mobile app: post · follow · scroll feed] -- "post (photo or video + caption) · follow" --> PS[Post service: posts, follows, media bytes]
+APP -- "GET /feed" --> FD[Feed service: pull followees' posts, merge]
+APP -- "GET media" --> S3[(Object store: S3, photos · videos)]
+PS -- "put bytes" --> S3
+PS --> PDB[(Main DB: DynamoDB, posts · media · follows · users)]
+FD -- "my followees · their newest posts" --> PDB
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP ext

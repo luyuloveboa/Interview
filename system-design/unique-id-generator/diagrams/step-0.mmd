@@ -1,0 +1,5 @@
+flowchart LR
+CS[Calling services: need IDs for rows · events] -- "POST /ids {count}" --> IDS[ID service: one DB call per request]
+IDS -- "nextval · insert id, ts" --> DB[(ID DB: Postgres, one sequence · id → ts)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class CS ext

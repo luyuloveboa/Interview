@@ -1,0 +1,16 @@
+flowchart LR
+APP[Mobile app: watchlist, orders, portfolio] -- "SSE: symbols on screen" --> SG[Stream gateway: SSE, full price table, 500 ms frames]
+MD[Market data feed: exchange quotes · trades] -- "quotes · trades" --> PS[Price service: conflate per symbol, 250 ms batches]
+PS -- "all symbols, every batch" --> SG
+APP -- "place · cancel · poll status" --> OS[Order service: reserve hold, collar market orders]
+OS -- "last price for collar" --> PS
+OS -- "order + conditional hold, one txn" --> DB[(Brokerage DB: cash · held, shares · held_qty)]
+EG[Exchange gateway: fill moves cash · shares, same txn] -- "poll pending_new · apply reports" --> DB
+EG -- "FIX: ClOrdID = order_id, cancel · status" --> EX[Exchange: FIX sessions]
+EX -- "execution reports, seq numbers" --> EG
+CF[Clearing firm: nightly trades · positions] -- "nightly file" --> EG
+classDef new stroke:#f60,stroke-width:3px
+linkStyle 5,6 stroke:#f60
+class OS,DB,EG new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,MD,EX,CF ext

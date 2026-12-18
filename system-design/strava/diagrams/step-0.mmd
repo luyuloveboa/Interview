@@ -1,0 +1,9 @@
+flowchart LR
+AA[Athlete app: record, see stats · details] -- "start · pause · stop · GPS point every 1 s" --> AS[Activity service: points · running totals]
+AS -- "INSERT point · totals" --> ADB[(Activity DB: Postgres, activities · points · follows)]
+FA[Friend app: watch live · feed] -- "poll live points" --> AS
+FA -- "feed" --> FS[Feed service: followees' latest activities]
+FS -- "WHERE athlete_id IN followees" --> ADB
+AA -- "map tiles" --> MT[Map tiles: CDN]
+classDef ext fill:#fff,stroke:#8c8c8c
+class AA,FA,MT ext

@@ -1,0 +1,15 @@
+flowchart LR
+BR[Brokers: co-located, binary orders · cancels] -- "binary orders, kernel bypass" --> GW[Order gateway: in-memory risk and credit per session]
+GW -- "limits at start of day" --> DB[(Reference DB: Postgres, symbols · limits · trade copy)]
+GW -- "order · cancel, session msg_seq" --> SEQ[Sequencer = Raft leader: pinned core, ring buffer to engine]
+SEQ -- "append · replicate to 2 of 3" --> LOG[(Event log: journal per shard, snapshots)]
+SEQ -- "committed entries in seq order" --> ME[Matching engine: busy-spin thread, tick-array book, no allocation]
+ME -- "acks · fills, out_seq" --> GW
+LOG -- "trades copied after the fact" --> DB
+MD[Market data service: polls book · trades] -- "poll every 100 ms" --> DB
+MD -- "book · trades" --> BR
+classDef new stroke:#f60,stroke-width:3px
+linkStyle 0 stroke:#f60
+class GW,SEQ,ME new
+classDef ext fill:#fff,stroke:#8c8c8c
+class BR ext

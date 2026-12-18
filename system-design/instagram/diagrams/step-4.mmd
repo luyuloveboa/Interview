@@ -1,0 +1,20 @@
+flowchart LR
+APP[Mobile app: picks variant, prefetches next posts] -- "create media · complete · post · follow" --> PS[Post service: follows, presign parts, publish when media ready]
+APP -- "PUT 8 MB parts (presigned)" --> S3[(Object store: S3, immutable keys, replicated)]
+APP -- "GET /feed" --> FD[Feed service: returns variant list · blurhash]
+APP -- "GET images · HLS segments" --> CDN[CDN: edge PoPs + origin shield]
+CDN -- "misses only" --> S3
+PS -- "start · complete multipart" --> S3
+PS -- "media job" --> Q[(Job queue: SQS, photo · video queues)]
+Q --> MW[Media workers: 2 widths WebP, HLS 2 s segments, cache 1 year]
+MW -- "read original · write variants" --> S3
+MW -- "media ready · publish post" --> PDB
+PS --> PDB[(Main DB: DynamoDB, posts · media status · follows · users)]
+PDB -- "change streams: published posts · follows; follower pages" --> FW[Fan-out workers: skip celebrities, follower counts]
+FW -- "ZADD feeds · celeb lists" --> RC[(Cache: Redis, feeds · post bodies · celebrity recent posts)]
+FD -- "feed · celeb lists · posts" --> RC
+FD -- "followee ids · misses · cold rebuild" --> PDB
+classDef new stroke:#f60,stroke-width:3px
+class APP,FD,CDN,S3,MW new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,CDN ext

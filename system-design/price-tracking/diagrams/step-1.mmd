@@ -1,0 +1,11 @@
+flowchart LR
+U[Users: web app · browser extension] -- "history · subscribe · page prices" --> API[API service: history · subscriptions · view counts]
+API -- "subscribe: priority 1 · view counts" --> DB[(Price DB: sharded by asin, priority · next_crawl_at)]
+CR[Crawler: claim due by priority, ≤ 3k fetches/s, AIMD] -- "fetch page" --> AMZ[Amazon: product pages]
+CR -- "claim SKIP LOCKED · write result · next_crawl_at" --> DB
+AJ[Alert job: hourly scan of all subscriptions] -- "join subscriptions × latest price" --> DB
+AJ -- "email" --> MAIL[Email provider]
+classDef new stroke:#f60,stroke-width:3px
+class CR,DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,AMZ,MAIL ext

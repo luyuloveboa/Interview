@@ -1,0 +1,11 @@
+flowchart LR
+CSA[Services in region A: call local region only] -- "POST /ids {count}" --> IDA[ID service A: last_ms guard, drain if offset > 10 ms]
+CSB[Services in region B: call local region only] -- "POST /ids {count}" --> IDB[ID service B: last_ms guard, drain if offset > 10 ms]
+IDA -- "claim · renew + last_ms · release" --> DBA[(ID DB A: worker_lease rows, last_ms)]
+IDB -- "claim · renew + last_ms · release" --> DBB[(ID DB B: worker_lease rows, last_ms)]
+NTP[Cloud time sync: chrony, slew only, leap smear] -- "time · offset" --> IDA
+NTP -- "time · offset" --> IDB
+classDef new stroke:#f60,stroke-width:3px
+class IDA,IDB,NTP new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CSA,CSB,NTP ext

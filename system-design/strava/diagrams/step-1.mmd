@@ -1,0 +1,13 @@
+flowchart LR
+AA[Athlete app: records to SQLite offline, stats on device, upload queue] -- "create · complete (after stop)" --> AS[Activity service: idempotent create, presigned URL, complete]
+AA -- "PUT track file (URL signed with sha256)" --> TS[(Track store: S3, one file per activity)]
+AS -- "read file" --> TS
+AS -- "activity row · totals" --> ADB[(Activity DB: Postgres, activities · follows)]
+FA[Friend app: watch live · feed] -- "poll live points" --> AS
+FA -- "feed" --> FS[Feed service: followees' latest activities]
+FS -- "WHERE athlete_id IN followees" --> ADB
+AA -- "map tiles, cached for offline" --> MT[Map tiles: CDN]
+classDef new stroke:#f60,stroke-width:3px
+class AA,AS,TS,ADB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class AA,FA,MT ext

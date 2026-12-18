@@ -1,0 +1,11 @@
+flowchart LR
+U[Users: web app · browser extension] -- "history · subscribe · price reports (rate-limited)" --> API[API service: report differs → verify request]
+API -- "price_report · priority 0, next_crawl now" --> DB[(Price DB: sharded by asin, + alert_job · notification outbox)]
+CR[Crawler: change → last_price + alert_job in one txn, glitch guard] -- "fetch page" --> AMZ[Amazon: product pages]
+CR -- "claim · write result · upsert alert_job" --> DB
+NT[Notifier: per-product job, fire armed target ≥ price, batches of 1k] -- "disarm + insert notification · re-arm" --> DB
+NT -- "send, key = notification id" --> MAIL[Email provider]
+classDef new stroke:#f60,stroke-width:3px
+class CR,DB,NT new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,AMZ,MAIL ext
