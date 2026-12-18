@@ -1,0 +1,9 @@
+flowchart LR
+DEV[IDE plugin: debounce 75 ms · type-through · cancel] -- "HTTP/2 stream · cancel" --> API[Completion API: 4 regions (2 US, 2 EU), stream · budget → deadline]
+API -- "stream · cancel" --> MS[Model servers: 7B FIM model, first line first]
+API -- "policy · telemetry rows" --> DB[(App DB: Postgres, tenants · seats · events)]
+DEV -- "telemetry rows" --> API
+classDef new stroke:#f60,stroke-width:3px
+class DEV,API,MS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class DEV ext

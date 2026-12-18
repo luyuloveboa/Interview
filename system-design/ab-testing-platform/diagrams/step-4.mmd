@@ -1,0 +1,16 @@
+flowchart LR
+PT[Product teams: define experiments, read results] -- "create · start · ramp · stop" --> ES[Experiment service: auto-stop, conditional update]
+ES -- "allocate buckets in one txn" --> CDB[(Config DB: Postgres, experiments · layers · results · guardrail stats)]
+ES -- "versioned snapshot, If-Match" --> WH[(S3: config snapshot JSON · first exposures + pre-period y · user-day metrics)]
+PS[Product services + SDK: dedup, batch exposures] -- "poll every 30 s, ETag" --> WH
+PS -- "exposures · product events" --> KF[(Kafka: exposures · product events topics)]
+KF -- "hourly Parquet" --> WH
+AJ[Analysis job: daily Spark, SRM · CUPED · fixed horizon] -- "join · pre-period covariate" --> WH
+AJ -- "delta, CI, SRM" --> CDB
+KF -- "exposures · guardrail events" --> GJ[Guardrail job: Flink, 5-min sequential test]
+GJ -- "guardrail stats every 5 min" --> CDB
+GJ -- "PATCH status = stopped, reason" --> ES
+classDef new stroke:#f60,stroke-width:3px
+class GJ,ES,CDB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class PT,PS ext

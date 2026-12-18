@@ -1,0 +1,7 @@
+flowchart LR
+DEV[IDE plugin: request per keystroke, shows ghost text] -- "file text around cursor" --> API[Completion API: token · policy check, one region]
+API -- "generate, wait for all" --> MS[Model servers: GPU, large general model]
+API -- "policy · telemetry rows" --> DB[(App DB: Postgres, tenants · seats · events)]
+DEV -- "telemetry rows" --> API
+classDef ext fill:#fff,stroke:#8c8c8c
+class DEV ext

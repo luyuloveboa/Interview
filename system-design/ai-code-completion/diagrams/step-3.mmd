@@ -1,0 +1,10 @@
+flowchart LR
+DEV[IDE plugin: builds 2k-token prompt, stable parts first] -- "prompt stream · GET config" --> API[Completion API: sticky by tenant + user on model group's ring, bounded load]
+DEV -- "signatures" --> LSP[IDE language server: symbols · open tabs]
+API -- "same replica · cancel" --> MS[Model servers: continuous batching, prefix cache salted per tenant, shed late]
+API -- "policy · exclusions · telemetry rows" --> DB[(App DB: Postgres, tenants · exclusions · events)]
+DEV -- "telemetry rows" --> API
+classDef new stroke:#f60,stroke-width:3px
+class API,MS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class DEV,LSP ext

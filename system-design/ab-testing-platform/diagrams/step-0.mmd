@@ -1,0 +1,10 @@
+flowchart LR
+PT[Product teams: define experiments, read results] -- "create · start · stop · results" --> ES[Experiment service: config CRUD, assign per call]
+ES -- "experiments · results" --> CDB[(Config DB: Postgres, experiments · metrics · results)]
+PS[Product services: ask variant per request] -- "assign(user, exp)" --> ES
+ES -- "exposure rows" --> WH[(Warehouse: S3 tables, exposures · product events)]
+PS -- "product events" --> WH
+AJ[Analysis job: nightly Spark, join · t-test · guardrails] -- "join exposures · events" --> WH
+AJ -- "results · stop harmful" --> CDB
+classDef ext fill:#fff,stroke:#8c8c8c
+class PT,PS ext

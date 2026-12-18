@@ -1,0 +1,13 @@
+flowchart LR
+APP[User app: scroll feed, send events] -- "POST /feed · POST /events" --> FS[Feed service: candidates by SQL, rank, top 10]
+FS -- "popular + liked-topic items" --> FDB[(Feature DB: Postgres, user · item features, nightly)]
+FS -- "score 1,000 items" --> RK[Ranking service: one model on GPUs]
+FS -- "hydrate 10 items" --> CAT[Item catalog: metadata · uploads]
+FS -- "impressions · events" --> EL[(Event log: Kafka)]
+EL -- "archive" --> DL[(Data lake: S3, events · models)]
+DL -- "nightly" --> TP[Training pipeline: Spark features + labels, train]
+CAT -- "item dump, nightly" --> TP
+TP -- "nightly features" --> FDB
+TP -- "new model" --> RK
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,CAT ext

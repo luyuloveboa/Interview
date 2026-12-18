@@ -1,0 +1,11 @@
+flowchart LR
+DEV[IDE plugin: builds prompt, batches events, survival checks] -- "prompt stream · GET config" --> API[Completion API: sticky routing, A/B group, batches events 1 s]
+DEV -- "signatures" --> LSP[IDE language server: symbols · open tabs]
+API -- "same replica · cancel" --> MS[Model servers: continuous batching, prefix cache salted per tenant, shed late]
+API -- "policy · exclusions" --> DB[(App DB: Postgres, tenants · seats · exclusions)]
+DEV -- "event batches every 30 s" --> API
+API -- "batch insert 1/s per host" --> CH[(ClickHouse: dedup by event_id, acceptance by model · language · tenant)]
+classDef new stroke:#f60,stroke-width:3px
+class DEV,API,DB,CH new
+classDef ext fill:#fff,stroke:#8c8c8c
+class DEV,LSP ext

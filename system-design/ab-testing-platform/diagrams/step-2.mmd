@@ -1,0 +1,13 @@
+flowchart LR
+PT[Product teams: define experiments, read results] -- "create · start · ramp · stop" --> ES[Experiment service: layer buckets, publish snapshot]
+ES -- "allocate buckets in one txn" --> CDB[(Config DB: Postgres, experiments · layers · results)]
+ES -- "versioned snapshot, If-Match" --> WH[(S3: config snapshot JSON · first exposures · user-day metrics)]
+PS[Product services + SDK: dedup, batch exposures] -- "poll every 30 s, ETag" --> WH
+PS -- "exposures · product events" --> KF[(Kafka: exposures · product events topics)]
+KF -- "hourly Parquet" --> WH
+AJ[Analysis job: daily Spark, bucketed join → sufficient stats] -- "join by user_id" --> WH
+AJ -- "n, sums per variant · stop harmful" --> CDB
+classDef new stroke:#f60,stroke-width:3px
+class PS,KF,WH,AJ new
+classDef ext fill:#fff,stroke:#8c8c8c
+class PT,PS ext

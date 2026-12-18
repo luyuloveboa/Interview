@@ -1,0 +1,19 @@
+flowchart LR
+APP[User app: scroll feed, send events] -- "POST /feed · POST /events" --> FS[Feed service: user tower, merge sources, dot-product cut to 500, re-rank to 10]
+FS -- "user embedding → top 1,000" --> RET[Retrieval service: HNSW over 100M item embeddings, whole index per node]
+FS -- "trending · related lists" --> FDB[(Feature DB: Postgres, user · item features, nightly)]
+FS -- "score 500 items" --> RK[Ranking service: multi-task ranker on GPUs]
+FS -- "hydrate 10 items" --> CAT[Item catalog: metadata · uploads]
+FS -- "impressions · events" --> EL[(Event log: Kafka)]
+EL -- "archive" --> DL[(Data lake: S3, events · models)]
+DL -- "nightly" --> TP[Training pipeline: two towers + ranker, item embeddings]
+CAT -- "item dump, nightly" --> TP
+TP -- "features · trending · related lists" --> FDB
+TP -- "new ranker" --> RK
+TP -- "versioned item index" --> RET
+TP -- "user tower, same version" --> FS
+classDef new stroke:#f60,stroke-width:3px
+class FS,RET,RK,TP new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,CAT ext
+linkStyle 1,2,9,11,12 stroke:#f60

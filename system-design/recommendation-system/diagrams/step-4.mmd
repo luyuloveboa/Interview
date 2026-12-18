@@ -1,0 +1,27 @@
+flowchart LR
+APP[User app: scroll feed, send events] -- "POST /feed + last page's actions · POST /events" --> FS[Feed service: exploration slots under 250 impressions, context for new users, re-rank]
+FS -- "user embedding → top 1,000 + fresh" --> RET[Retrieval service: main HNSW + fresh segment, takedown tombstones]
+FS -- "features · recent actions · seen" --> FST[(Feature store: online KV, real-time + batch)]
+FS -- "500 items + user features" --> RK[Ranking service: item-feature cache 5 min, logs features used]
+RK -- "cache misses" --> FST
+FS -- "hydrate 10 items" --> CAT[Item catalog: metadata · uploads, content embedding]
+FS -- "impressions · events" --> EL[(Event log: Kafka, events · new items · takedowns)]
+RK -- "feature log per impression" --> EL
+EL -- "events · new items" --> SP[Stream processor: Flink, counters · item tower + feature rows for new items]
+SP -- "full values · new item rows" --> FST
+SP -- "new item embeddings · takedowns" --> EL
+EL -- "fresh embeddings · tombstones" --> RET
+CAT -- "new item · takedown events" --> EL
+EL -- "archive" --> DL[(Data lake: S3, events · feature log · timestamped features)]
+DL -- "hourly" --> TP[Training pipeline: logged features ⨝ labels, as-of backfill, canary]
+CAT -- "item dump, nightly" --> TP
+TP -- "batch features, same code" --> FST
+TP -- "new ranker" --> RK
+TP -- "versioned item index" --> RET
+TP -- "user tower, same version" --> FS
+TP -- "item tower, each live version" --> SP
+classDef new stroke:#f60,stroke-width:3px
+class FS,RET,SP,EL new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,CAT ext
+linkStyle 9,10,11,12,20 stroke:#f60

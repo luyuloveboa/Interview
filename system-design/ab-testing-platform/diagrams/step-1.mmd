@@ -1,0 +1,12 @@
+flowchart LR
+PT[Product teams: define experiments, read results] -- "create · start · ramp · stop" --> ES[Experiment service: layer buckets, publish snapshot]
+ES -- "allocate buckets in one txn" --> CDB[(Config DB: Postgres, experiments · layers · results)]
+ES -- "versioned snapshot, If-Match" --> WH[(S3: config snapshot JSON · exposures · product events)]
+PS[Product services + SDK: hash locally, no network] -- "poll every 30 s, ETag" --> WH
+PS -- "exposures · product events" --> WH
+AJ[Analysis job: nightly Spark, join · t-test · guardrails] -- "join exposures · events" --> WH
+AJ -- "results · stop harmful" --> CDB
+classDef new stroke:#f60,stroke-width:3px
+class ES,CDB,WH,PS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class PT,PS ext
