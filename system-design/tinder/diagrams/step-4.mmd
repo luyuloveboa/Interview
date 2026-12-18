@@ -1,0 +1,16 @@
+flowchart LR
+APP[Mobile app: deck · swipe, drops last 1,000 swiped] -- "profile · location · deck" --> PS[Profile service: over-fetch 200, drop seen]
+APP -- "swipe, kept until acked" --> SS[Swipe service: swipes · match stream reader → push]
+PS -- "profiles · outbox" --> PDB[(Profile DB: Postgres, profiles · devices · outbox)]
+PS -- "index docs · geo + filter query" --> ES[(Search index: Elasticsearch, active profiles)]
+PS -- "BF.MEXISTS · rebuild" --> RD[(Seen filters: Redis, Bloom per active user)]
+PS -- "rebuild: query my swipes" --> SDB[(Swipe DB: DynamoDB, swipes · matches, match stream)]
+SS -- "put · read · match txn · read match stream" --> SDB
+SS -- "tokens · name, photo" --> PS
+SS -- "BF.ADD" --> RD
+SS -- "push, collapse id = match_id" --> PUSH[APNs / FCM: push]
+linkStyle 6,9 stroke:#f60
+classDef new stroke:#f60,stroke-width:3px
+class SS,SDB,PUSH new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,PUSH ext

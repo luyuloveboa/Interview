@@ -1,0 +1,5 @@
+flowchart LR
+VA[Viewer app: post · poll every 2 s] -- "post · poll new comments" --> CS[Comment service: write · read comments]
+CS -- "insert · range read" --> CDB[(Comment DB: Cassandra, by video_id)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class VA ext

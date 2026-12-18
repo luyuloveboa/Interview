@@ -1,0 +1,12 @@
+flowchart LR
+VA[Viewer app: post · watch comments] -- "post · load earlier" --> CS[Comment service: broadcast cap 10/s per video]
+VA -- "SSE, video_id in path" --> LB[Load balancer: hash video_id, bounded load]
+LB --> RT[Realtime servers: batch every 500 ms, last 100 in memory]
+CS -- "insert all · range read" --> CDB[(Comment DB: Cassandra, key video_id + minute)]
+CS -- "Lua: INCR cap, XADD ≤ 10/s + doorbell" --> RD[(Redis: per-video stream 10 min · sharded pub/sub)]
+RT -- "SSUBSCRIBE · XREAD after cursor" --> RD
+classDef new stroke:#f60,stroke-width:3px
+class CS,RT,CDB new
+linkStyle 3,4 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class VA ext

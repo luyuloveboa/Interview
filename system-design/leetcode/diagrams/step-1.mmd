@@ -1,0 +1,9 @@
+flowchart LR
+U[Web app: browse · code · submit, contest page] -- "submit → 202 · poll result 1 s · leaderboard" --> API[API service: problems · contests, submit = queued row]
+API -- "INSERT queued · read result" --> DB[(Postgres: submissions = job queue, lease · verdict)]
+JW[Judge workers: claim SKIP LOCKED, fresh microVM per submission] -- "claim · verdict if attempt matches" --> DB
+JW -- "test bundles (cached on host)" --> S3[(S3: test bundles per problem version)]
+classDef new stroke:#f60,stroke-width:3px
+class API,DB,JW new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U ext

@@ -1,0 +1,8 @@
+flowchart LR
+APP[Mobile app: profile · deck · swipe] -- "profile · location · deck" --> PS[Profile service: profiles · deck query]
+APP -- "swipe" --> SS[Swipe service: save swipe · check reverse · match]
+PS -- "box query + NOT EXISTS" --> DB[(App DB: Postgres, profiles · swipes · matches)]
+SS -- "INSERT swipe · SELECT reverse" --> DB
+SS -- "push match" --> PUSH[APNs / FCM: push]
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,PUSH ext

@@ -1,0 +1,9 @@
+flowchart LR
+VA[Viewer app: post · watch comments] -- "post · load earlier" --> CS[Comment service: write · history]
+VA -- "SSE stream" --> RT[Realtime servers: SSE, 50k viewers each]
+CS -- "insert · range read" --> CDB[(Comment DB: Cassandra, by video_id)]
+RT -- "new comments per video, every 1 s" --> CDB
+classDef new stroke:#f60,stroke-width:3px
+class RT new
+classDef ext fill:#fff,stroke:#8c8c8c
+class VA ext

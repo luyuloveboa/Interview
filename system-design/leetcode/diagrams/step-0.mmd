@@ -1,0 +1,6 @@
+flowchart LR
+U[Web app: browse · code · submit, contest page] -- "problems · submit (waits) · leaderboard" --> API[API service: problems · contests, runs code in Docker]
+API -- "submissions · SQL leaderboard" --> DB[(Postgres: problems · contests · submissions)]
+API -- "test cases" --> S3[(S3: test cases per problem)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class U ext

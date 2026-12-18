@@ -1,0 +1,11 @@
+flowchart LR
+APP[Mobile app: profile · deck · swipe] -- "profile · location · deck" --> PS[Profile service: deck query, batch-get swiped]
+APP -- "swipe, kept until acked" --> SS[Swipe service: put swipe, strong read reverse, conditional match]
+PS -- "box query" --> PDB[(Profile DB: Postgres, profiles · devices)]
+PS -- "batch get: swiped?" --> SDB[(Swipe DB: DynamoDB, swipes by swiper · match per user)]
+SS -- "put · read · match transaction" --> SDB
+SS -- "push match" --> PUSH[APNs / FCM: push]
+classDef new stroke:#f60,stroke-width:3px
+class PS,SS,SDB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,PUSH ext

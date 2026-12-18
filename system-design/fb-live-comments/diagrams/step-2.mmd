@@ -1,0 +1,11 @@
+flowchart LR
+VA[Viewer app: post · watch comments] -- "post · load earlier" --> CS[Comment service: write, then XADD · doorbell]
+VA -- "SSE, video_id in path" --> LB[Load balancer: hash video_id, bounded load]
+LB --> RT[Realtime servers: SSE, read streams of their videos]
+CS -- "insert · range read" --> CDB[(Comment DB: Cassandra, by video_id)]
+CS -- "Lua: XADD + SPUBLISH doorbell" --> RD[(Redis: per-video stream 10 min · sharded pub/sub)]
+RT -- "SSUBSCRIBE · XREAD after cursor" --> RD
+classDef new stroke:#f60,stroke-width:3px
+class CS,LB,RT,RD new
+classDef ext fill:#fff,stroke:#8c8c8c
+class VA ext

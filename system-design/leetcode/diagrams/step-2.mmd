@@ -1,0 +1,11 @@
+flowchart LR
+U[Web app: browse · code · submit, contest page] -- "submit → 202 · poll result 1 s · leaderboard" --> API[API service: contest loop, statements cached, 429 if one in flight]
+API -- "INSERT queued · read result" --> DB[(Postgres: priority queue, one in flight per user)]
+JW[Judge workers: contest jobs first, bundles prefetched] -- "claim · verdict if attempt matches" --> DB
+JW -- "test bundles (cached on host)" --> S3[(S3: test bundles per problem version)]
+API -- "desired hosts at T−15 min" --> AS[Cloud autoscaler: worker host group, + queue age]
+AS -- "add · remove hosts" --> JW
+classDef new stroke:#f60,stroke-width:3px
+class API,DB,JW,AS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,AS ext
