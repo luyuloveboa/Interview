@@ -30,6 +30,11 @@ import java.util.function.LongSupplier;
  * State machine and cancellation are unchanged: transitions only under the job monitor.
  * Lock order: job monitor before queueLock, never the reverse.
  * The clock is injected (milliseconds) so aging and retention are testable.
+ *
+ * Markers, compared with FU1: [FU2 NEW] = added, [FU2 CHANGED] = FU1 code modified.
+ * [FU2 REMOVED] from FU1 to keep the file short: submitOrdered + Lane + advanceLane (plug back in
+ * at enqueue), shutdownNow, the POISON stop marker and the stopped flag.
+ * Unmarked code is the same as FU1 (State, status, result, awaitResult, outcome, jobDone).
  */
 public final class ImageJobService implements AutoCloseable {
 
@@ -44,11 +49,11 @@ public final class ImageJobService implements AutoCloseable {
     public enum CancelResult { CANCELLED, CANCEL_REQUESTED, ALREADY_FINISHED }
 
     public record Image(int width, int height, byte[] pixels) {
-        public Image {
+        public Image {                                          // [FU2 NEW] size must be known for admission control
             Objects.requireNonNull(pixels, "pixels");
         }
 
-        int bytes() {
+        int bytes() {                                           // [FU2 NEW]
             return pixels.length;
         }
     }
@@ -66,6 +71,7 @@ public final class ImageJobService implements AutoCloseable {
         }
     }
 
+    /** [FU2 NEW] Pool size, small/large threshold, aging, memory limit, retention. */
     public record Config(int workers, long smallJobMaxBytes, long maxLargeWaitMillis,
                          long maxQueuedBytes, long retentionMillis) {
         public Config {
@@ -79,15 +85,15 @@ public final class ImageJobService implements AutoCloseable {
     private static final class Job {
         final String id;
         final List<Operation> ops;
-        final long bytes;
-        final boolean large;
-        final long enqueuedAt;
-        Image input;
+        final long bytes;         // [FU2 NEW] input size, counted in queuedBytes while QUEUED
+        final boolean large;      // [FU2 NEW] which queue it went to
+        final long enqueuedAt;    // [FU2 NEW] for aging
+        Image input;              // ([FU2 REMOVED] lane field)
         State state = State.QUEUED;
         boolean cancelRequested;
         Image result;
         Throwable error;
-        long finishedAt;
+        long finishedAt;          // [FU2 NEW] for retention
 
         Job(String id, Image input, List<Operation> ops, boolean large, long enqueuedAt) {
             this.id = id;
@@ -99,24 +105,26 @@ public final class ImageJobService implements AutoCloseable {
         }
     }
 
-    private final Config config;
-    private final LongSupplier clock;
+    private final Config config;                                 // [FU2 NEW]
+    private final LongSupplier clock;                            // [FU2 NEW] injected for tests
     private final Map<String, Job> jobs = new ConcurrentHashMap<>();
-    private final ConcurrentLinkedQueue<Job> finished = new ConcurrentLinkedQueue<>(); // finish order
+    private final ConcurrentLinkedQueue<Job> finished = new ConcurrentLinkedQueue<>(); // [FU2 NEW] finish order, for eviction
     private final AtomicLong nextId = new AtomicLong();
-    private final AtomicLong queuedBytes = new AtomicLong();
+    private final AtomicLong queuedBytes = new AtomicLong();     // [FU2 NEW] admission control
     private final List<Thread> workers = new ArrayList<>();
 
+    // [FU2 CHANGED] FU1's one BlockingQueue -> two deques under a lock, so a worker can choose small vs large
     private final ReentrantLock queueLock = new ReentrantLock();
     private final Condition workAvailable = queueLock.newCondition();
     private final ArrayDeque<Job> small = new ArrayDeque<>();   // guarded by queueLock
     private final ArrayDeque<Job> large = new ArrayDeque<>();   // guarded by queueLock
-    private boolean stopping;                                    // guarded by queueLock
+    private boolean stopping;                                    // [FU2 CHANGED] replaces POISON; guarded by queueLock
 
     private final Object life = new Object();
     private boolean accepting = true;   // guarded by life
     private int unfinished;             // guarded by life
 
+    /** [FU2 CHANGED] takes a Config and a clock instead of workerCount. */
     public ImageJobService(Config config, LongSupplier clockMillis) {
         this.config = config;
         this.clock = clockMillis;
@@ -128,28 +136,29 @@ public final class ImageJobService implements AutoCloseable {
         }
     }
 
+    /** [FU2 CHANGED] evicts expired results, checks the memory limit, picks the small or large queue. */
     public String submit(Image image, List<Operation> ops) {
         Objects.requireNonNull(image, "image");
         List<Operation> steps = List.copyOf(ops);
-        evictExpired();
+        evictExpired();                                                  // [FU2 NEW]
         synchronized (life) {
             if (!accepting) throw new RejectedExecutionException("service is shut down");
-            if (image.bytes() > config.maxQueuedBytes()) {
+            if (image.bytes() > config.maxQueuedBytes()) {               // [FU2 NEW] can never fit
                 throw new IllegalArgumentException("image of " + image.bytes()
                         + " bytes can never fit under maxQueuedBytes=" + config.maxQueuedBytes());
             }
-            boolean isLarge = image.bytes() > config.smallJobMaxBytes();
+            boolean isLarge = image.bytes() > config.smallJobMaxBytes(); // [FU2 NEW]
             Job job = new Job("job-" + nextId.incrementAndGet(), image, steps, isLarge, clock.getAsLong());
             queueLock.lock();
             try {
-                if (job.bytes > config.maxQueuedBytes() - queuedBytes.get()) { // no overflow
+                if (job.bytes > config.maxQueuedBytes() - queuedBytes.get()) { // [FU2 NEW] full; written this way so it cannot overflow
                     throw new RejectedExecutionException("queue is full: " + queuedBytes.get() + " bytes waiting");
                 }
-                queuedBytes.addAndGet(job.bytes);
+                queuedBytes.addAndGet(job.bytes);                         // [FU2 NEW]
                 jobs.put(job.id, job);
                 unfinished++;
-                (isLarge ? large : small).addLast(job);
-                workAvailable.signal();
+                (isLarge ? large : small).addLast(job);                   // [FU2 CHANGED] was queue.add(job)
+                workAvailable.signal();                                   // [FU2 NEW] wake one waiting worker
             } finally {
                 queueLock.unlock();
             }
@@ -191,7 +200,7 @@ public final class ImageJobService implements AutoCloseable {
             switch (job.state) {
                 case QUEUED -> {
                     job.input = null;
-                    queuedBytes.addAndGet(-job.bytes);
+                    queuedBytes.addAndGet(-job.bytes);                    // [FU2 NEW] free its queued bytes now
                     finish(job, State.CANCELLED, null, null);
                 }
                 case RUNNING -> {
@@ -207,7 +216,7 @@ public final class ImageJobService implements AutoCloseable {
         return CancelResult.CANCELLED;
     }
 
-    /** Drops finished jobs older than the retention period. */
+    /** [FU2 NEW] Drops finished jobs older than the retention period. */
     public void evictExpired() {
         long now = clock.getAsLong();
         while (true) {
@@ -217,11 +226,12 @@ public final class ImageJobService implements AutoCloseable {
         }
     }
 
-    /** Bytes of input images waiting in the queues (for tests and metrics). */
+    /** [FU2 NEW] Bytes of input images waiting in the queues (for tests and metrics). */
     public long queuedBytes() {
         return queuedBytes.get();
     }
 
+    /** [FU2 CHANGED] stops workers with the stopping flag + signalAll instead of POISON jobs. */
     public void shutdown() throws InterruptedException {
         synchronized (life) {
             accepting = false;
@@ -250,15 +260,16 @@ public final class ImageJobService implements AutoCloseable {
         while (true) {
             Job job;
             try {
-                job = take();
+                job = take();                                    // [FU2 CHANGED] was queue.take()
             } catch (InterruptedException e) {
                 return;
             }
-            if (job == null) return;
-            run(job);
+            if (job == null) return;                             // [FU2 CHANGED] null = stopping (was POISON)
+            run(job);                                            // ([FU2 REMOVED] advanceLane)
         }
     }
 
+    /** [FU2 NEW] Blocking take over the two deques; null once stopping and both are empty. */
     private Job take() throws InterruptedException {
         queueLock.lock();
         try {
@@ -273,7 +284,7 @@ public final class ImageJobService implements AutoCloseable {
         }
     }
 
-    /** Small first, unless the oldest large job has waited long enough. Caller holds queueLock. */
+    /** [FU2 NEW] Small first, unless the oldest large job has waited long enough (aging). Caller holds queueLock. */
     private Job pick() {
         Job oldestLarge = large.peekFirst();
         if (oldestLarge != null
@@ -290,7 +301,7 @@ public final class ImageJobService implements AutoCloseable {
             job.state = State.RUNNING;
             current = job.input;
             job.input = null;
-            queuedBytes.addAndGet(-job.bytes);
+            queuedBytes.addAndGet(-job.bytes);                   // [FU2 NEW] no longer queued
         }
         try {
             for (Operation op : job.ops) {
@@ -325,12 +336,12 @@ public final class ImageJobService implements AutoCloseable {
         }
     }
 
-    /** Caller holds the job's monitor. */
+    /** Caller holds the job's monitor. [FU2 CHANGED] also records finishedAt and appends to finished; no longer static. */
     private void finish(Job job, State terminal, Image result, Throwable error) {
         job.state = terminal;
         job.result = result;
         job.error = error;
-        synchronized (finished) { // keep the FIFO in finish-time order across workers
+        synchronized (finished) { // [FU2 NEW] keep the FIFO in finish-time order across workers
             job.finishedAt = clock.getAsLong();
             finished.add(job);
         }
@@ -348,7 +359,7 @@ public final class ImageJobService implements AutoCloseable {
 
     private Job find(String jobId) {
         Job job = jobs.get(jobId);
-        if (job == null) throw new NoSuchElementException("unknown or expired job: " + jobId);
+        if (job == null) throw new NoSuchElementException("unknown or expired job: " + jobId); // [FU2 CHANGED] may be evicted
         return job;
     }
 }

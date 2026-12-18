@@ -33,6 +33,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * job can be queued behind the stop markers.
  *
  * Lock order: lanes monitor before a job monitor, never the reverse.
+ *
+ * Markers, compared with base: [FU1 NEW] = added, [FU1 CHANGED] = base code modified.
+ * Unmarked code is the same as base (State, Image, status, result, awaitResult, finish, outcome, find).
  */
 public final class ImageJobService implements AutoCloseable {
 
@@ -64,7 +67,7 @@ public final class ImageJobService implements AutoCloseable {
     private static final class Job {
         final String id;
         final List<Operation> ops;
-        final String lane;        // null for unordered jobs
+        final String lane;        // [FU1 NEW] null for unordered jobs
         Image input;
         State state = State.QUEUED;
         boolean cancelRequested;
@@ -79,6 +82,7 @@ public final class ImageJobService implements AutoCloseable {
         }
     }
 
+    /** [FU1 NEW] Per-client ordering: jobs waiting behind the lane's active head. */
     private static final class Lane {
         final ArrayDeque<Job> waiting = new ArrayDeque<>(); // not yet in the shared queue
     }
@@ -87,15 +91,16 @@ public final class ImageJobService implements AutoCloseable {
 
     private final Map<String, Job> jobs = new ConcurrentHashMap<>();
     private final BlockingQueue<Job> queue = new LinkedBlockingQueue<>();
-    private final Map<String, Lane> lanes = new HashMap<>();   // guarded by itself; a lane exists while it has an active head
+    private final Map<String, Lane> lanes = new HashMap<>();   // [FU1 NEW] guarded by itself; a lane exists while it has an active head
     private final AtomicLong nextId = new AtomicLong();
-    private final List<Thread> workers = new ArrayList<>();
+    private final List<Thread> workers = new ArrayList<>();    // [FU1 CHANGED] was one Thread worker
 
-    private final Object life = new Object();
+    private final Object life = new Object();                  // [FU1 CHANGED] was submitLock; now also guards the counters below
     private boolean accepting = true;   // guarded by life
-    private int unfinished;             // guarded by life
-    private boolean stopped;            // guarded by life
+    private int unfinished;             // [FU1 NEW] guarded by life; accepted jobs not yet terminal
+    private boolean stopped;            // [FU1 NEW] guarded by life; stop markers already sent
 
+    /** [FU1 CHANGED] starts workerCount workers instead of one. */
     public ImageJobService(int workerCount) {
         if (workerCount < 1) throw new IllegalArgumentException("workerCount must be >= 1");
         for (int i = 0; i < workerCount; i++) {
@@ -106,13 +111,14 @@ public final class ImageJobService implements AutoCloseable {
         }
     }
 
+    /** [FU1 CHANGED] bookkeeping moved into admit(), shared with submitOrdered. */
     public String submit(Image image, List<Operation> ops) {
         Job job = admit(image, ops, null);
         queue.add(job);
         return job.id;
     }
 
-    /** Jobs submitted with the same clientId run one at a time, in submission order. */
+    /** [FU1 NEW] Jobs submitted with the same clientId run one at a time, in submission order. */
     public String submitOrdered(String clientId, Image image, List<Operation> ops) {
         Objects.requireNonNull(clientId, "clientId");
         Job job = admit(image, ops, clientId);
@@ -156,6 +162,7 @@ public final class ImageJobService implements AutoCloseable {
         }
     }
 
+    /** [FU1 CHANGED] a job cancelled while queued also counts as done (jobDone), so shutdown can finish. */
     public CancelResult cancel(String jobId) {
         Job job = find(jobId);
         boolean cancelledWhileQueued;
@@ -175,12 +182,13 @@ public final class ImageJobService implements AutoCloseable {
                 }
             }
         }
-        if (cancelledWhileQueued) jobDone();
+        if (cancelledWhileQueued) jobDone();                       // [FU1 NEW]
         // A cancelled lane head is still in the shared queue; the worker that reaches it
         // skips it and advances the lane. Cancelled waiting jobs are skipped on advance.
         return CancelResult.CANCELLED;
     }
 
+    /** [FU1 CHANGED] waits until unfinished == 0 (lane jobs included), then stops all N workers. */
     public void shutdown() throws InterruptedException {
         synchronized (life) {
             accepting = false;
@@ -189,6 +197,7 @@ public final class ImageJobService implements AutoCloseable {
         stopWorkers();
     }
 
+    /** [FU1 NEW] Cancel queued jobs, request cancel of running ones, then stop. */
     public List<String> shutdownNow() throws InterruptedException {
         synchronized (life) {
             accepting = false;
@@ -223,6 +232,7 @@ public final class ImageJobService implements AutoCloseable {
         }
     }
 
+    /** [FU1 NEW] Shared by submit and submitOrdered: check accepting, count the job, register it. */
     private Job admit(Image image, List<Operation> ops, String lane) {
         Objects.requireNonNull(image, "image");
         List<Operation> steps = List.copyOf(ops);
@@ -235,6 +245,7 @@ public final class ImageJobService implements AutoCloseable {
         }
     }
 
+    /** [FU1 NEW] One POISON per worker (base sent one), then join them all. */
     private void stopWorkers() throws InterruptedException {
         synchronized (life) {
             if (!stopped) {
@@ -255,10 +266,14 @@ public final class ImageJobService implements AutoCloseable {
             }
             if (job == POISON) return;
             run(job);
-            if (job.lane != null) advanceLane(job.lane);
+            if (job.lane != null) advanceLane(job.lane);           // [FU1 NEW]
         }
     }
 
+    /**
+     * [FU1 CHANGED] every path ends at jobDone(): on cancel the loop breaks instead of returning,
+     * and the last block skips finish() if the job is already terminal.
+     */
     private void run(Job job) {
         Image current;
         synchronized (job) {
@@ -272,13 +287,13 @@ public final class ImageJobService implements AutoCloseable {
                 synchronized (job) {
                     if (job.cancelRequested) {
                         finish(job, State.CANCELLED, null, null);
-                        break;
+                        break;                                     // [FU1 CHANGED] was return
                     }
                 }
                 current = Objects.requireNonNull(op.apply(current), "operation returned null");
             }
             synchronized (job) {
-                if (!job.state.isTerminal()) {
+                if (!job.state.isTerminal()) {                     // [FU1 NEW] already CANCELLED by the break
                     if (job.cancelRequested) finish(job, State.CANCELLED, null, null);
                     else finish(job, State.SUCCEEDED, current, null);
                 }
@@ -291,10 +306,10 @@ public final class ImageJobService implements AutoCloseable {
                 else finish(job, State.FAILED, null, e);
             }
         }
-        jobDone();
+        jobDone();                                                 // [FU1 NEW]
     }
 
-    /** The lane's active head reached a terminal state: queue the next live job, or retire the lane. */
+    /** [FU1 NEW] The lane's active head reached a terminal state: queue the next live job, or retire the lane. */
     private void advanceLane(String laneId) {
         synchronized (lanes) {
             Lane lane = lanes.get(laneId);
@@ -314,6 +329,7 @@ public final class ImageJobService implements AutoCloseable {
         }
     }
 
+    /** [FU1 NEW] One job reached a terminal state; wake shutdown when none are left. */
     private void jobDone() {
         synchronized (life) {
             if (--unfinished == 0) life.notifyAll();
