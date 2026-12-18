@@ -1,7 +1,5 @@
 # Strava (fitness tracking) · system design, step by step
 
-**Company tags:** `Google`
-
 PDF: [strava.pdf](strava.pdf)
 
 > Part 2 · Design: the phone records offline into SQLite and computes live stats itself; when you stop it uploads one compressed track file to S3 through an idempotent create, presigned PUT and complete; the server keeps the raw file and a small summary row with a simplified route; live sharing sends a batch every 15 s to Redis, which friends poll; the feed is fan-out on write into Redis lists, with athletes over 10k followers merged in at read time
