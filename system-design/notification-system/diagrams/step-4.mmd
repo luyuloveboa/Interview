@@ -1,5 +1,5 @@
 flowchart LR
-CS[Calling services: auth · orders · social, marketing console] -- "POST /notifications" --> NS[Notification service: + campaign fan-out, chunks · cursors]
+CS[Calling services: auth · orders · social, marketing console] -- "POST /notifications" --> NS[Notification service: scheduled poller, + campaign fan-out, chunks · cursors]
 NS -- "rows · prefs" --> DB[(Notification DB: + campaigns · chunks, cursors)]
 NS -- "counters" --> R[(Redis: claims · buckets, counters, cancelled set)]
 NS -- "produce" --> K[Kafka: channel × lane, critical · normal, bulk · retry · DLQ]

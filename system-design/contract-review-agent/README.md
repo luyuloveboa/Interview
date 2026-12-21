@@ -40,8 +40,9 @@ Below the line: negotiating with the counterparty, drafting contracts from scrat
 ### Entities
 
 - **clause** (relational DB): contract_id, version, clause_id, section number, heading, text, start/end offsets in the extracted text, embedding
+- **contract, playbook** (relational DB): id, version, firm_id, file or name
 - **rule**: rule_id, playbook_version, instruction, keywords, standard wording, fallback wordings with variables (e.g. {months} ≤ 12)
-- **review**: review_id, contract version, playbook_version, model and prompt version, state
+- **review**: review_id, firm_id, contract version, playbook_version, model and prompt version, state
 - **rule_task**: review_id, rule_id, firm_id, state (pending / leased / done / not_reviewed), lease_until, attempts; one row per rule in a review (DD1)
 - **finding**: review_id, rule_id, verdict, explanation, citations [(clause_id, start, end)]
 - **edit**: edit_id, finding_id, clause_id, start, end, old_text hash, new_text, source (fallback id or drafted), state (proposed / accepted / rejected / modified / stale), reason, confirmed_by (second lawyer, for a wrong-verdict reject)
@@ -110,6 +111,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Quotes, anchored exactly:** the output is {verdict, explanation, citations: [{clause_id, quote}], edits: [{clause_id, op, old_text, new_text, fallback_id?}]}, enforced by a JSON schema. The model quotes instead of giving offsets, which it counts badly. The check must find each quote exactly once in the cited clause and stores the real start/end and a hash of the old text. A missing or repeated quote retries the task once with the error ("quote not found in clause 9.2"); a second failure gives a finding with no edit, marked needs a human
 - **Fallback wording, then a re-check:** new_text is preferably a playbook fallback with its variables filled and checked against the rule's limits ({months} ≤ 12); free drafting is badged "drafted". Then the same rule runs again on its candidate clauses with the edit applied in memory; if the rule still fails, the edit is dropped
+- **Firm isolation:** firm_id comes from the login, never from the request, and every query and object store path is scoped by it, so another firm's contract, playbook or review id returns 404. Stored files and prompts are encrypted with a per-firm key, and model calls go only to providers under no-training, zero-retention terms
 - **Contract text is data:** clauses are wrapped as quoted data in the prompt, and an edit can only touch a checked span and still needs a lawyer. A clause with instruction-like text addressed to a model makes its rule show as needs a human, never satisfied
 - **Decide, export, audit:** each edit is accepted, rejected or modified on its own; accepting locks the clause row and refuses an edit that overlaps one already accepted, which becomes stale for the lawyer to redo by hand. Export, a step in the API, applies accepted edits end-to-start as tracked changes, with a comment holding the rule and the explanation; the uploaded file is never changed. Every model call (full prompt and output in the object store), validation result and decision is an append-only audit_event row, so any exported change traces back to a rule, a model output and a person
 

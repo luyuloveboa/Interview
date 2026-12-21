@@ -91,16 +91,16 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Keys are hashed (SHA-256) before lookup; the plain key is shown once and never stored. A checksum in the key, an HMAC with a server secret, rejects forged or malformed keys without any lookup, so only keys we issued can reach the primary
 - Each Gateway keeps key_hash → {org, limits, status} in memory, loaded on first use from a read replica
-- Every key change (create, revoke, new limits) is appended to a change log in Postgres; each Gateway re-reads the last \~10 s of it every \~1 s (the overlap catches out-of-order commits), so a revocation applies within \~1–2 s
+- Every key change (create, revoke, new limits) is appended to a change log in Postgres; each Gateway polls it every \~1 s, starting 10 s before the last change it has read (the overlap catches out-of-order commits), so a revocation applies within \~1–2 s, and after a gap of any length the next poll reads everything it missed. As a backstop, cached keys are re-read after \~5 min
 - Unknown key: a replica miss is checked on the primary (a just-created key may not have replicated), then cached as invalid for \~10 s
 
 **Size:** \~1M active keys × \~200 B ≈ 200 MB per Gateway; polling is a few hundred cheap queries/s in total
 
-**When things fail:** Postgres replica down → cached keys keep working; new keys are read from another replica or the primary
+**When things fail:** Postgres replica down → polls and new keys go to another replica or the primary; if none answers, cached keys keep working even past 5 min, and revocations wait until polling is back
 
 **Trade-off:** I chose an in-process cache plus polling a change log because keys fit in memory, lookups take microseconds and it adds no new system. Redis lookups or pushed invalidations (pub/sub) are better when revocation must be sub-second or keys don't fit in memory; I'd switch if polling load on Postgres passed a few thousand queries/s.
 
-**In the interview:** "Every Gateway keeps the keys in memory, loaded on first use from a read replica. Keys are SHA-256 hashed before lookup, and an HMAC checksum in the key rejects forged ones without a lookup, so fake keys never reach the primary. Every key change goes into a Postgres change log, and each Gateway re-reads the last 10 seconds of it every second; the overlap catches out-of-order commits, so a revocation applies within 1 to 2 seconds. A replica miss is checked on the primary, since a new key may not have replicated, then cached as invalid for 10 seconds. If the replica is down, cached keys still work. I chose an in-process cache plus polling over Redis or pub/sub because keys fit in memory and it adds no system; I'd switch for sub-second revocation. Here I'd do the math: 1M active keys at about 200 bytes is 200 MB per Gateway, so a check is a memory lookup in microseconds."
+**In the interview:** "Every Gateway keeps the keys in memory, loaded on first use from a read replica. Keys are SHA-256 hashed before lookup, and an HMAC checksum in the key rejects forged ones without a lookup, so fake keys never reach the primary. Every key change goes into a Postgres change log, and each Gateway polls it every second from 10 seconds before the last change it read; the overlap catches out-of-order commits, and a Gateway that was cut off catches up. A revocation applies within 1 to 2 seconds. A replica miss is checked on the primary, since a new key may not have replicated, then cached as invalid for 10 seconds. If the replica is down, cached keys still work. I chose an in-process cache plus polling over Redis or pub/sub because keys fit in memory and it adds no system; I'd switch for sub-second revocation. Here I'd do the math: 1M active keys at about 200 bytes is 200 MB per Gateway, so a check is a memory lookup in microseconds."
 
 ### Step 2 · DD2 Token limits: reserve, then settle
 

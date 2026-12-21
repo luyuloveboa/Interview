@@ -51,7 +51,7 @@ Auth: API keys for agents; user session for the UI
 - **series**: series_id PK (hash of metric name + sorted labels), name, type (counter / gauge / histogram), labels
 - **point**: (series_id, timestamp) → value, stored compressed in TSDB chunks
 - **alert_rule**: rule_id PK, owner_id FK, query, condition, for_duration, severity, channel_ids
-- **alert_state**: (rule_id, label set) PK, state (ok / pending / firing / resolved), pending_since
+- **alert_state**: (rule_id, label set) PK, state (ok / pending / firing / resolved), pending_since, incident_id (DD4)
 - **channel**: channel_id PK, type, target
 
 **Used by the deep dives**
@@ -59,7 +59,7 @@ Auth: API keys for agents; user session for the UI
 - **label index** (in the TSDB): label=value → series_ids
 - **rollup**: (series_id, resolution 5 min / 1 h, bucket_start) → min, max, sum, count, last, increase (counters and histogram buckets)
 - **silence**: silence_id PK, matchers, until, created_by
-- **alert_state outbox field** (DD4): notified_event (episode + event last sent; behind the row's current event = still to send)
+- **notification** (DD4, same DB): (rule_id, label set, episode, event: firing / resolved) PK, incident_id, sent_at (empty = still to send)
 - **evaluator shard** (DD4): lease epoch, evaluated-through window end
 
 ## Part 2 · Design, step by step
@@ -99,12 +99,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** 500k servers × \~10 points/s, with bursts after deploys or network recovery; the database must never be the reason points are dropped
 
-**Added:** Kafka between ingestion and storage; series limits in Ingestion and the TSDB
+**Added:** Kafka between ingestion and storage; per-tenant rate limits in Ingestion, series limits in the TSDB shards
 
 - Agents batch \~5 s of points, compress, retry (disk buffer)
 - Ingestion checks the API key, validates, rate-limits per tenant, produces to Kafka, answers 202 once in-sync replicas have it (acks=all, RF 3 across zones)
 - Partitioned by series_id (hash of name + sorted labels), so each series stays in order
-- Cardinality (a user_id label → millions of series): each Ingestion instance caps a tenant's new series a second at its share of the global cap, and the TSDB drops series over the tenant's active-series limit, counted in a refused-series metric
+- Cardinality (a user_id label → millions of series): Ingestion is stateless and can't tell a new series from an old one, but each TSDB shard knows every series it holds. So each shard enforces its share of the tenant's two limits, active series and new series a second, and drops points of series over them, counted in a refused-series metric the tenant sees
 - Ingestion refuses timestamps more than \~10 min in the future or older than retention, listed in the 202 response
 
 **Size:** \~250 MB/s (5M × \~50 bytes) → a few hundred partitions; 24 h retained ≈ 21.6 TB, \~65 TB with RF 3
@@ -114,9 +114,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - TSDB slow or down → points wait in Kafka; dashboards and alerts lag (DD4), nothing is lost
 - Kafka unavailable → agents buffer on disk and retry
 
-**Trade-off:** I chose Kafka plus limits in Ingestion and the TSDB shards because the shards already track every series (no extra store) and Kafka replays after any crash. A shared series guard (Bloom filters + Redis) is better when tenants must be refused inside the 202 or exactly at the global cap; I'd switch if post-ack drops caused support tickets.
+**Trade-off:** I chose Kafka plus series limits in the TSDB shards because the shards already track every series (no extra store) and Kafka replays after any crash. A shared series guard (Bloom filters + Redis) is better when tenants must be refused inside the 202 or exactly at the global cap; I'd switch if post-ack drops caused support tickets.
 
-**In the interview:** "I put Kafka between Ingestion and the TSDB so a slow database or a burst never drops points. Ingestion validates, rate-limits per tenant and answers 202 once three replicas across zones have the batch, and partitions are keyed by series_id so each series stays in order. If the TSDB is slow, points wait in Kafka and dashboards lag; if Kafka is down, agents buffer on disk and retry. The hard case is cardinality, like a user_id label creating millions of series: each Ingestion instance caps a tenant's new series a second at its share of the global cap, and the shards drop series over the active-series limit, counted in a metric. I chose that over a shared Bloom filter and Redis guard because the shards already track every series; I'd switch if post-ack drops caused tickets. Here I'd do the math: 5M points a second at about 50 bytes is 250 MB a second, a few hundred partitions, and 24 hours is about 65 TB with three replicas."
+**In the interview:** "I put Kafka between Ingestion and the TSDB so a slow database or a burst never drops points. Ingestion validates, rate-limits per tenant and answers 202 once three replicas across zones have the batch, and partitions are keyed by series_id so each series stays in order. If the TSDB is slow, points wait in Kafka and dashboards lag; if Kafka is down, agents buffer on disk and retry. The hard case is cardinality, like a user_id label creating millions of series: each TSDB shard caps its share of the tenant's active series and new series a second, and counts what it drops in a metric. I chose that over a shared Bloom filter and Redis guard because the shards already track every series; I'd switch if post-ack drops caused tickets. Here I'd do the math: 5M points a second at about 50 bytes is 250 MB a second, a few hundred partitions, and 24 hours is about 65 TB with three replicas."
 
 ### Step 2 · DD2 Storage: sharded TSDB, blocks in S3
 
@@ -180,18 +180,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** \~100k rules such as "p99 > 500 ms for 5 min" must fire within a minute once the condition holds, never on a window still missing points; a crashed evaluator must neither miss nor double-send; 500 failing hosts must not mean 500 pages
 
-**Added:** sharded Alert evaluators, each shard with a leader and a hot standby; alert state in Rule DB, whose rows are also the notification outbox; a notify loop inside the evaluators
+**Added:** sharded Alert evaluators, each shard with a leader and a hot standby; alert state in Rule DB, with a small notification table as the outbox; a notify loop inside the evaluators
 
 - **Leader per shard:** rules are split into \~50 shards by rule_id; each has a leader (lease) and a standby that takes over in \~10 s. Only the leader writes alert_state, with compare-and-set on its lease epoch (a deposed leader's write fails), plus the shard's evaluated-through window end. Each rule runs every 10 s (\~10k evaluations/s), batched per TSDB shard: \~100 Querier requests/s, answered from the head in memory
 - **State machine:** per (rule, label set): OK → PENDING (pending_since saved) → FIRING once it held for the "for" time → RESOLVED. pending_since identifies the episode, so a failover neither restarts the timer nor sends twice
 - **Watermark:** a window ending at E is evaluated only once every partition is consumed up to Kafka append time E + 15 s (append time, so a skewed clock can't move it). A lagging partition makes rules wait, with no transitions, and pages on consumer lag; on catch-up skipped steps run in order, "for" timers in window time
-- **Outbox notify:** every state change is written in the same row: one write. The shard leader's notify loop, separate from evaluation, sends every event after notified_event in order (a firing that resolved before any send still pages, then resolves), then sets notified_event with the same lease-epoch compare-and-set; only the leader sends, so no claim is needed, and a change that lands mid-send is simply the next unsent event. Each send carries an idempotency key (PagerDuty dedup_key = rule + labels + episode + event).
-- **Grouping and silences:** the notify loop takes all of a rule's unsent rows together and sends them as one message ("api p99 high on 47 hosts"): the first group at once, then at most one message per rule per \~30 s, so 500 hosts firing in one evaluation is one page. A grouped send uses its first row's dedup_key and marks all its rows in one transaction, so a crash never leaves half a group marked and a resend lands on the same incident; silenced alerts are skipped
+- **Outbox notify:** when an alert starts firing, or a firing one resolves, the same transaction that updates alert_state inserts one notification row, so a long provider outage can't overwrite an unsent event (pending → ok inserts nothing). The shard leader's notify loop, separate from evaluation, sends unsent rows in order (a firing that resolved before any send still pages, then resolves), then sets sent_at with the same lease-epoch check; only the leader sends, so no claim is needed
+- **Grouping and silences:** the notify loop takes all of a rule's unsent rows together and sends them as one message ("api p99 high on 47 hosts"): the first group at once, then at most one message per rule per \~30 s, so 500 hosts firing in one evaluation is one page. All of a rule's alerts that fire together share one incident_id (a new one when the rule had nothing firing), which is the PagerDuty dedup_key for both trigger and resolve. The resolve goes out only when the rule's last firing alert has resolved, so one healthy host can't close a page the other 46 still need. A group's rows are marked in one transaction, so a resend lands on the same incident; silenced alerts are skipped
 
 **Size:** budget ≈ 15 s window lag + seconds of consumer lag + ≤ 10 s interval ≈ 30–35 s, then \~5 s to notify. A few hundred notifications a minute is light for Postgres
 
 **When things fail:** the leader dies → its lease expires and the standby continues from alert_state within \~10 s; a crash before the mark → the new leader resends anything unsent (PagerDuty dedups; email may repeat); a provider is down → rows stay unsent and the next poll retries, and evaluation never waits on providers
 
-**Trade-off:** I chose one leased leader per rule shard because two active evaluators would race on state and double-send, and a \~10 s takeover fits the one-minute budget; the alert_state row as the outbox means no extra queue or notifier service. Active-active evaluators with dedup at notify time are better when failover must be instant; a separate Notifier with its own queue is better once notification volume or provider retries load the evaluators.
+**Trade-off:** I chose one leased leader per rule shard because two active evaluators would race on state and double-send, and a \~10 s takeover fits the one-minute budget; a notification table in the same DB as the outbox means no extra queue or notifier service. Active-active evaluators with dedup at notify time are better when failover must be instant; a separate Notifier with its own queue is better once notification volume or provider retries load the evaluators.
 
-**In the interview:** "I split the 100k rules into 50 shards, each with a leased leader and a standby that takes over in 10 seconds. Each rule and label set moves OK, PENDING, FIRING, RESOLVED. Only the leader writes, with a compare-and-set on its lease epoch, and pending_since means a failover neither restarts the timer nor sends twice. A window ending at E runs only when every partition is consumed to append time E plus 15 seconds. The state row is the outbox: the notify loop sends unsent events with a dedup key, then marks them, so a new leader resends anything unmarked. A rule's unsent rows go out as one message, at most one per 30 seconds, so 500 failing hosts is one page. I chose one leader over active-active because two writers would double-send. Here I'd do the math: 100k rules every 10 seconds is 10k evaluations a second, and 15 seconds of lag plus a 10-second interval is about 30 to 35 seconds, then 5 to notify."
+**In the interview:** "I split the 100k rules into 50 shards, each with a leased leader and a standby that takes over in 10 seconds. Each rule and label set moves OK, PENDING, FIRING, RESOLVED. Only the leader writes, with a compare-and-set on its lease epoch, and pending_since means a failover neither restarts the timer nor sends twice. A window ending at E waits until every partition is consumed to E plus 15 seconds. Each firing or resolve also inserts a notification row in the same transaction; the notify loop sends unsent rows, then marks them, so a new leader resends anything unmarked. A rule's alerts share one incident key, at most one message per 30 seconds, so 500 failing hosts is one page, resolved when the last recovers. I chose one leader over active-active because two writers would double-send. Here I'd do the math: 100k rules every 10 seconds is 10k evaluations a second, and 15 seconds of lag plus a 10-second interval is about 30 to 35 seconds, then 5 to notify."

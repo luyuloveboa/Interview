@@ -55,7 +55,7 @@ Auth: OAuth tokens; the caller's user_id comes from the token, never the body
 
 - **profile doc** (DD2, Elasticsearch): user_id, gender, birthdate, location, last_active, prefs, name, first photo
 - **outbox** (DD2, Profile DB): user_id, version
-- **seen filter** (DD3, Redis): seen:{user_id} → Bloom filter of swiped ids
+- **seen filter** (DD3, Redis): seen:{user_id} → Bloom filter of swiped ids; seen_ready:{user_id} set when it is complete
 
 ## Part 2 · Design, step by step
 
@@ -147,7 +147,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Filter:** seen:{user_id}, a RedisBloom filter at 1% false positives (\~1.2 B per swipe), TTL 2 days refreshed on use, so only active users are in memory
 - **Check:** one BF.MEXISTS for the 200 candidates; drop hits; under 50 left → the next index page, up to 5 pages (1,000 candidates); still short → return what's left with "you've seen everyone nearby, widen your distance"
 - **Write:** after the swipe item commits (DD1), Swipe service runs BF.ADD only if the key exists (a small Lua script)
-- **Rebuild on a miss:** Profile service creates the empty filter first, then Queries the user's swipes with a strongly consistent read and adds them all; a swipe committing meanwhile finds the key and adds itself, so none is missed
+- **Rebuild on a miss:** Profile service deletes seen_ready and creates the empty filter in one Lua script, then Queries the user's swipes with a strongly consistent read and adds them all; a swipe committing meanwhile finds the key and adds itself, so none is missed. After the last add it sets seen_ready:{user_id} (same TTL, refreshed together). A deck fetch that finds no filter or no marker rebuilds, so a rebuild that died halfway is never trusted (adding an id twice is harmless)
 - **Last line:** a Redis failover can lose the last second of adds (async replication); the app keeps its last 1,000 swiped ids and drops those cards
 - **False positives:** 1% of unseen profiles are skipped for this user, never a repeat
 
@@ -157,7 +157,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a Bloom filter over an exact set of ids in Redis because it is about 7× smaller (1.2 B per id against 8 B at best in a set, often far more) and a false positive only hides one profile. An exact set is better in small markets where every candidate counts; I'd switch there.
 
-**In the interview:** "Each active user has a Bloom filter of the ids they swiped, in Redis, at 1% false positives, with a 2-day TTL so only active users take memory. Profile service takes 200 candidates from the index, drops filter hits with one multi-exists call, and pages further, up to 1,000 candidates, if fewer than 50 survive. After a swipe commits, Swipe service adds the id to the filter if it exists. On a miss I rebuild: create the empty filter first, then read the user's swipes from DynamoDB, so a swipe landing meanwhile adds itself and nothing is missed. A Redis failover can lose the last second of adds, so the app also drops its last 1,000 swiped ids. A false positive only hides a profile, never repeats one. I chose Bloom over an exact set because it's about 7 times smaller. Here I'd do the math: an average 5k swipes is 6 KB, so about 25M users active within the 2-day TTL is about 150 GB, 6 shards; writes are 70k adds a second."
+**In the interview:** "Each active user has a Bloom filter of the ids they swiped, in Redis, at 1% false positives, with a 2-day TTL so only active users take memory. Profile service takes 200 candidates from the index, drops filter hits with one multi-exists call, and pages further, up to 1,000 candidates, if fewer than 50 survive. After a swipe commits, Swipe service adds the id to the filter if it exists. On a miss I rebuild: create the empty filter first, then read the user's swipes from DynamoDB, so a swipe landing meanwhile adds itself. I mark it ready only at the end, so a half-built filter is never trusted. A Redis failover can lose the last second of adds, so the app also drops its last 1,000 swiped ids. A false positive only hides a profile, never repeats one. I chose Bloom over an exact set because it's about 7 times smaller. Here I'd do the math: an average 5k swipes is 6 KB, so about 25M users active within the 2-day TTL is about 150 GB, 6 shards; writes are 70k adds a second."
 
 ### Step 4 · DD4 Match push exactly once: the match table's stream
 

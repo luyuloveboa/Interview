@@ -52,7 +52,7 @@ Auth: user session for HTTP; the WebSocket uses the short-lived game_token
 
 - **player**: player_id PK, username, region (from DD3: an item in the Game store)
 - **rating**: (player_id, time_control) PK, rating, deviation (Glicko-2), games_played (from DD3: an item in the Game store)
-- **game**: game_id PK, white_id FK, black_id FK, time_control, status (active / finished / aborted), result, owner_epoch, started_at, ended_at, ended_bucket (sparse GSI key hash(game_id) mod 10, sorted by ended_at; removed once rated, DD4) (from DD3: a header item next to its moves)
+- **game**: game_id PK, white_id FK, black_id FK, time_control, status (active / finished / aborted), result, owner_epoch, started_at, ended_at, ended_bucket (sparse GSI key hash(game_id) mod 10, sorted by ended_at; removed once rated, DD4), active_shard (sparse GSI key = shard, only while active; DD3) (from DD3: a header item next to its moves)
 - **move**: (game_id, ply) PK, uci, white_ms_left, black_ms_left
 
 **Used by the deep dives**
@@ -150,6 +150,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Each game has a header item (game_id, ply 0) holding owner_epoch, players and status; matchmaking creates it with both players' active_game items in one TransactWriteItems; the transaction that writes the result or abort deletes both
 - Each move is one TransactWriteItems: check header epoch = mine, and put (game_id, ply) only if that ply doesn't exist. Only then is it acked and broadcast. Clocks are saved with each move
+- Games nobody joins: a game loads on the first join, but if neither player ever comes (or comes back after a crash), nothing would run its timers, and its active_game rows would trap both players. So the header carries active_shard while the game is active, removed in the transaction that ends it, and each game server queries the index for its \~40 shards every 30 s, and at once when it takes over a shard, and loads any game it doesn't have. Then the normal no-show, flag and abandon timers end it (4k small queries per 30 s, \~130/s)
 - Game server dies → its shards move (\~5 s); both clocks pause and clients look up the new owner and rejoin with last_ply. The new owner first bumps each game's epoch (conditional write), then reads its moves and resumes, so the old server's writes fail the epoch check
 - A player's own network drops → their clock keeps running; on reconnect, join {last_ply} returns the missing moves; after \~60 s away the opponent can claim the win
 - Size: \~65k moves/s × \~250 B ≈ 1.4 TB/day at peak; the average is \~half (≈ 0.7 TB/day); finished games move to S3 after \~30 days
@@ -158,7 +159,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose DynamoDB with a conditional write per move because 65k writes/s partition cleanly by game_id and one condition gives ordering and fencing. Postgres sharded by game_id also works and is better if the team needs SQL over games or players; I'd switch if per-write cost dominated the bill.
 
-**In the interview:** "Every move is one DynamoDB TransactWriteItems before I ack it: check that the header's epoch is mine, and put the game and ply item only if that ply doesn't exist. Only then is it acked and broadcast. If a game server dies, its shards move in about 5 seconds and both clocks pause; the new owner first bumps each game's epoch with a conditional write, then reads the moves and resumes, so a late write from the old server fails the epoch check. If a player's network drops, their clock keeps running, and after about 60 seconds the opponent can claim the win. A slow write shows the move as pending, and retrying the same ply is safe. I chose DynamoDB over sharded Postgres because one condition gives ordering and fencing; I'd switch if per-write cost dominated the bill. Here I'd do the math: 65k moves a second at about 250 bytes is about 1.4 TB a day at peak, so finished games move to S3 after 30 days."
+**In the interview:** "Every move is one DynamoDB TransactWriteItems before I ack it: check that the header's epoch is mine, and put the game and ply item only if that ply doesn't exist. Only then is it acked and broadcast. If a game server dies, its shards move in about 5 seconds and both clocks pause; the new owner first bumps each game's epoch with a conditional write, then reads the moves and resumes, so a late write from the old server fails the epoch check. An index of active games by shard lets the owner load games nobody rejoins, so their timers still end them. If a player's network drops, their clock keeps running, and after about 60 seconds the opponent can claim the win. A slow write shows the move as pending, and retrying the same ply is safe. I chose DynamoDB over sharded Postgres because one condition gives ordering and fencing; I'd switch if per-write cost dominated the bill. Here I'd do the math: 65k moves a second at about 250 bytes is about 1.4 TB a day at peak, so finished games move to S3 after 30 days."
 
 ### Step 4 · DD4 Leaderboard: sorted sets in the existing Redis, retried rating call
 

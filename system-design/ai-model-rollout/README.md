@@ -144,8 +144,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The controller pushes traffic_split per (model, region), in basis points, to routers (which also poll every \~5 s); higher config_version wins
 - New conversation: bucket = hash(conversation_id) mod 10,000; new version if bucket < weight. Raising the weight only moves buckets from old to new; no conversation_id → hash the request id
 - The router returns the version in a header; the chat backend stores it and sends it as a hint on later turns, so a conversation stays put
-- Hints expire after \~30 min idle; at 100%, old-version conversations move on their next turn, so the last drain can't stall
+- Hints expire after \~30 min idle
 - The split tracks capacity: the weight ≤ the new version's share of ready replicas, and a batch drains only if the old pool still fits its sticky conversations
+- The last drain: after the last gate passes and the new replicas alone reach floor_replicas (DD2), the weight goes to 100% even though old replicas remain. From then on routers ignore old-version hints, so each old conversation moves on its next turn (one prefix-cache miss), and the remaining old replicas drain without the sticky check
 - Inside a pool the pick is unchanged; "name@version" pins bypass the split
 
 **Size:** \~20k requests/s over \~100 routers; one hash per request
@@ -154,7 +155,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose hashing plus a version hint kept by the chat backend because routers stay stateless and every router makes the same choice. A session table (Redis) is better when clients can't carry the hint; I'd add one if many callers sent no conversation id.
 
-**In the interview:** "The controller pushes a split per model and region, in basis points. For a new conversation the router hashes the conversation id into 10,000 buckets and picks the new version if the bucket is below the weight, so raising the weight only moves buckets from old to new. The router returns the version in a header; the chat backend stores it and sends it back as a hint, so later turns stay on one version. Hints expire after 30 minutes idle, so the last drain can't stall. If the controller is unreachable, routers keep the last split and never default to the new version; on rollback they ignore hints for the bad version. I chose hashing plus a hint because routers stay stateless; I'd add a Redis session table if many callers sent no conversation id. Here I'd do the math: 20k requests a second over about 100 routers is about 200 each, and the cost is one hash per request, so routing adds nothing."
+**In the interview:** "The controller pushes a split per model and region, in basis points. For a new conversation the router hashes the conversation id into 10,000 buckets and picks the new version if the bucket is below the weight, so raising the weight only moves buckets from old to new. The router returns the version in a header; the chat backend stores it and sends it back as a hint, so later turns stay on one version. Once the new replicas alone cover the capacity floor, the weight goes to 100% and old conversations move on their next turn, so the last drain can't stall. If the controller is unreachable, routers keep the last split and never default to the new version; on rollback they ignore hints for the bad version. I chose hashing plus a hint because routers stay stateless; I'd add a Redis session table if many callers sent no conversation id. Here I'd do the math: 20k requests a second over about 100 routers is about 200 each, and the cost is one hash per request, so routing adds nothing."
 
 ### Step 4 · DD4 Automated canary analysis and rollback
 

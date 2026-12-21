@@ -1,5 +1,5 @@
 flowchart LR
-CS[Calling services: auth · orders · social, marketing console] -- "POST /notifications" --> NS[Notification service: prefs · quiet hours, per-user limits]
+CS[Calling services: auth · orders · social, marketing console] -- "POST /notifications" --> NS[Notification service: prefs · quiet hours, per-user limits, scheduled poller]
 NS -- "rows · prefs" --> DB[(Notification DB: + scheduled table, quiet hours)]
 NS -- "counters" --> R[(Redis: claims · buckets, per-user counters)]
 NS -- "produce" --> K[Kafka: per channel, + retry topics · DLQ]

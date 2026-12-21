@@ -1,5 +1,5 @@
 flowchart LR
-AG[Agents 500k hosts: batch 5 s, disk buffer, retry] -- "push" --> ING[Ingestion service: rate and new-series caps]
+AG[Agents 500k hosts: batch 5 s, disk buffer, retry] -- "push" --> ING[Ingestion service: rate caps per tenant]
 ING -- "produce, acks=all" --> K[Kafka: points by series_id, RF 3]
 K -- "consume" --> TS[(TSDB shards x3: 2 h head + WAL, late points within 1 h)]
 TS -- "2 h blocks" --> S3[(Block store: S3)]

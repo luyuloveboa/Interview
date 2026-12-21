@@ -1,8 +1,8 @@
 flowchart LR
 CL[Client: view, reserve, pay] -- "item page, status" --> CDN[CDN: static page, status JSON 1 s]
-CL -- "reserve, pay" --> GW[API gateway: per-user, per-IP limits, token bucket per sale]
+CL -- "reserve, pay" --> GW[API gateway: per-user limit, token bucket per sale]
 CDN -- "miss" --> GW
-GW --> SS[Sale service: sweeper, webhooks, reconciliation, sold-out flag]
+GW --> SS[Sale service: sweeper, webhooks, reconciliation]
 SS -- "conditional update" --> DB[(Sale DB: unit rows + expiry index)]
 SS -- "Lua; re-add released units" --> RD[(Redis: free list)]
 SS -- "intent, capture, cancel" --> PP[Payment provider: third party]

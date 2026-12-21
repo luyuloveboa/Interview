@@ -47,7 +47,7 @@ Auth: session token → user_id
 **Core**
 
 - **message** (Chat DB, DynamoDB): PK user_id, SK conv#conv_id#seq, role, text, created_at
-- **conversation**: PK user_id, SK conv#conv_id, scope (global or project_id), last_seq
+- **conversation**: PK user_id, SK conv#conv_id, scope (global or project_id), last_seq, block_refs [(memory_id, version)] (DD2)
 - **memory**: PK user_id, SK mem#memory_id, text (one sentence), source_conv_ids, version, updated_at
 - **user meta**: PK user_id, SK meta, memory_enabled
 
@@ -123,17 +123,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - At the first turn, one query reads the user's memory rows (\~50 rows, \~50 KB, \~10 ms) while the first message is embedded (\~20 ms), in parallel
 - If all memories fit \~1.5k tokens (most users), include them all; otherwise the \~30 most recently updated plus the top \~20 by cosine to the first message
+- What is frozen is the list of (memory_id, version), saved on the conversation row, never the text. Any Chat service host renders the block from the memory rows (the same one-partition Query as the first turn, \~10 ms, in parallel with the history read, or a short host cache keyed by user and edit_version); the same rows give the same bytes. So there is no second copy of a memory for a delete to miss
 - The block sits right after the system prompt and is kept for the whole conversation, so the LLM's prefix cache hits on every turn
 - Past chats: workers (same job as DD1) chunk new turns and embed them into a vector + BM25 index routed by user_id; the model calls a search_past_chats tool only when the user refers back, and the UI search uses the same index
 - Memory read times out at 100 ms → answer without memories
 
-**Size:** memory reads \~1.2k/s, + an edit_version read per turn (\~12k/s); \~200M chunks/day × \~5 KB ≈ 1 TB/day; a heavy user has \~20k chunks, still one small partition (\~50 ms)
+**Size:** memory rows (one \~50 KB Query) and edit_version read once per turn, \~12k/s each ≈ 600 MB/s, \~75k read units/s, less with the host cache; \~200M chunks/day × \~5 KB ≈ 1 TB/day; a heavy user has \~20k chunks, still one small partition (\~50 ms)
 
-**When things fail:** index down → the tool returns "unavailable" and chat continues; Chat DB slow → that conversation has no memory block
+**When things fail:** index down → the tool returns "unavailable" and chat continues; Chat DB slow → that turn is answered without the memory block (one prefix-cache miss); the next turn renders it again from block_refs
 
 **Trade-off:** I chose scoring a user's memories in process because \~50 rows need no vector DB and one partition read is \~10 ms. Putting memories in the vector index too is better when users keep tens of thousands; I'd switch if the cap had to rise past \~5k.
 
-**In the interview:** "At the first turn I read the user's memory rows, about 50, in parallel with embedding the first message. If they fit in about 1.5k tokens, I include them all; otherwise the 30 most recently updated plus the top 20 by cosine. That block stays frozen for the conversation, so the prefix cache hits on every turn. I score in process because 50 rows need no vector DB; I'd move memories into the vector index if the cap had to rise past about 5k. Past chats go into a per-user vector plus BM25 index, searched by a tool only when the user refers back. If the memory read passes 100 ms, I answer without memories; if the index is down, the tool says unavailable. Here I'd do the math: the read is about 10 ms and the embedding about 20, inside the 50 ms budget; chunks add about 1 TB a day, but a heavy user's 20k chunks are still one small partition."
+**In the interview:** "At the first turn I read the user's memory rows, about 50, in parallel with embedding the first message. If they fit in about 1.5k tokens, I include them all; otherwise the 30 most recently updated plus the top 20 by cosine. That choice is frozen: the conversation row stores the memory ids and versions, not the text, so every turn renders the same block and the prefix cache hits. I score in process because 50 rows need no vector DB; I'd move memories into the vector index if the cap had to rise past about 5k. Past chats go into a per-user vector plus BM25 index, searched by a tool only when the user refers back. If the memory read passes 100 ms, I answer without memories; if the index is down, the tool says unavailable. Here I'd do the math: the read is about 10 ms and the embedding about 20, inside the 50 ms budget; chunks add about 1 TB a day, but a heavy user's 20k chunks are still one small partition."
 
 ### Step 3 · DD3 Edits, deletes, project isolation
 
@@ -145,7 +146,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** an edit_version per user; scope on rows and chunks; deletion jobs on the Extractor workers
 
-- Copies: memory row + its embedding (one item), the block in open chats, prefix cache, backups. The source turns stay in chat history and the index until that chat is deleted
+- Copies: memory row + its embedding (one item), the rendered block in host memory and the prefix cache (both short-lived), backups; the conversation row holds only ids. The source turns stay in chat history and the index until that chat is deleted
 - Edit (re-embed) or delete a memory: change the row and bump edit_version in one transaction. Each turn reads it (\~2 ms); if it moved, rebuild the block only if one of its (memory_id, version) pairs changed or is gone. An in-flight extraction fails its condition and re-reads
 - Delete a chat: its messages, index chunks and memories whose only source it was
 - Delete all: bump edit_version first (in-flight extractions fail), page-delete the rows, then bump again so open blocks rebuild empty. Account deletion sets status = deleting to hide everything, and a job on the Extractor workers deletes the partition and index namespace. Backups are PITR kept ≤ 30 days
