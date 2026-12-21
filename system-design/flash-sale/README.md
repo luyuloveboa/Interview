@@ -33,7 +33,7 @@ Below the line: browse/search the broader catalog; shipping, returns, refunds, o
 **Core**
 
 - GET /sales/{id} → item, price, starts_at, server time, status (upcoming / live / sold_out), units left (approx.)
-- POST /sales/{id}/reservations → {reservation_id, expires_at} · 409 sold out · 429 try again (Retry-After)
+- POST /sales/{id}/reservations → {reservation_id, expires_at} · 409 sold out / not started / ended · 429 try again (Retry-After)
 - POST /reservations/{id}/payment → provider client secret (idempotent per reservation)
 - GET /reservations/{id} → held / paying / sold, read from the unit row holding that reservation_id (not available); 404 once the hold is released, which the client shows as expired
 - POST /webhooks/payments (provider → us, signed)
@@ -95,6 +95,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** Redis as the gate; Postgres unit rows stay the truth
 
 - When the sale is created, Postgres gets 10k unit rows and Redis a list free:{sale} of their unit_nos, then a key loaded:{sale}
+- Sale window: the Sale service refuses a reserve before starts_at or from ends_at on (409 not started / ended) before it calls Redis, using its own NTP-synced clock and the sale row cached in memory. The page's button is only a convenience, so a script can't take units early; holds made in time can still be paid after ends_at
 - Reserve = one Lua script that LPOPs a unit_no; loaded:{sale} missing → 503, an empty list (Redis deletes it) with loaded:{sale} present → 409 sold out, so losers never reach Postgres (\~10k winner writes plus one per released unit)
 - Then a conditional write on that unit's row: UPDATE unit SET status = held, holder, reservation_id, expires_at WHERE unit_no = n AND status = available. Each winner touches a different row, so no lock contention. 0 rows updated (a replayed or duplicate unit) → pop again
 - One unit per user: the partial UNIQUE on (sale_id, holder_user_id) is the guarantee. A user who already holds a unit (a double-click, a retry) gets a UNIQUE violation; the unit is RPUSHed back and the existing reservation is returned. Any other write error also RPUSHes the unit back
@@ -105,7 +106,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a Redis list + conditional row update because the gate is O(1) in memory and Postgres still guards every unit. Postgres alone with FOR UPDATE SKIP LOCKED on unit rows also works and is better for small sales (≤ \~5k req/s); I'd use it when no Redis is available.
 
-**In the interview:** "Redis is the gate and Postgres unit rows are the truth. Redis holds a free list of the 10k unit numbers. Reserve is one Lua script that pops a unit number; an empty list is an instant sold out, so losers skip Postgres. The winner then flips that unit's row to held with a conditional update where status is available; each winner touches a different row, so no lock contention. One unit per user is guaranteed by a partial unique index on the holder: a double click gets a violation, the unit goes back on the list and we return the existing hold. If Redis is down or restarts empty, a missing loaded flag makes reserve fail closed with a 503 until the list is rebuilt from the rows. Postgres alone with SKIP LOCKED is fine for small sales, under 5k requests a second. Here I'd do the math: one Redis shard runs about 100k scripts a second, and only about 10k winner writes reach Postgres, about 10 ms each."
+**In the interview:** "Redis is the gate and Postgres unit rows are the truth. Redis holds a free list of the 10k unit numbers. The Sale service refuses any reserve outside the sale window, so a script can't start early. Reserve is one Lua script that pops a unit number; an empty list is an instant sold out, so losers skip Postgres. The winner then flips that unit's row to held with a conditional update where status is available; each winner touches a different row, so no lock contention. One unit per user is guaranteed by a partial unique index on the holder: a double click gets a violation, the unit goes back on the list and we return the existing hold. If Redis is down or restarts empty, a missing loaded flag makes reserve fail closed with a 503 until the list is rebuilt from the rows. Postgres alone with SKIP LOCKED is fine for small sales, under 5k requests a second. Here I'd do the math: one Redis shard runs about 100k scripts a second, and only about 10k winner writes reach Postgres, about 10 ms each."
 
 ### Step 2 · DD2 The spike and fairness: CDN, admission, limits
 
@@ -117,7 +118,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** CDN for the page; admission, limits and early reject in the existing gateway and Sale service
 
-- The item page is static at the CDN; GET /sales/{id} is cached with s-maxage = 1 s, so origin sees \~1 req/s per edge location. It carries server time; the button enables at starts_at
+- The item page is static at the CDN; GET /sales/{id} is cached with s-maxage = 1 s, so origin sees \~1 req/s per edge location. It carries server time; the button enables at starts_at, and the Sale service enforces it (DD1)
 - Gateway limits, in this order: per user (2 reserve req/s) and per IP (\~20/s in total, higher for known carrier NATs: the load balancer hashes by user id, so one IP's accounts spread over all nodes, and each node enforces 20 / live nodes, ≈ 0.4/s with a burst of \~5 so one real user's 2 or 3 tries on its node still pass), so bots don't burn shared admission; then a token bucket per sale that admits \~20k req/s in total (each node takes 20k / live nodes, count from the load balancer every 10 s; no coordination). The rest get 429 with a jittered Retry-After of 1–3 s
 - Account rules: reserve needs a logged-in account that existed before the sale was announced, with a verified phone; checked from the session token, no extra call
 - Sold out: when LPOP returns empty, the Sale service keeps a local flag for 1 s and answers 409 without calling Redis; the cached status flips to sold_out within \~1 s and clients stop. Expired holds return units (DD3), so the flag is rechecked every second

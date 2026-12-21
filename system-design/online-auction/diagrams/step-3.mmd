@@ -1,7 +1,7 @@
 flowchart LR
 U[Users: web and mobile, post · bid · watch] -- "post · bid · open page" --> AS[Auction service: reject bids below cached price]
 U -- "SSE stream per auction page" --> LG[Live gateway: latest per auction, at most every 250 ms]
-AS -- "only bids above cached price" --> DB[(Auction DB: Postgres, high bid on auction row · bids)]
+AS -- "bids above cached price · retry lookup" --> DB[(Auction DB: Postgres, high bid on auction row · bids)]
 AS -- "read cached price · set if newer · SPUBLISH" --> R[(Redis: price cache · channel per auction)]
 LG -- "subscribe · snapshot" --> R
 AS -- "winner · seller" --> NS[Notification service: email · push]
