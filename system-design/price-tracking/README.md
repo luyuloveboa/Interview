@@ -22,7 +22,7 @@ Below the line: product search, other marketplaces and sellers (used, third-part
 
 ### Non-functional requirements
 
-- **Fresh where it matters:** an alert goes out within 1 h of the price change for subscribed products; popular products' history is ≤ 24 h old; the long tail ≤ 30 days (sooner once someone views it)
+- **Fresh where it matters:** an alert goes out within 1 h of the price change for subscribed products; popular products' history is ≤ 24 h old; the long tail ≤ 30 days (sooner when an extension user reports a different price, DD2)
 - **Polite to Amazon:** never more than the agreed fetch budget (assumed 3k requests/s); back off on errors
 - **Trustworthy:** only prices we fetched ourselves reach the chart or an alert; a faked report can't create either
 - **Fast reads:** chart < 500 ms at p99; availability over consistency: a chart may be minutes stale; alerts are at least once (a rare duplicate is fine, a missed alert is not)
@@ -48,7 +48,7 @@ Auth: a user token on the site and in the extension; reports and requests for un
 
 - **product** (Price DB): asin PK, title, last_price, last_crawled_at, priority, next_crawl_at, subscriber_count, views, popular
 - **price_point** (Price DB): (asin, ts) PK INCLUDE price (NULL = out of stock), written only on change
-- **subscription** (Price DB, on the product's shard): sub_id (contains asin), asin, user_id, target_price, armed, fired_price
+- **subscription** (Price DB, on the product's shard): sub_id (contains asin), asin, user_id, target_price, armed
 
 **Used by the deep dives**
 
@@ -94,7 +94,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** Price DB is sharded by ASIN (8 shards) and the product row is the schedule: priority and next_crawl_at; Crawler workers claim due products instead of looping
 
-- **Tiers:** priority 0 = verify or new product, 1 = has a subscriber (every 45 min), 2 = popular (daily), 3 = long tail (every 30 days); ±10% jitter so tiers don't come due in waves
+- **Tiers:** priority 0 = verify or new product, 1 = has a subscriber (every 45 min), 2 = popular (daily), 3 = long tail (every 30 days); each interval is shortened by a random 0 to 10%, so tiers don't come due in waves and are never late
 - **Claim:** per shard, per tier in order: SELECT asin WHERE priority = p AND next_crawl_at <= now() ORDER BY next_crawl_at LIMIT 200 FOR UPDATE SKIP LOCKED, and set next_crawl_at = now() + 10 min in the same statement. That push-out is the lease: if the worker dies, the product comes due again in 10 min. Tier 0 is capped at 300/s, and at least 10% of fetches go to tiers 2–3, so nothing starves
 - **Result:** one transaction locks the product row; a result older than last_crawled_at is dropped (a slow duplicate); otherwise it writes the price (DD3, DD4), recomputes priority (1 if subscriber_count > 0, else 2 if popular, else 3) and sets next_crawl_at = now() + that tier's interval
 - **Subscribe:** one transaction on the product's shard first runs UPDATE product SET subscriber_count = subscriber_count + 1 … RETURNING last_price, then inserts the subscription with armed = (that last_price > target). The row lock orders it against a crawl result: either the subscription sees the new price, or the result's alert job sees the subscription, so no drop is missed. If priority > 1, priority = 1 and next_crawl_at = now(), so the product is checked within minutes. GET /me/subscriptions asks all 8 shards in parallel by a user_id index; it's a rare page
@@ -144,7 +144,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** a price change upserts an alert_job in the same transaction; the Notifier replaces the hourly scan (its own small service, so a 500k-subscriber fan-out or a slow email provider never takes slots from the Crawler's fetch budget), works one product at a time with an index range query, and sends from an outbox
 
 - **Trigger:** when a crawl result differs from last_price (and subscriber_count > 0), the same transaction updates last_price and upserts alert_job(asin) with version += 1. One job per product, so a burst of changes coalesces and the job always uses the current price
-- **Fire:** the Notifier claims a job (WHERE lease_until < now() … SKIP LOCKED, setting lease_until = now() + 1 min, renewed each batch), reads p = last_price, then in batches of 1k: UPDATE subscription SET armed = false, fired_price = p WHERE sub_id IN (SELECT sub_id WHERE asin = ? AND armed AND target_price >= p LIMIT 1000) RETURNING sub_id, user_id, and inserts a notification for each (id = hash(sub_id, price_point ts)) in the same transaction. Fired rows drop out of the next batch, so no cursor is needed and a crash resumes where it stopped
+- **Fire:** the Notifier claims a job (WHERE lease_until < now() … SKIP LOCKED, setting lease_until = now() + 1 min, renewed each batch), reads p = last_price, then in batches of 1k: UPDATE subscription SET armed = false WHERE sub_id IN (SELECT sub_id WHERE asin = ? AND armed AND target_price >= p LIMIT 1000) RETURNING sub_id, user_id, and inserts a notification for each (id = hash(sub_id, price_point ts)) in the same transaction. Fired rows drop out of the next batch, so no cursor is needed and a crash resumes where it stopped
 - **Re-arm:** UPDATE … SET armed = true WHERE asin = ? AND NOT armed AND target_price < p / 1.05, so a later drop alerts again, but a price jittering a cent around the target doesn't. Index (asin, armed, target_price) serves both queries
 - **Finish:** when both return 0 rows, DELETE the job WHERE version = the one read; if a new price arrived meanwhile, the job stays and runs again with it
 - **Send:** a loop sends pending notifications to the email provider with the notification id as the dedupe key and marks them sent; a crash between send and mark resends, so delivery is at least once

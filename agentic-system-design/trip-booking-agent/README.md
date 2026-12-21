@@ -41,9 +41,9 @@ Below the line: ranking quality, loyalty programs, split payments, visa rules, f
 **Core**
 
 - **chat, message** (SQL DB): the conversation, plus a pinned trip brief (dates, travelers, budget, preferences) the model keeps up to date
-- **quote** (SQL DB): quote_id, chat_id, user_id, items (partner, offer id, fare rules, price each), total, currency, hash, expires_at, status (proposed / approved / expired / superseded)
+- **quote** (SQL DB): quote_id, chat_id, user_id, items (partner, offer id, fare rules, price each), total, currency, hash, expires_at, status (proposed / approved / expired / superseded), replaces_item_ids (change quotes only)
 - **booking** (SQL DB): booking_id, quote_id (unique), state (queued / running / done / compensating / failed / needs_ops), traveler_ids, payment_method_id, lease_owner, lease_epoch, lease_expires_at (the approved total is quote.total, fixed once approved)
-- **trip_item** (SQL DB): booked flight or hotel, partner confirmation code, price_paid, fare rules, free-cancel deadline
+- **trip_item** (SQL DB): booked flight or hotel, partner confirmation code, price_paid, fare rules, free-cancel deadline, booking_id
 
 **Used by the deep dives**
 
@@ -93,7 +93,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Read tools only:** searches, filter_results, get_offer and update_brief, 8 calls per turn. The planner's partner keys are search-only; booking workers hold write keys and the payment secret; passports sit in a vault and the planner sees only traveler_ids. Injected hotel text can at worst bias a proposal, because the planner has no tool that books, cancels or pays
 - **Cached searches behind handles:** normalized key, TTL 5 min for flights and 15 min for hotels; a SET NX fill lock lets identical misses share one partner call. A miss calls 2 to 3 partners in parallel with a 4 s deadline and a breaker each; the turn uses what came back. The model sees the 10 best of \~200 offers as compact rows plus a handle for filter_results and get_offer
 - **Quote, not prose:** propose_itinerary takes offer handles; code reads price and fare rules from the stored offers, sums the total and sets expires_at = min(offer expiry, now + 15 min); the card renders from the quote row, not model text
-- **Approval is a tap:** Approve sends quote_id, a hash of items and total, traveler_ids and payment method; the Booking API checks owner, status, expiry and hash, then in one transaction marks the quote approved and inserts the booking (quote_id unique, so a double tap returns the same booking_id). A cancel or rebook is a change quote approved the same way
+- **Approval is a tap:** Approve sends quote_id, a hash of items and total, traveler_ids and payment method; the Booking API checks owner, status, expiry and hash, then in one transaction marks the quote approved and inserts the booking (quote_id unique, so a double tap returns the same booking_id). A cancel or rebook is a change quote approved the same way; it inserts its own booking row, whose saga acts on the items it replaces
 
 **Size:** \~2 quotes per chat = 2M/day (\~70/s peak) × \~3 KB ≈ 6 GB/day; approvals \~4/s peak. Searches: \~850/s at peak, \~50% hits → \~425 misses/s × \~2.5 partners ≈ 1.1k partner calls/s; Redis ≈ 425/s × \~600 s average TTL × \~30 KB ≈ 8 GB. Look-to-book is 24M searches/day for 100k bookings, 240:1, and the cache halves what partners see
 

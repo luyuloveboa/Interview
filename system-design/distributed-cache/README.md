@@ -113,7 +113,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Size: with \~45 GB usable per node, 1 TB needs \~23 nodes; we run 32 shards for headroom (\~32 GB and \~3k req/s each)
 - Consistent hashing: each shard owns \~200 virtual nodes on a hash ring; a key goes to the first virtual node clockwise from hash(key). Adding or removing a shard moves only \~1/N of the keys
 - The client library caches the ring, so a request goes straight to the right shard in one hop (no proxy)
-- Config service (etcd, 3–5 nodes) stores the ring with a ring_version; clients watch it and pick up changes within a second
+- Config service (a small controller, one leader elected through etcd, that keeps the ring in etcd and runs failover) stores the ring with a ring_version; clients watch it and pick up changes within a second
 - Adding a shard: no data migration and no handoff protocol. Moved keys miss once at their new owner and refill from the source of truth; the old owner deletes the ranges it gave up in the background. Accepted gap: a set or delete sent on a stale ring within \~1 s of a change can be lost on the old owner; a lost delete can leave the old value until its TTL (≤ 24 h)
 
 **Trade-off:** I chose client-side routing with miss-and-refill because it's one hop, no proxy tier and no migration code. A proxy tier with live key migration also works and is better with many client languages or when the database can't absorb \~1/N of keys missing at once; I'd switch if a resize visibly overloaded the source of truth. If lost writes ever mattered, a "moved" reply (old owner returns the new ring_version, the client retries once) closes the \~1 s gap.
@@ -135,7 +135,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Writes: the primary applies a set, acks, then streams it async to the replicas in sequence order; evictions stream as deletes. A client delete waits for one replica's ack (\~1 ms; deletes are rare), so a single failure never loses one
 - Reads and writes go to the primary; replicas exist only for failover, so nobody reads a lagging copy
 - Failover: shards heartbeat to the Config service; after \~3 s without the primary's, it promotes the most caught-up replica (it has every acked delete) and bumps shard_epoch and ring_version. Clients switch via the ring watch
-- The stream carries shard_epoch and replicas reject an older one, so a partitioned old primary can't overwrite the new one's copies; it rejoins as a replica with a fresh copy
+- The stream carries shard_epoch and replicas reject an older one, so a partitioned old primary can't overwrite the new one's copies; it rejoins as a replica with a fresh copy. Clients are covered by a lease: a primary that for \~2 s (shorter than the 3 s failover timeout) can neither renew it with the Config service nor get all its replicas to confirm its epoch stops serving. So a Config outage alone stops nothing, and a cut-off old primary can't serve a deleted value
 - New replicas copy a snapshot, then follow the stream
 - Cost: a failover can lose the last few hundred ms of sets; readers may see the older value until it's overwritten or expires (≤ 24 h). Across failover, a deleted key never resurrects (worse than staleness)
 

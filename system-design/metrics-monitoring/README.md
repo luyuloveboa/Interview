@@ -48,7 +48,7 @@ Auth: API keys for agents; user session for the UI
 
 **Core**
 
-- **series**: series_id PK (hash of metric name + sorted labels), name, type (counter / gauge / histogram), labels
+- **series**: series_id PK (hash of tenant_id + metric name + sorted labels), tenant_id, name, type (counter / gauge / histogram), labels
 - **point**: (series_id, timestamp) → value, stored compressed in TSDB chunks
 - **alert_rule**: rule_id PK, owner_id FK, query, condition, for_duration, severity, channel_ids
 - **alert_state**: (rule_id, label set) PK, state (ok / pending / firing / resolved), pending_since, incident_id (DD4)
@@ -182,9 +182,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** sharded Alert evaluators, each shard with a leader and a hot standby; alert state in Rule DB, with a small notification table as the outbox; a notify loop inside the evaluators
 
-- **Leader per shard:** rules are split into \~50 shards by rule_id; each has a leader (lease) and a standby that takes over in \~10 s. Only the leader writes alert_state, with compare-and-set on its lease epoch (a deposed leader's write fails), plus the shard's evaluated-through window end. Each rule runs every 10 s (\~10k evaluations/s), batched per TSDB shard: \~100 Querier requests/s, answered from the head in memory
+- **Leader per shard:** rules are split into \~50 shards by rule_id; each has a leader (lease) and a standby that takes over in \~10 s. Only the leader writes alert_state, with compare-and-set on its lease epoch (a deposed leader's write fails), plus the shard's evaluated-through window end. Each rule runs every 10 s (\~10k evaluations/s), batched \~100 rules per Querier request: \~100 requests/s, each fanned out to all shards and answered from the heads in memory
 - **State machine:** per (rule, label set): OK → PENDING (pending_since saved) → FIRING once it held for the "for" time → RESOLVED. pending_since identifies the episode, so a failover neither restarts the timer nor sends twice
-- **Watermark:** a window ending at E is evaluated only once every partition is consumed up to Kafka append time E + 15 s (append time, so a skewed clock can't move it). A lagging partition makes rules wait, with no transitions, and pages on consumer lag; on catch-up skipped steps run in order, "for" timers in window time
+- **Watermark:** a window ending at E is evaluated only once every partition is consumed up to Kafka append time E + 15 s (append time, so a skewed clock can't move it): at least one of its 3 replicas is past that point, and the Querier reads only replicas that are. A lagging partition makes rules wait, with no transitions, and pages on consumer lag; on catch-up skipped steps run in order, "for" timers in window time
 - **Outbox notify:** when an alert starts firing, or a firing one resolves, the same transaction that updates alert_state inserts one notification row, so a long provider outage can't overwrite an unsent event (pending → ok inserts nothing). The shard leader's notify loop, separate from evaluation, sends unsent rows in order (a firing that resolved before any send still pages, then resolves), then sets sent_at with the same lease-epoch check; only the leader sends, so no claim is needed
 - **Grouping and silences:** the notify loop takes all of a rule's unsent rows together and sends them as one message ("api p99 high on 47 hosts"): the first group at once, then at most one message per rule per \~30 s, so 500 hosts firing in one evaluation is one page. All of a rule's alerts that fire together share one incident_id (a new one when the rule had nothing firing), which is the PagerDuty dedup_key for both trigger and resolve. The resolve goes out only when the rule's last firing alert has resolved, so one healthy host can't close a page the other 46 still need. A group's rows are marked in one transaction, so a resend lands on the same incident; silenced alerts are skipped
 

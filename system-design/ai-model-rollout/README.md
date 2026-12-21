@@ -118,7 +118,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** the controller swaps replicas in place, in batches, under a capacity floor; replicas warm up before they're ready
 
 - Capacity floor: floor_replicas = ceil(forecast req/s next hour ÷ per-replica req/s × 1.05); a batch drains only if ready replicas (both versions) − batch size ≥ floor_replicas; otherwise wait. Big steps (25% → 100%) run off-peak, when demand is \~60% of peak
-- The 1% canary runs on the existing headroom nodes, so the first step drains nothing
+- The 1% canary fits in the headroom above the floor, so its nodes can drain at once, without waiting for off-peak
 - Swap: the router stops sending a replica new requests; in-flight streams finish (cap 5 min; longer ones resume on another replica of the same version from prompt + tokens sent); the engine restarts with the new version from local NVMe
 - Warmup: load (\~1 TB at \~20 GB/s ≈ 50 s), CUDA graphs from a compile cache (\~1 min), \~200 replayed prompts; ready only when golden prompts give the expected greedy outputs
 - New replicas get a ramped share over \~2 min (their prefix cache is empty)
@@ -129,7 +129,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose in-place batches under a capacity floor because GPUs are the scarcest resource and weights are already on NVMe, so a swap is minutes. Blue/green with a full surge is better for small models or idle capacity and gives instant rollback; I'd use it when the model fits in spare nodes.
 
-**In the interview:** "We can't double 2,000 GPU nodes, so I swap replicas in place, in batches, under a capacity floor: forecast demand over per-replica throughput, plus 5 percent. A batch drains only if ready replicas minus the batch stay above the floor; big steps run off-peak, and the 1 percent canary uses existing headroom nodes. A swap stops new requests, lets streams finish for up to 5 minutes, then restarts the engine from local NVMe. A replica is ready only after warmup and golden prompts give the expected outputs. If a replica fails readiness it's retried on another node; over 5 percent failing pauses the rollout. I chose this over blue-green because GPUs are scarce; for small models with spare nodes, blue-green gives instant rollback. Here I'd do the math: a batch is 5 to 8 minutes: drain, 50 seconds to load 1 TB at 20 GB a second, then warmup; at 30 percent a batch, 50 to 100 percent is two batches, about 16 minutes."
+**In the interview:** "We can't double 2,000 GPU nodes, so I swap replicas in place, in batches, under a capacity floor: forecast demand over per-replica throughput, plus 5 percent. A batch drains only if ready replicas minus the batch stay above the floor; big steps run off-peak, and the 1 percent canary fits in the headroom, so it never waits. A swap stops new requests, lets streams finish for up to 5 minutes, then restarts the engine from local NVMe. A replica is ready only after warmup and golden prompts give the expected outputs. If a replica fails readiness it's retried on another node; over 5 percent failing pauses the rollout. I chose this over blue-green because GPUs are scarce; for small models with spare nodes, blue-green gives instant rollback. Here I'd do the math: a batch is 5 to 8 minutes: drain, 50 seconds to load 1 TB at 20 GB a second, then warmup; at 30 percent a batch, 50 to 100 percent is two batches, about 16 minutes."
 
 ### Step 3 · DD3 Traffic shifting: sticky per-version routing
 

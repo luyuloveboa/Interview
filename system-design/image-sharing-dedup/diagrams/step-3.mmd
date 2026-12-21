@@ -1,5 +1,5 @@
 flowchart LR
-CL[Client app] -- "POST /uploads, complete" --> API[API servers: sign URLs, purge, CDN origin resizes on demand]
+CL[Client app] -- "POST /uploads, complete" --> API[API servers: sign URLs, purge, CDN origin]
 CL -- "PUT parts, presigned, resumable" --> OS[(Object store: staging, blobs, renditions by blob)]
 W[Workers: hash, phash, renditions, 35-day sweeper]
 W -- "staged bytes, new blob + renditions, delete swept bytes" --> OS
@@ -8,7 +8,7 @@ API -- "image + job outbox, mark deleted + unref outbox" --> DB
 V[Viewer] -- "get signed URL, share token" --> API
 V -- "/i/ public, /p/ signed" --> CDN[CDN: keyed by image, signature on /p/]
 API -- "purge on delete or private" --> CDN
-CDN -- "miss: image to blob, resize" --> API
+CDN -- "miss: image to blob" --> API
 API -- "renditions" --> OS
 classDef new stroke:#f60,stroke-width:3px
 class API,W,OS,DB,CDN new

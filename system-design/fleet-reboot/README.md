@@ -67,8 +67,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problems:**
 
-1. List order can take a whole rack, a customer's whole reservation or too much of a small cluster at once, and the reboot kills running jobs without a checkpoint
-2. Ping is not health: a machine with 7 working GPUs goes back to customers; one hung machine stalls its batch forever; a bad version just keeps going across the fleet
+1. List order can take a whole rack, a customer's whole reservation or too much of a small cluster at once, and the reboot kills running jobs without a checkpoint; a bad version just keeps going across the fleet
+2. Ping is not health: a machine with 7 working GPUs goes back to customers; one hung machine stalls its batch forever
 3. A crash loses the batch state: a rerun reboots machines again, or leaves some cordoned forever; ssh can't reach a hung machine
 
 **Next:** each deep dive fixes one problem; new or changed parts are orange

@@ -54,7 +54,7 @@ Auth: SSO for researchers; training jobs use service credentials
 **Used by the deep dives**
 
 - **work item** (DD1, DD3): one (run, suite, sample, i), type generate or grade
-- **generation cache** (DD1): hash(model@version, prompt, sampling, seed, i) → the output's S3 content-hash path
+- **generation cache** (DD1, a Postgres table): hash(model@version, prompt, sampling, seed, i) → the output's S3 content-hash path
 - **gate** (DD4): release → required suites, allowed regression and absolute floor per suite, baseline run
 
 ## Part 2 · Design, step by step
@@ -95,14 +95,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Expansion: run × suites × samples × n (sample index i, n ≥ k for pass@k) → \~500k items for a release suite; each is keyed (run, suite, sample, i), so a retry overwrites its own row: idempotent
 - Workers render the prompt, call the inference fleet in large batches (reserved replicas for release runs) and write the output to S3 by content hash, pointed to by its row
 - Cache: outputs keyed by hash(model@version, prompt, sampling, seed, i); re-runs, re-grades and shared prompts reuse them; unpinned endpoints bypass it
-- Results: rows go to Postgres (partitioned by the run's creation day, so \~30 live partitions, not one per run) as items finish; progress is a count query, a crashed run resumes from items with no row; a nightly job exports Parquet to S3, and a day's partition is dropped after 30 days; when a gate pins a run as a baseline, its rows are copied to a small baseline table (older samples are read from the Parquet)
+- Results: rows go to Postgres (partitioned by the run's creation day, so \~30 live partitions, not one per run) as items finish; progress is a count query, a crashed run resumes from items with no row; a nightly job exports Parquet to S3, and a day's partition is dropped after 30 days; when a gate pins a run as a baseline, its rows are copied to a small baseline table (older samples are read from the Parquet). Who resumes: a sweep in the Eval API every few minutes takes runs with no progress, rebuilds the expected keys from the manifest and re-enqueues the missing items; after 3 attempts an item is marked infra_error, so a run always finishes
 - Size: release suite ≈ 500k × \~1k tokens = 500M; in < 2 h ≈ 70k tokens/s ≈ \~10 replicas (8-GPU 70B); daily \~50M generations ≈ \~80 replicas; \~1 KB row ≈ 50 GB/day, so 30 days ≈ 1.5 TB in Postgres; outputs \~4 KB ≈ 200 GB/day in S3
 
 **Trade-off:** I chose the Eval API plus a queue and Postgres rows because it is one service, retries are idempotent upserts and progress is a count. A workflow engine (Temporal, Airflow) also works and is better for multi-stage pipelines with dependencies or approvals; I'd switch if runs grew such chains.
 
 **When things fail:** a worker dies → its items' leases expire and they are retried; the inference fleet is busy → items wait in the queue and the run's ETA moves out
 
-**In the interview:** "The Eval API expands each run into per-sample work items: run times suites times samples times n, about 500k for a release suite. Each item is keyed by run, suite, sample and index, so a retry upserts its own row. Workers call the inference fleet in large batches, write the output to S3 by content hash and the row to Postgres. A crashed run resumes from items with no row, and a dead worker's leases expire so its items retry. Outputs are cached by model version, prompt, sampling, seed and index. Rows are partitioned by day and dropped after 30 days; a pinned baseline is copied to its own table, and Parquet in S3 is the archive. I chose a queue plus Postgres rows over a workflow engine because it's one service with idempotent upserts; I'd switch if runs grew multi-stage chains. Here I'd do the math: 500k samples times 1k tokens is 500M tokens; in 2 hours that's about 70k tokens a second, about 10 replicas, and 50M generations a day need about 80."
+**In the interview:** "The Eval API expands each run into per-sample work items: run times suites times samples times n, about 500k for a release suite. Each item is keyed by run, suite, sample and index, so a retry upserts its own row. Workers call the inference fleet in large batches, write the output to S3 by content hash and the row to Postgres. A sweep re-enqueues items with no row, so a crashed run resumes, and a dead worker's leases expire so its items retry. Outputs are cached by model version, prompt, sampling, seed and index. Rows are partitioned by day and dropped after 30 days; a pinned baseline is copied to its own table, and Parquet in S3 is the archive. I chose a queue plus Postgres rows over a workflow engine because it's one service with idempotent upserts; I'd switch if runs grew multi-stage chains. Here I'd do the math: 500k samples times 1k tokens is 500M tokens; in 2 hours that's about 70k tokens a second, about 10 replicas, and 50M generations a day need about 80."
 
 ### Step 2 · DD2 Reproducible: version everything
 

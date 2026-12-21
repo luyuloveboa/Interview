@@ -12,7 +12,7 @@ K -- "articles of my language" --> CL[Story clusterer: one per language, SimHash
 CL -- "dup_of, story_id, member" --> KV
 CL -- "state + offset every 10 min" --> OS
 CL -- "versioned top 500 lists, cards" --> R[(Redis: topic lists, cards, feed snapshots)]
-APP[App] -- "topic pages" --> CDN[CDN: topic pages, 30 s]
+APP[App] -- "topic, story pages" --> CDN[CDN: topic and story pages, 30 s]
 APP -- "GET /feed, cursor" --> FS[Feed servers: blend, snapshot, hydrate]
 CDN --> FS
 FS -- "lists, snapshot, cards" --> R

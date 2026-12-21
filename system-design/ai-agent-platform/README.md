@@ -48,7 +48,7 @@ Auth: tenant API keys; a run's tool credentials are scoped to that run
 
 - **run**: run_id, tenant_id, agent config, status (queued / running / waiting / done / failed / cancelled), budget and usage, lease (worker, epoch, expires_at)
 - **event**: (run_id, seq) → type, payload, timestamp: the append-only log a run is rebuilt from. Tool calls (tool_call_started, tool_call_result), approvals (approval_requested with its approval_id, then the decision) and context_summary are event types, not tables
-- **tool**: registered per tenant: tenant_id, name, JSON schema, endpoint or sandbox image, risk level (read-only / reversible / risky), accepts_idempotency_key, status endpoint (optional)
+- **tool**: registered per tenant: tenant_id, name, JSON schema, endpoint or sandbox image, risk level (read-only / reversible / risky), accepts_idempotency_key, status endpoint (optional) (a DynamoDB table next to the Run store, cached in workers for \~1 min)
 
 **Used by the deep dives**
 

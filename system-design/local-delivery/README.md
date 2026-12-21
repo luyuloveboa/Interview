@@ -136,7 +136,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - First, look up (customer_id, Idempotency-Key): if that order exists, return it if request_hash matches, else 422; nothing else runs
 - Candidate DCs = the reachable DCs for the delivery cell, nearest first. Plan from the primary's current stock, without locks: one DC with every item if possible, else the fewest DCs (each part is its own delivery)
 - Commit in one transaction: insert the order row (UNIQUE (customer_id, key), so a concurrent duplicate waits, then returns the stored order if request_hash matches, else 422); then, in (dc_id, item_id) order to avoid deadlocks, UPDATE inventory SET quantity = quantity − q WHERE dc_id = ? AND item_id = ? AND quantity >= q; then insert the lines
-- An update that matches 0 rows → roll back and re-plan with fresh numbers (up to \~3 tries, then 503 with Retry-After). 409 only when the candidate DCs together are short, listing those items
+- An update that matches 0 rows → roll back and re-plan with fresh numbers (up to \~3 tries, then 503 with Retry-After). 409 only when the candidate DCs together are short, and after looking up (customer_id, key) once more, in case the first try has just committed, listing those items
 - Size: \~1k orders/s at peak; even the hottest row (a popular item in one DC) sees only a few orders/s
 
 **When things fail:** database failover mid-transaction (\~30 s, DD4) → nothing was committed; the client retries with the same key

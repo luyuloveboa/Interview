@@ -143,7 +143,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Pay: create the intent first (idempotency key = reservation_id, manual capture), then UPDATE status = paying, payment_intent_id WHERE reservation_id = r AND status = held AND expires_at > now(). 0 rows (and not already paying with this intent) → void it; the client gets the secret only after the update
 - Authorized webhook: read the row by payment_intent_id. Sold → duplicate, ignore. No paying row (unit released) → void. Else capture, then status = sold WHERE status = paying
-- Sweeper (every 10 s), rows past expires_at: held → available WHERE status = held, then RPUSH the unit. Paying → retrieve the intent first: authorized (its webhook was lost) → take the webhook path above. Otherwise cancel it; only if the cancel succeeds, status = available WHERE status = paying, then RPUSH. If the capture already won, the cancel fails and the webhook marks the row sold. It also re-adds available units missing from the list
+- Sweeper (every 10 s), rows past expires_at: held → available WHERE status = held AND reservation_id = r AND expires_at < now(), so a slow sweeper can't free someone's newer hold, then RPUSH the unit. Paying → retrieve the intent first: authorized (its webhook was lost) → take the webhook path above. Otherwise cancel it; only if the cancel succeeds, status = available WHERE status = paying AND reservation_id = r, then RPUSH. If the capture already won, the cancel fails and the webhook marks the row sold. It also re-adds available units missing from the list
 - Reconciliation (hourly): captures without a sold row (crash after capture) → mark sold or refund
 
 **Size:** ≤ 10k holds; index on (status, expires_at): a few ms per sweep

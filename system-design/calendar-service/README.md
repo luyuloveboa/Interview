@@ -167,7 +167,7 @@ Window query: start from my attendee rows (`a.user_id = :u AND a.span && :w`), j
 
 - **Current state for free:** a moved meeting is found at its new minute, a cancelled or declined one isn't; nothing to update
 - **One scanner per shard:** the worker holds an advisory lock on the shard, so the standby takes over when it dies; a cursor row holds the last minute fully handed off. Due minute m is scanned at m minus 5 s, so a change committed before the scan is in it, and a later change to a reminder due at m is due within 30 s, so the API sends it
-- **Delivery:** key (event_id, original_start, start_at, user_id, offset) drops repeats; start_at is in it because a moved instance keeps its original_start, and its new reminder must not look like a repeat. A change whose reminder is due within 30 s is sent at once by the API; the key drops the scanner's copy
+- **Delivery:** key (event_id, original_start, start_at, user_id, offset) drops repeats; start_at is in it because a moved instance keeps its original_start, and its new reminder must not look like a repeat. A change whose reminder is due within 30 s writes an outbox row (kind = reminder) in the edit's transaction, so a crash can't lose it; the notifier sends those rows at once, with no 60 s wait, and the key drops the scanner's copy
 
 **Size:** 50M a day ≈ 580/s; the busiest minute holds \~2% (1M) → \~62k per shard, handed off within 30 s, \~33k/s for that burst
 

@@ -117,7 +117,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Order:** two bids can publish out of order; the script drops the older one, and the gateway and page keep the highest version they have seen
 - **Lost update:** a crash between commit and the script leaves the cache one bid behind; that cache value is only ever lower than the truth. The next accepted bid fixes it, and so does any rejection: on a database rejection Auction service writes the row's current values back through the same script; cache keys also get a 60 s TTL, so on a quiet auction a missed write heals on the next miss. The end of the auction always publishes the final result (DD4)
 - **Reconnect:** a dropped stream reconnects (to any gateway) and gets a fresh snapshot, so nothing needs replaying: only the latest price matters
-- **Cache misses:** GET /auctions/{id} reads the cache and, on a miss, reads Postgres and fills it through the same script
+- **Cache misses:** GET /auctions/{id} reads the cache and, on a miss, reads Postgres and fills it through the same script. If the primary is failing over, the miss reads the standby instead, so pages stay up and at most a second stale
 
 **Size:** 10M streams ÷ \~50k per host = 200 gateway hosts; cache 10M × \~150 B ≈ 1.5 GB; at peak 3k accepted bids/s × \~30 watchers ≈ 100k events/s out, \~500 per gateway; page opens replace the 5M polls/s
 

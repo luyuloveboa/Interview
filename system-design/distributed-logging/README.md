@@ -50,7 +50,7 @@ Auth: an API key per tenant for agents; user session for search
 - **log line**: ts, labels, text, line_id = (host, file_id, byte offset), set by the agent; file_id is a random id the agent gives each file when it first sees it
 - **stream** (Index DB): stream_id = hash(tenant + sorted labels); labels come from a short fixed list (service, env, region, level)
 - **chunk** (S3): one stream's lines for ≤ 15 min, compressed, with a bloom filter of its words
-- **chunk ref** (Index DB): (tenant, stream_id, day) + sort key min_ts → max_ts, block key, byte ranges of chunk and bloom
+- **chunk ref** (Index DB): (tenant, stream_id, day) + sort key min_ts#block_key → max_ts (two chunks of one stream can start at the same time, so the block key keeps both), byte ranges of chunk and bloom
 
 **Used by the deep dives**
 

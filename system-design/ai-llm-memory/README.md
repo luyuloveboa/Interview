@@ -154,7 +154,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** \~0.1% of users delete something per day ≈ 100k deletes/day (\~1/s)
 
-**When things fail:** a store delete fails → retried until verified; a stale block in an open chat → the next turn sees edit_version moved and rebuilds it
+**When things fail:** a store delete fails → retried until verified; a stale block in an open chat → the next turn sees edit_version moved and rebuilds it; the edit_version read fails → that turn is answered without the memory block, so a just-deleted memory can't slip back in
 
 **Trade-off:** I chose hard deletes behind a hide-first flag because every copy is keyed by user in two stores, so a delete is a paged query plus batch delete. Crypto-shredding (a per-user key) is better when copies spread across many systems; I'd switch if backups had to be kept longer than 30 days.
 

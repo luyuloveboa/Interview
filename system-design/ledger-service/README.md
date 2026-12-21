@@ -32,7 +32,7 @@ Below the line: opening accounts (POST /accounts), the payment flow (see Payment
 
 ### API
 
-- POST /transactions {idempotency_key, owner_id, type, entries: [{account, amount, currency}], external_ref?} → {txn_id, status: posted / pending}; 422 unbalanced; 409 key reused with a different body; 409 insufficient_funds
+- POST /transactions {idempotency_key, owner_id, type, entries: [{account, amount, currency}], external_ref?, processor?} → {txn_id, status: posted / pending}; 422 unbalanced; 409 key reused with a different body; 409 insufficient_funds
 - POST /transactions/{txn_id}/reverse {idempotency_key, reason} → {txn_id} of the reversing transaction
 - GET /accounts/{id}/balance?as_of= → {balance, currency, as_of} · GET /accounts/{id}/entries?from=&to=&cursor= · GET /transactions/{txn_id}
 - In: processor settlement files and bank statements, daily
@@ -41,7 +41,7 @@ Below the line: opening accounts (POST /accounts), the payment flow (see Payment
 
 - **account** (on its owner's shard): account_id (embeds the shard), owner_id (a merchant, or platform), type (available, pending, reserve, fee_revenue, processor_receivable), currency, floor (0, −limit, or none), status (open / frozen / closed)
 - **balance** (same shard): account_id PK, balance
-- **transaction** (same shard, insert-only): txn_id PK (time-ordered, embeds the shard), unique (client_id, owner_id, idempotency_key) where client_id is the posting caller, request_hash, type, external_ref, reverses_txn_id (unique, so a transaction is reversed at most once), reason (for a reversal), posted_at. No status column: the row is never updated
+- **transaction** (same shard, insert-only): txn_id PK (time-ordered, embeds the shard), unique (client_id, owner_id, idempotency_key) where client_id is the posting caller, request_hash, type, external_ref, reverses_txn_id (unique, so a transaction is reversed at most once), reason (for a reversal), posted_at, processor (set with external_ref; copied to recon_item). No status column: the row is never updated
 - **entry** (same shard, insert-only): entry_id, txn_id, account_id, amount (signed integer minor units, debit +, credit −), currency, posted_at; index (account_id, posted_at) including amount
 
 Used by the deep dives:

@@ -32,7 +32,7 @@ Below the line: image / video search, interactive browsing (logins, forms, JS ap
 **Core**
 
 - POST /search {query, max_tokens = 3000, freshness? (day / week), locale, safe_level} → {sources [{source_id, url, title, published_at, fetched_at, status: full / snippet / paywalled}], passages [{source_id, text, start, end}], partial}
-- POST /open {url, max_tokens} → same shape, one source
+- POST /open {url, max_tokens, offset = 0} → passages, next_offset → same shape, one source
 
 **Below the line**
 
@@ -140,7 +140,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Extraction in Fetchers, before caching: drop script / nav / footer / ads; main content by text density (readability-style); headings, lists, tables kept as markdown; PDFs → text
 - Chunk on headings and paragraphs into \~200-token passages; each keeps its heading path and char offsets [start, end) in the page text
-- Rank \~300 passages per call: BM25 against the query, plus the provider's rank and recency for news; at most 3 per page, exact duplicates dropped
+- Rank \~300 passages per call: BM25 against the query, plus the provider's rank and recency for news; at most 3 per page, exact duplicates dropped. /open has no query, so it skips ranking and returns passages in page order from offset, and the model pages on with next_offset
 - Pack greedily by score into max_tokens with the assistant model's tokenizer; each source adds a header (title, URL, date); cut at a sentence boundary
 - Citations: source_id = hash(normalized URL), the same across the conversation; the model cites [source_id]; the passage text stays in the transcript, so it shows what we saw even if the page changes
 

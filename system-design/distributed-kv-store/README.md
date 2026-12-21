@@ -88,7 +88,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** spread 100 TB over \~100 nodes so adding or removing a node moves only a small part of the data
 
-**Added:** fixed-size hash-range shards and a Metadata service (etcd) holding the shard map
+**Added:** fixed-size hash-range shards and a Metadata service (a small controller, one leader elected through etcd, that keeps the shard map in etcd and runs failure detection, moves and leader balancing)
 
 - key → 64-bit hash → the shard whose range contains it; hashing spreads hot prefixes (user:1, user:2…) evenly
 - Start with \~10k shards of \~10 GB; a shard over \~20 GB (or too hot) splits at the midpoint of its range: a split entry in the shard's log (its Raft log from DD2) makes every replica split at that same index, then the map updates; no data moves
@@ -115,8 +115,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - put / delete → the shard's leader appends it to its Raft log and sends it to both followers; committed once 2 of 3 have it on disk (fsync, batched), then applied and acked. A delete is a tombstone write
 - get → the leader answers from its own data while it holds a leader lease: 0.9 s from when its last acked heartbeat was sent, on a monotonic clock, shorter than the ≥1 s election timeout minus clock drift. A read costs no extra round trip and is never stale
-- version = the write's Raft log index; a conditional put checks the leader's latest log entry for the key, pending ones included; split children start at the parent's index, so versions never go back. Retry after a lost ack: a plain put is safe to repeat; a retried conditional put that sees a version mismatch returns 'outcome unknown' (its first try may have applied), and the client re-gets the key to decide; equal values can't prove the write was ours
-- The Metadata service spreads leaders evenly (each node leads \~1/3 of its shards). One hot key can't be split: its shard's leader moves to a lightly loaded node; past one leader's capacity the application caches it. Nodes coalesce Raft heartbeats per node pair, and all shards on a node share one batched WAL fsync
+- version = the write's Raft log index; a conditional put checks the leader's latest log entry for the key, pending ones included; split children start at the parent's index, so versions never go back. Retry after a lost ack: a plain put repeated after a lost ack can overwrite a write made in between; a client that cares sends a request id, written in the shard's Raft log with the put and kept a few minutes, so a new leader knows it too, or uses if_version; a retried conditional put that sees a version mismatch returns 'outcome unknown' (its first try may have applied), and the client re-gets the key to decide; equal values can't prove the write was ours
+- The Metadata service spreads leaders evenly (each node leads \~1/3 of its shards). One hot key can't be split: its shard's leader moves to a lightly loaded node (before handing off, the old leader stops serving lease reads, so it can't return a stale value while the new one commits); past one leader's capacity the application caches it. Nodes coalesce Raft heartbeats per node pair, and all shards on a node share one batched WAL fsync
 
 **Size:** write ≈ cross-AZ round trip \~1 ms + fsync \~1 ms ≈ 2 ms (\~5 ms p99 with batching); \~1M ops/s / 100 nodes ≈ 10k client ops/s led per node; 200k writes/s × 3 / 100 ≈ 6k writes/s applied per node
 

@@ -36,7 +36,7 @@ Below the line: self-hosted runners, concurrency groups, the YAML language itsel
 - Code host → event log: push and pull_request events (event_id, repo, ref, sha, from_fork)
 - GET /runs/{run_id} → jobs and their states · POST /runs/{run_id}:cancel · POST /runs/{run_id}:rerun (reruns the jobs that didn't succeed)
 - GET /jobs/{job_id}/logs?follow=true → server-sent events, resumable from a sequence number
-- Host agent (internal): to the dispatcher, ask for work and renew {held jobs}; to the job service with the job token, POST /job/secrets, POST /job/logs {step, seq, lines}, POST /job/files {kind: artifact | cache, key} → signed URL; to the trigger service, done {job_id, attempt, result}
+- Host agent (internal): to the dispatcher, ask for work, start {job_id, attempt} → ok or stale, and renew {held jobs}; to the job service with the job token, POST /job/secrets, POST /job/logs {step, seq, lines}, POST /job/files {kind: artifact | cache, key} → signed URL; to the trigger service, done {job_id, attempt, result}
 
 Below the line: GET /repos/{repo}/runs?ref= (list runs)
 
@@ -44,6 +44,7 @@ Below the line: GET /repos/{repo}/runs?ref= (list runs)
 
 - **tenant**: tenant_id, plan, concurrency quota per runner pool
 - **event** (Postgres): event_id PK (from the code host), repo_id, kind, ref, sha, from_fork, state (new / planned)
+- **outbox** (Postgres, DD1): run_id, run attempt, status, posted_at
 - **run** (Postgres): run_id, repo_id, event_id, workflow_path, sha, state (running / completed), conclusion, attempt (a rerun adds 1 and, in one transaction, resets each job that didn't succeed, recounting needs_remaining); unique (repo_id, event_id, workflow_path)
 - **job** (Postgres): job_id, run_id, tenant_id, pool (e.g. linux-2cpu), needs, needs_remaining, state (blocked / queued / assigned / running / succeeded / failed / skipped / cancelled), attempt (fencing token), host_id
 
@@ -118,7 +119,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Quota and fair share:** each plan has a hard concurrency quota per pool (free 20 jobs, paid 500). When an agent asks for work, the dispatcher picks the below-quota tenant with queued jobs and the lowest running ÷ quota (weight = quota) and assigns its oldest job with a conditional update (queued → assigned, attempt + 1, host_id). A tenant at quota waits in its own queue
 - **Dispatcher:** leader per pool by a Postgres lease; queues and counts live in memory, fed by job changes from Postgres and rebuilt from queued, assigned and running rows on takeover; pools by runner size (2, 8, 32 vCPU)
-- **Host leases:** a host row is (host_id, pool, lease_until); agents renew a 120 s lease every 10 s through the dispatcher. Before step 1 the agent moves its job assigned → running with the same attempt and starts only on success; the sweeper re-queues only rows still assigned, so exactly one wins. An agent that can't renew for 90 s kills its VMs, so a cut-off host stops before anything is re-queued
+- **Host leases:** a host row is (host_id, pool, lease_until); agents renew a 120 s lease every 10 s through the dispatcher. Before step 1 the agent calls start {job_id, attempt} on the dispatcher, which moves the job assigned → running only if the attempt still matches; it starts only on ok; the sweeper re-queues only rows still assigned, so exactly one wins. An agent that can't renew for 90 s kills its VMs, so a cut-off host stops before anything is re-queued
 - **Autoscaling:** every 30 s, desired hosts = ceiling((running + queued jobs runnable under quota) × 1.1 ÷ 40), floor \~1,050 (the daily average); add at once (\~3 min boot), drain slowly. Over-quota jobs don't count, so one backlog can't grow the fleet
 
 **Size:** host = 40 slots × 2 vCPU / 8 GB = 80 vCPU / 320 GB (assumed). Peak 126k ÷ 40 ≈ 3,150 hosts, +10% ≈ 3,500; average 42k ÷ 40 ≈ 1,050. Assuming \~4 h from average to peak: (126k − 42k) ÷ 240 min ≈ 350 VMs/min net growth, so one boot needs \~1,050 VMs ≈ 27 hosts, far under the 10% headroom (\~315). Assumed hourly-billed cloud bare metal, so the swing is rented. renewals 3,500 ÷ 10 s = 350/s

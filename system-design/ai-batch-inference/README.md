@@ -157,7 +157,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Output: the finalizer streams the request rows, reads each line from its chunk, and writes results.jsonl and errors.jsonl by S3 multipart upload (seconds for 50k); partial results are built the same way on GET of a provisional file id, from the rows that have succeeded so far
 - Completion: after a shard closes (done, cancelled or expired), the worker queries its batch's shards (same partition key batch_id) via the (batch_id, status) LSI, strongly consistent; if no shard is open or leased, it moves the batch to finalizing with a conditional write, so the finalizer runs once. A sweep every \~5 min covers crashes: it re-checks in_progress batches, starts expiry for those past their deadline, and re-runs the step for any batch stuck in finalizing or cancelling for over 10 min. Running it twice is safe: the same rows give the same output files, and the final status write is conditional
 - Cancel and expiry: bump each shard's epoch (late commits fail), close the shards, mark pending rows cancelled or expired (uncharged), then finalize as usual
-- Retention: files, chunks and request rows 30 days; succeeded rows' tokens billed rolled up per batch at finalize and exported for finance
+- Retention: files, chunks and request rows 30 days; succeeded rows' tokens billed rolled up per batch at finalize and exported for finance as an upsert keyed by batch_id, so a re-run sends the same record
 
 **When things fail:** the finalizer dies → the sweep finds the batch still in finalizing and rebuilds the files from the chunks; nothing is recomputed
 

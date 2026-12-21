@@ -166,9 +166,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - requested → matching → accepted → arrived → in_trip → completed (or canceled / no_driver); each step is UPDATE … WHERE status = <expected>, plus a ride_event row in the same transaction; completed or canceled also sets the driver's current_ride_id = NULL in that transaction, and Ride service has Location service mark drv:{id} free and clear rider_id (retried until acked; a reconnect also reloads it from Ride DB, DD1), so the next GPS update re-adds the driver to their cell (DD1)
 - Phones send each step with a client_event_id; a retry returns the current state; an offline app queues and replays steps
-- The rider pays the quoted price; the end-trip GPS trace (\~300 points) re-prices only on a big route change
+- The rider pays the quoted price
 - Request once: POST /rides inserts the ride ON CONFLICT (city, rider_id, idempotency_key) DO NOTHING; a retry gets the existing ride back, so it never starts a second match. The card hold uses ride_id as its key, so it is placed once
-- At request, Payments places a card hold for the quoted price (from the signed token). completed and a payment outbox row commit together; a loop in Ride service sends the charge with idempotency key ride_id until Payments confirms
+- At request, Payments places a card hold for the quoted price (from the signed token). completed and a payment outbox row commit together; a loop in Ride service sends the charge with idempotency key ride_id until Payments confirms. A ride that ends as no_driver or canceled writes a release row instead, so the hold doesn't sit on the rider's card for days
 - Shard by city (city in ride_id, so GET /rides/{id} finds it); a driver row moves to the new city only when free (current_ride_id IS NULL), so trip steps never commit across shards; one sync standby each
 
 **Size:** \~6k step (1k rides/s peak × \~6 steps) + \~3k offer + \~3k lease writes ≈ 12k writes/s peak; \~2 KB/ride → \~40 GB/day; monthly partitions, old ones archived

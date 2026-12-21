@@ -43,7 +43,7 @@ Below the line: the helpdesk UI human agents use, outbound campaigns, languages 
 - **doc_version** (Postgres): (tenant_id, doc_id, version), content hash, audience, effective_from / effective_to, status (indexing / live / superseded); its chunks (heading path, text, embedding) live in the search index
 - **tool**, **policy** (Postgres): per-tenant catalog and declarative limits (refund cap, days since charge, refunds per customer per 90 days)
 - **reindex_job** (Postgres, DD1): (tenant_id, doc_id, version), status (queued / claimed / done / failed), attempts, claimed_at; index workers claim rows with SKIP LOCKED
-- **action** (Postgres): (conversation_id, action_id), tool, args hash, idempotency key, status (proposed / denied / awaiting_approval / confirmed / executing / succeeded / failed / unknown), result
+- **action** (Postgres): (conversation_id, action_id), tool, args hash, idempotency key, status (proposed / denied / handed_off / confirmed / executing / succeeded / failed / unknown), result
 
 ## Part 2 · Design, step by step
 
@@ -107,7 +107,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** tool calls go through action checks, plain code in the agent worker. Reads run directly; a write becomes an action row that code checks, the customer confirms, and the worker runs once
 
 - **Identity bound in code:** customer_id comes from the signed session token or voice verification, never the model; it is injected into every call, and code checks an order_id or charge_id belongs to that customer, so the model can't be talked into reading a stranger's account
-- **Policy in code:** the tenant's declarative rules (refund ≤ $50 per charge, charge within 30 days, ≤ 1 refund per 90 days) run against the charge record the code reads, not amounts the model passes. Over a limit → action status denied with a reason, or awaiting_approval and a handoff for a human to approve
+- **Policy in code:** the tenant's declarative rules (refund ≤ $50 per charge, charge within 30 days, ≤ 1 refund per 90 days) run against the charge record the code reads, not amounts the model passes. Over a limit → action status denied with a reason, or a handoff: the human does the over-limit action in the tenant's own tools, and the helpdesk's resolved webhook closes our action row as handed_off
 - **Confirm under a lock:** the customer confirms the exact args ("I'll refund $23.99 to the Visa ending 4242, OK?"); a changed amount is a new proposal. On the yes, code rechecks the policy in a Postgres transaction holding a per-(tenant, customer) advisory lock and counting that customer's executing, unknown and succeeded actions, so two parallel chats can't both take the one refund
 - **Run once:** the idempotency key is hash(conversation_id, action_id); for an API without keys, a retry first reads status; still unclear → status unknown and a handoff, never a blind retry. After a worker crash, an action left executing is retried with its key or settled by the status read. A two-step request ("cancel and refund") runs in order and is never rolled back automatically; the customer hears exactly what happened
 
@@ -152,7 +152,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** every stage streams into the next; the channel gateway takes SIP or WebRTC and does VAD, barge-in and fillers; ASR and TTS run on GPU pools; the account is prefetched once the caller is verified
 
-- **Latency budget (p50):** end of turn 300 ms, final ASR 100 ms, agent first token 300 ms (tenant prompt cached), TTS first audio 150 ms ≈ 850 ms
+- **Latency budget (p50):** end of turn 300 ms, final ASR 100 ms, agent first token 300 ms (tenant prompt cached), TTS first audio 150 ms ≈ 850 ms. That is the common turn, one LLM call from the prefetched account; a turn that must search or call a tool plays a short filler first, so first audio stays under 1.5 s at p95
 - **Prefetch and fillers:** once the caller is verified (caller ID plus a PIN or SMS code), the account summary is read and kept for the call (re-read after any write), so most turns need no tool. A tool expected to take > 600 ms gets a fixed per-tenant filler ("One moment while I check that"), never generated and never a result; at 8 s the agent offers a callback or transfer
 - **Barge-in:** speech during playback stops audio within 200 ms and cancels the LLM stream; only the words actually spoken are saved. A confirmed action is not cancelled. A spoken yes needs ASR confidence > 0.8 or a keypress; after 2 misheard turns, the call transfers over SIP with the handoff case
 

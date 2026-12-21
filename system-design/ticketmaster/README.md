@@ -52,7 +52,7 @@ Auth: user session; hold and confirm need a logged-in user (and, for hot events,
 - **event**: event_id PK, venue_id FK, performer_ids, name, category, start_time, on_sale_at, price_tiers, status, updated_at
 - **venue**: venue_id PK, name, city, geo, seat map (sections, rows, seats)
 - **ticket**: (event_id, seat_id) PK, section, price_tier, status (available / held / sold), booking_id, hold_expires_at
-- **booking**: booking_id PK, event_id, user_id FK, seat_ids, total, status (held / paying / confirmed / failed / expired), expires_at, idempotency_key (UNIQUE per user_id), payment_id, admitted (true if held with an admission token, DD4)
+- **booking**: booking_id PK, event_id, user_id FK, seat_ids, total, status (held / paying / confirmed / failed / expired), expires_at, idempotency_key (UNIQUE per user_id), payment_token (saved at confirm, so the reconciler can resend the charge), payment_id, admitted (true if held with an admission token, DD4)
 
 **Used by the deep dives**
 
@@ -100,7 +100,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Hold, retry first: look up (user_id, idempotency_key); found → return that booking (422 if the request differs), so a retry never finds its own seats "taken". Two copies at once → the loser fails to get the seats or hits the unique key, looks again and returns the winner's booking
 - Hold: one transaction runs SELECT ... FOR UPDATE SKIP LOCKED on the asked seats that are still free (`available`, or a hold past hold_expires_at), INSERTs the booking (held, expires_at = now + 15 min) and UPDATEs those rows to `held`. Fewer rows than asked → roll back; for best available, try the next block of adjacent seats. Locked rows are skipped, not waited on, so buyers of one section never queue behind each other
 - Best available picks one block at random among the top few, which spreads contention. Transactions stay tiny (one SELECT, one INSERT, one UPDATE); the payment call is outside any transaction
-- Confirm: already `confirmed` → return it. Else one conditional update moves the booking `held` → `paying` WHERE expires_at > now (only one confirm wins) and extends its tickets' holds past the payment timeout so they can't expire mid-payment. Then one charge, with booking_id as the idempotency key
+- Confirm: already `confirmed` → return it. Else one conditional update moves the booking `held` → `paying` and saves the payment_token WHERE expires_at > now (only one confirm wins) and extends its tickets' holds past the payment timeout so they can't expire mid-payment. Then one charge, with booking_id as the idempotency key
 - Charge succeeds → one transaction: booking `paying` → `confirmed` and tickets → `sold` WHERE held by this booking (N rows, else roll back). A booking already `confirmed` (a racing retry) is returned as is; if fewer than N rows match because the holds lapsed, the booking goes `failed` and the charge is refunded with key booking_id:refund. Declined → booking `failed` and the tickets it still holds `available` in one transaction
 - Reconciler (\~1 min, a loop in the Booking service): a booking still `paying` after \~5 min gets the same charge resent with the same key; the provider returns the first result or charges once, and the same transactions follow. "My bookings" is an index on booking.user_id
 
@@ -128,11 +128,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - A cron in the Event service, every \~1 min, re-indexes every event with updated_at at or after the start of its last successful sweep, minus a minute so a write still committing then isn't skipped (a watermark row in Postgres, advanced only when a sweep succeeds), so a failed or crashed index write is fixed within \~1 min and after any outage it catches up from where it stopped. A venue or performer change bumps updated_at on its events so they're re-indexed too
 - Seat availability isn't indexed (changes every second); from DD3 search adds "few left / sold out" badges from Redis
 
+**Size:** 100k live events × \~2 KB ≈ 200 MB, one shard; 100M daily users × \~1 search ≈ 1.2k/s, \~10k/s at peak, a few replicas; each one-minute sweep touches only the events that changed
+
 **When things fail:** an index write fails → the cron fixes it within \~1 min. Elasticsearch down → fall back to a rate-limited city + date filter on the Postgres standby (readable as a hot standby), without relevance; the watermark stops advancing, so when Elasticsearch returns the cron catches up on everything changed meanwhile
 
 **Trade-off:** I chose writing after commit plus a re-index cron because events change rarely, there's one writer, and it needs no Kafka or Debezium to run. CDC (Debezium → Kafka → indexer) also works and is better when several services write event data or many indexes consume changes; I'd switch then.
 
-**In the interview:** "For search I add Elasticsearch, one document per event with name, performers, venue, geo point, date and price range. Queries use BM25 with fuzzy matching for typos, filters for date and category, and geo distance sorting for near me. The Event service writes the document right after each commit, and a cron re-indexes everything changed since its last successful sweep, once a minute, so a failed index write heals within about a minute and catches up after any outage. A venue or performer change bumps updated_at on its events, so they're re-indexed too. I chose this over CDC with Debezium and Kafka because events change rarely and there's one writer; I'd switch when several services write event data or many indexes consume changes. If Elasticsearch is down, I fall back to a rate-limited city and date filter on the hot standby. Here I'd do the math: about 100k live events is a small index, and since events change rarely, each one minute sweep touches only the few events that changed."
+**In the interview:** "For search I add Elasticsearch, one document per event with name, performers, venue, geo point, date and price range. Queries use BM25 with fuzzy matching for typos, filters for date and category, and geo distance sorting for near me. The Event service writes the document right after each commit, and a cron re-indexes everything changed since its last successful sweep, once a minute, so a failed index write heals within about a minute and catches up after any outage. A venue or performer change bumps updated_at on its events, so they're re-indexed too. I chose this over CDC with Debezium and Kafka because events change rarely and there's one writer; I'd switch when several services write event data or many indexes consume changes. If Elasticsearch is down, I fall back to a rate-limited city and date filter on the hot standby. Here I'd do the math: 100k live events at about 2 KB is 200 MB, one shard, and 100M users at one search a day is about 1.2k a second, 10k at peak, so a few replicas carry it."
 
 ### Step 3 · DD3 Fast event pages: CDN, seat states in Redis
 
@@ -149,6 +151,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Release: a failed booking frees its tickets in the same write; a sweeper (\~10 s) expires bookings still `held` past expires_at and frees only the tickets each still holds. A per-event check against the DB every few minutes repairs bits a crash left wrong
 - A hot event's seat map is pushed to the CDN as a snapshot every \~1 s
 - The map can be seconds stale; every hold (DD1) is checked against the DB, so it can't cause a double sale
+
+**Size:** collapsed misses ≈ one DB read per event per minute; 50k seats × 2 bits ≈ 12 KB per map, pushed to the CDN about once a second for a hot event
 
 **When things fail:** Redis lost → rebuild the event's seat states from Postgres (one query); show "checking availability" meanwhile. CDN stale → price and availability are re-checked at hold
 

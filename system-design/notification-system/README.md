@@ -45,10 +45,10 @@ Auth: mTLS between services; each sending service has a quota
 
 **Core**
 
-- **notification** (Notification DB, Cassandra): (notification_id, channel) PK, user_id, sender, category, template_id + params, status (missing = queued / sent / failed / suppressed / cancelled), attempts, send_at, expires_at; TTL 30 days; only workers write status and attempts, except accept-time suppressed
+- **notification** (Notification DB, Cassandra): (notification_id, channel) PK, user_id, sender, category, template_id + params, status (missing = queued / sent / failed / suppressed / cancelled), attempts, send_at, expires_at; TTL 30 days; only workers write status and attempts, except accept-time suppressed, written only if the row has no status yet, so a retry can't overwrite sent
 - **preferences**: user_id PK, (category, channel) → on / off, timezone, quiet hours
 - **device**: (user_id, device_id) → platform, token, last_seen · **template**: (template_id, channel, locale) → body
-- **inbox** (in-app): (user_id, created_at) → notification_id, read
+- **inbox** (in-app): (user_id, created_at, notification_id) PK, read; created_at is set at accept time, so a redelivery rewrites the same row
 
 **Used by the deep dives**
 

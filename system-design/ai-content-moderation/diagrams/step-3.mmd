@@ -4,7 +4,6 @@ PS -- "check" --> SC[Sync checks: hash match, fast filters]
 SC -- "match" --> HB[(Hash banks: known bad + confirmed removals)]
 PS -- "items, blocks via outbox, views, reports, appeals" --> K[Content events: Kafka]
 K -- "score" --> CE[Classifier ensemble: + re-scans, reach re-checks, shadow models]
-CE -- "re-scan: new hashes" --> HB
 CE -- "scores" --> DE[Decision engine: + reports, appeals, log before acting]
 K -- "reports, appeals topic, no classifiers" --> DE
 DE -- "actions, visibility, scores" --> K

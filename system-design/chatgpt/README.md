@@ -173,7 +173,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - A scheduler instance dies → they are stateless, so another reads the worker records from Redis and carries on; two acting on the same worker are harmless (only one epoch LWT wins). Redis loses the records → the next heartbeats refill them within \~5 s
 - Worker paused, not dead → it comes back with an old epoch; its buffer writes and its commit are rejected, so it stops
-- Redis loses queued entries → the stream gets no tokens; if it sends nothing for \~15 s, the client re-POSTs with the same client_message_id, which finds the generation `queued` and queues it again
+- Redis loses queued entries → the stream gets no tokens; if it sends nothing for \~15 s, the client re-POSTs with the same client_message_id, which finds the generation `queued` and queues it again. If the client is gone too (a reload, another device), Chat service queues it again when it serves that chat's history and finds a reply still `queued` after 15 s; the start LWT makes a double entry safe
 - Commit fails midway → it is retried until it succeeds (the LWT, then the copy); a repeat is harmless
 
 **Trade-off:** I chose LWT in the Conversation DB over a separate lease store like DynamoDB, because with one store dedupe, state and epochs never disagree and a failure needs no cross-store compensation. A dedicated store is better if LWT load slows the send path; then I'd move only the generation rows there.

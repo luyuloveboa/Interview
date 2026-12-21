@@ -35,7 +35,7 @@ Out of scope: marketplace sellers, reviews, recommendations. E-books come as a f
 - PUT /cart/items {isbn, qty} · GET /cart
 - POST /checkout {idempotency_key} → {order_id, total, payment intent}, or sold out, or 409 "previous payment in progress"; a retry with the same key returns the same order
 - GET /orders/{id} → status
-- POST /webhooks/payment (from the provider) → payment succeeded, failed or refunded
+- POST /webhooks/payment (from the provider; we verify its signature, so a forged call is rejected) → payment succeeded, failed or refunded
 
 **Below the line**
 
@@ -176,4 +176,4 @@ UPDATE inventory SET reserved = reserved + :qty
 
 **When things fail:** checkout slow during a release → browse keeps working on its own instances; an old event arrives last → the version check ignores it; a stale price or badge → corrected at checkout, which re-reads Postgres
 
-**In the interview:** "Here I'd do the math first: 50M visitors times 30 requests is 1.5 billion a day, about 50k a second at peak, against 300 checkouts a second at a release, so browse is 170 times buy. So images and static pages come from the CDN, product data and a coarse badge (in stock, only a few left under 5, out of stock) from a 5-minute cache, and search from an index that the outbox relay writes within seconds. They may be stale; checkout re-reads price and stock from Postgres, so a changed price is confirmed again and a gone copy fails the conditional update. I chose this over reading Postgres on every page because browse is over 100 times the traffic; I'd switch if stale badges caused real complaints. Checkout runs on its own API instances, so a release that slows checkout doesn't slow browse. Index writes can land out of order, so each carries the row's version and the index ignores older ones."
+**In the interview:** "Browse is far more traffic than buy, so images and static pages come from the CDN, product data and a coarse badge (in stock, only a few left under 5, out of stock) from a 5-minute cache, and search from an index that the outbox relay writes within seconds. They may be stale; checkout re-reads price and stock from Postgres, so a changed price is confirmed again and a gone copy fails the conditional update. I chose this over reading Postgres on every page because browse is over 100 times the traffic; I'd switch if stale badges caused real complaints. Checkout runs on its own API instances, so a release that slows checkout doesn't slow browse. Index writes can land out of order, so each carries the row's version and the index ignores older ones. Here I'd do the math: 50M visitors times 30 requests is 1.5 billion a day, about 50k a second at peak, against 300 checkouts a second at a release, so browse is 170 times buy."

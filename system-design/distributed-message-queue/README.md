@@ -117,7 +117,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Each partition has 3 replicas in 3 zones: one leader takes all reads and writes; followers fetch from it like consumers
 - ISR (in-sync replicas) = replicas within \~10 s of the leader's end. High-watermark = the highest offset every ISR member has; consumers only read up to it
-- acks=all with min.insync.replicas=2: the leader acks once every ISR member has the batch, and refuses writes if the ISR drops below 2
+- acks=all with min.insync.replicas=2: the leader acks once every ISR member has the batch, and refuses writes if the ISR drops below 2. The controller owns the ISR: a leader can only propose dropping a follower, and acks with the smaller set only after the controller commits it, so a new leader is never one that missed an acked write
 - Controller: 3 nodes run Raft over a metadata log (topics, replicas, leader, ISR, leader epoch; consumer offsets until DD3); brokers heartbeat and fetch its changes
 - Leader lost → the controller picks a new leader from the ISR and bumps the leader epoch; replicas truncate to the new leader's log at that epoch. If every ISR replica is lost, the partition waits offline (no unclean election)
 
@@ -165,7 +165,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** brokers check producer sequence numbers; retention and compaction work on whole segments
 
 - Idempotent producer: it gets a producer_id and epoch from a broker; every batch carries (producer_id, epoch, partition, base_seq)
-- The leader keeps the last 5 sequences per producer and partition (≤ 5 batches in flight): a repeat is acked again without appending; a gap is rejected, so retries never reorder
+- The leader keeps the last 5 sequences per producer and partition (≤ 5 batches in flight): a repeat isn't appended; it is acked with the original's offset, but only once the original is on every ISR member; a gap is rejected, so retries never reorder
 - That state is rebuilt from the batch headers in the log, so a new leader dedups too. Exactly-once across partitions needs transactions: only if asked
 - Retention: segments roll at 1 GB or 1 h, whichever comes first; a segment is deleted (unlink, cheap) once its newest message is > 7 days old; the size cap is only a safety valve, set above 7 days of data (\~90 TB/broker of 192 TB). Hitting it pages on-call
 - Compaction (keyed topics): a background cleaner rewrites old segments keeping the latest value per key; offsets are kept; a null value deletes the key after \~1 day

@@ -1,7 +1,7 @@
 flowchart LR
 CL[Clients: SDK, apps] -- "runs, events, approvals" --> API[Run API: create, approve, SSE by seq]
 API -- "wake-up" --> Q[Run queue: SQS fair queue, group = tenant]
-API -- "append inbox, read by seq" --> RS[(Run store: event log, inbox, tool calls, approvals)]
+API -- "append inbox, read by seq" --> RS[(Run store: event log, inbox, tool registry)]
 Q -- "lease" --> W[Agent workers: tool client, release lease while waiting]
 W -- "events, conditional on epoch" --> RS
 W -- "XADD committed events" --> RD[Redis, existing: per-run streams]

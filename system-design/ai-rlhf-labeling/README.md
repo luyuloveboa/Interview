@@ -57,7 +57,7 @@ Auth: SSO for researchers and employees; vendor labelers via their own IdP, scop
 
 **Used by the deep dives**
 
-- **assignment** (DD1): (labeler_id, item_id) UNIQUE → task_id, lease_until, status
+- **assignment** (DD1): (labeler_id, item_id) UNIQUE → task_id, lease_until, status, display order (set at claim; a re-returned lease reuses it, and submit copies it into the label)
 - **dataset version** (DD3): name, v, parent, manifest path in S3, content hash, filter policy
 - **exposure** (DD4): (labeler_id, day) → sensitive tasks seen, per category
 
@@ -172,7 +172,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Tagging: a safety classifier (on the existing Model endpoints) scores every prompt and response by category and severity; the task stores the highest. Illegal material never becomes a task; it is removed and reported
 - Claim filter: severity ≤ the labeler's clearance and the category is one they opted into (trained, signed, can opt out any time)
-- Exposure caps: the exposure row (labeler, day) limits sensitive tasks per day and forces a break after a run of them; a "skip: distressing" never lowers trust (DD2)
+- Exposure caps: the exposure row (labeler, day) limits sensitive tasks per day and forces a break after a run of them; a "skip: distressing" never lowers trust (DD2). The claim transaction itself increments it, only if count < cap. The row also keeps run_count and last_sensitive_at: after N sensitive tasks in a row, the next claims get only ordinary tasks until the break is over
 - UI: sensitive text and images are blurred until clicked; counselling one click away
 - Access: a task is visible only with a live lease, no bulk view or download, watermarked; user-derived prompts are PII-scrubbed first; vendor and region limits are claim filters; every view is audit-logged
 
