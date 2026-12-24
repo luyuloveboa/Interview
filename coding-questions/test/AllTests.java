@@ -64,6 +64,13 @@ public class AllTests {
         SUITES.put("Deployment window", deploywindow.DeployWindowSuite::run);
         SUITES.put("Payout reserve", payoutreserve.PayoutReserveSuite::run);
         SUITES.put("Partner routing", partnerrouting.PartnerRoutingSuite::run);
+        SUITES.put("Delivery cost", deliverycost.DeliveryCostSuite::run);
+        SUITES.put("Function retryer", retryer.RetryerSuite::run);
+        SUITES.put("Source tagging", sourcetag.SourceTagSuite::run);
+        SUITES.put("Linked merchant", linkedmerchant.LinkedMerchantSuite::run);
+        SUITES.put("Month calendar", monthcalendar.MonthCalendarSuite::run);
+        SUITES.put("KYC verify", kycverify.KycVerifySuite::run);
+        SUITES.put("Poker hands", pokerhands.PokerHandsTest::run);
         SUITES.put("Biased coin", biasedcoin.BiasedCoinTest::run);
     }
 

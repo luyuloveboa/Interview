@@ -1,0 +1,80 @@
+package pokerhands.base;
+
+import java.util.*;
+
+/**
+ * OpenAI technical screen: return the indices of every five-card poker hand that no other hand beats.
+ *
+ * A card is a rank from "23456789TJQKA" followed by a suit from "SHDC". Suits never break ties.
+ * Each hand is reduced to one int score, so comparing two hands is comparing two ints:
+ *   bits 20..23 = category (0 high card .. 8 straight flush), then five 4-bit tie-break ranks.
+ */
+public final class PokerHands {
+    static final String RANKS = "23456789TJQKA";                   // index + 2 = rank value (2..14)
+    static final String SUITS = "SHDC";
+
+    public static final int HIGH_CARD = 0, ONE_PAIR = 1, TWO_PAIR = 2, THREE_OF_A_KIND = 3, STRAIGHT = 4,
+            FLUSH = 5, FULL_HOUSE = 6, FOUR_OF_A_KIND = 7, STRAIGHT_FLUSH = 8;
+
+    private PokerHands() {}
+
+    /** Zero-based indices of every hand that no other hand beats, ascending. */
+    public static List<Integer> strongestHands(List<List<String>> hands) {
+        if (hands == null || hands.isEmpty()) throw new IllegalArgumentException("need at least one hand");
+        int[] scores = new int[hands.size()];
+        int best = Integer.MIN_VALUE;
+        for (int i = 0; i < hands.size(); i++) {
+            scores[i] = score(hands.get(i));
+            best = Math.max(best, scores[i]);
+        }
+        List<Integer> out = new ArrayList<>();
+        for (int i = 0; i < scores.length; i++) if (scores[i] == best) out.add(i);
+        return out;
+    }
+
+    /** Higher score = stronger hand; equal scores tie. */
+    public static int score(List<String> hand) {
+        if (hand == null || hand.size() != 5) throw new IllegalArgumentException("a hand has exactly 5 cards: " + hand);
+        int[] count = new int[15];                                  // count[rank], rank 2..14
+        Set<String> seen = new HashSet<>();
+        char suit = 0;
+        boolean flush = true;
+        for (String c : hand) {
+            if (c == null || c.length() != 2 || RANKS.indexOf(c.charAt(0)) < 0 || SUITS.indexOf(c.charAt(1)) < 0)
+                throw new IllegalArgumentException("bad card: " + c);
+            if (!seen.add(c)) throw new IllegalArgumentException("duplicate card in one hand: " + c);
+            count[RANKS.indexOf(c.charAt(0)) + 2]++;
+            if (suit == 0) suit = c.charAt(1);
+            else if (c.charAt(1) != suit) flush = false;
+        }
+        // Ranks ordered by (count desc, rank desc): e.g. full house K K K 7 7 -> [K, 7]. This one order is
+        // exactly the tie-break order every category needs (the four, the three, the pairs, then kickers).
+        List<Integer> groups = new ArrayList<>();
+        for (int r = 14; r >= 2; r--) if (count[r] > 0) groups.add(r);
+        groups.sort((a, b) -> count[b] != count[a] ? count[b] - count[a] : b - a);   // stable, ranks already desc
+
+        int straightHigh = 0;
+        if (groups.size() == 5) {
+            if (groups.get(0) - groups.get(4) == 4) straightHigh = groups.get(0);
+            else if (groups.equals(List.of(14, 5, 4, 3, 2))) straightHigh = 5;    // A2345: the ace plays low
+        }
+
+        int category;
+        List<Integer> keys = groups;
+        if (straightHigh > 0) {
+            category = flush ? STRAIGHT_FLUSH : STRAIGHT;
+            keys = List.of(straightHigh);                           // only the high card matters
+        } else if (flush) category = FLUSH;
+        else {
+            int top = count[groups.get(0)];
+            int second = groups.size() > 1 ? count[groups.get(1)] : 0;
+            if (top == 4) category = FOUR_OF_A_KIND;
+            else if (top == 3) category = second == 2 ? FULL_HOUSE : THREE_OF_A_KIND;
+            else if (top == 2) category = second == 2 ? TWO_PAIR : ONE_PAIR;
+            else category = HIGH_CARD;
+        }
+        int s = category;
+        for (int i = 0; i < 5; i++) s = (s << 4) | (i < keys.size() ? keys.get(i) : 0);
+        return s;
+    }
+}

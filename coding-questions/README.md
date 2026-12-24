@@ -1,6 +1,6 @@
 # coding-questions
 
-五十二道面试题（大多带 follow-up），Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
+五十九道面试题（大多带 follow-up），Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
 新增 / 改动的代码用注释标出来：`// [FU2 NEW]`、`// [FU2 CHANGED]`。
 对比相邻两个版本，就能看到这一步到底改了什么。
 
@@ -56,6 +56,13 @@
 | Deployment Window Scheduler（允许部署时段减冻结期：基础、时区和前 k 个、冻结期增删与查询，base + FU1–FU2）<br>`Stripe` | `src/deploywindow/{base,fu1}/DeploymentWindows.java`、`fu2/DeploymentScheduler.java` | [problems/deployment-window.md](problems/deployment-window.md) |
 | Merchant Payout Reserve Calculator（商户放款预留金：费率加上限、按资金来源分别封顶、政策生效时间和总上限，base + FU1–FU2）<br>`Stripe` | `src/payoutreserve/{base,fu1,fu2}/PayoutReserve.java` | [problems/payout-reserve.md](problems/payout-reserve.md) |
 | Payment Partner Routing（按国家币种轮询选合作银行：跳过不可用银行、平滑加权按百分比分流、被拒后重试和并发，base + FU1–FU2）<br>`Stripe` | `src/partnerrouting/{base,fu1,fu2}/PartnerRouter.java` | [problems/partner-routing.md](problems/partner-routing.md) |
+| Delivery Cost System（司机按时薪计费：O(1) 总成本、按时间结算和待付金额、24 小时内同时在送的最多司机数，base + FU1–FU2）<br>`Rippling` | `src/deliverycost/{base,fu1,fu2}/DeliveryCost.java` | [problems/delivery-cost.md](problems/delivery-cost.md) |
+| Function Retryer（函数重试器：固定间隔、指数退避加上限和抖动、只重试可恢复的错误、总时限、异步可取消、共享重试预算，base + FU1–FU2）<br>`Harvey` | `src/retryer/{base,fu1,fu2}/Retryer.java` | [problems/function-retryer.md](problems/function-retryer.md) |
+| Source Tagging（按来源给段落打 XML 标签：重叠合并、多来源交叉切段、多阶段嵌套不冲突，base + FU1–FU2）<br>`Harvey` | `src/sourcetag/{base,fu1,fu2}/SourceTagger.java` | [problems/source-tagging.md](problems/source-tagging.md) |
+| Linked Merchant Matching（关联商户：任一字段相同、按字段分数加权超过阈值、两跳和传递关联，base + FU1–FU2）<br>`Stripe` | `src/linkedmerchant/{base,fu1}/LinkedMerchants.java`、`fu2/MerchantLinks.java` | [problems/linked-merchant.md](problems/linked-merchant.md) |
+| Monthly Calendar Without Date Libraries（不用日期库：1900-01-01 是星期一算星期几、闰年、打印周日开头的月历，标题按 Python center 居中，base + FU1–FU2）<br>`Stripe` | `src/monthcalendar/base/DateMath.java`、`fu1/MonthCalendar.java`、`fu2/CalendarPrinter.java` | [problems/month-calendar.md](problems/month-calendar.md) |
+| KYC Business Verification（商户 KYC 校验：必填字段、描述符长度、通用描述符和违禁词整词匹配、公司名相似度，base + FU1–FU2）<br>`Stripe` | `src/kycverify/{base,fu1,fu2}/KycVerifier.java` | [problems/kyc-verify.md](problems/kyc-verify.md) |
+| Strongest Five-Card Poker Hands（五张牌扑克找最强手牌：九种牌型和比大小、每手牌的名次、德州扑克 7 选 5，base + FU1–FU2）<br>`OpenAI` | `src/pokerhands/{base,fu1,fu2}/PokerHands.java` | [problems/poker-hands.md](problems/poker-hands.md) |
 | Connect Groups（均匀随机连通边集，Prüfer 序列） | `src/connectgroups/base/Solution.java` | [problems/connect-groups.md](problems/connect-groups.md) |
 | Biased Coin Random Number Generator（偏置硬币生成公平随机位，FU1 均匀 0..n-1，拒绝时复用剩余随机性） | `src/biasedcoin/{base,fu1}/Solution.java` | [problems/biased-coin.md](problems/biased-coin.md) |
 
@@ -120,6 +127,13 @@ coding-questions/
 │   ├── deploywindow/base … fu2/    (fu2 = DeploymentScheduler.java)
 │   ├── payoutreserve/base … fu2/
 │   ├── partnerrouting/base … fu2/
+│   ├── deliverycost/base … fu2/
+│   ├── retryer/base … fu2/
+│   ├── sourcetag/base … fu2/
+│   ├── linkedmerchant/base … fu2/  (fu2 = MerchantLinks.java)
+│   ├── monthcalendar/base … fu2/   (DateMath.java → MonthCalendar.java → CalendarPrinter.java)
+│   ├── kycverify/base … fu2/
+│   ├── pokerhands/base … fu2/
 │   ├── connectgroups/base/
 │   └── biasedcoin/base, fu1/
 ├── test/                    # 测试（只依赖 JDK，不需要 JUnit / Maven）
@@ -174,6 +188,13 @@ coding-questions/
 │   ├── deploywindow/DeployWindowSuite.java  (+ Brute.java、base/、fu1/、fu2/)
 │   ├── payoutreserve/PayoutReserveSuite.java  (+ base/、fu1/、fu2/)
 │   ├── partnerrouting/PartnerRoutingSuite.java  (+ base/、fu1/、fu2/)
+│   ├── deliverycost/DeliveryCostSuite.java  (+ base/、fu1/、fu2/)
+│   ├── retryer/RetryerSuite.java  (+ base/、fu1/、fu2/)
+│   ├── sourcetag/SourceTagSuite.java  (+ base/、fu1/、fu2/)
+│   ├── linkedmerchant/LinkedMerchantSuite.java  (+ base/、fu1/、fu2/)
+│   ├── monthcalendar/MonthCalendarSuite.java  (+ base/、fu1/、fu2/)
+│   ├── kycverify/KycVerifySuite.java  (+ base/、fu1/、fu2/)
+│   ├── pokerhands/PokerHandsTest.java
 │   ├── biasedcoin/BiasedCoinTest.java
 │   └── testutil/Check.java
 ├── problems/                # 题面、思路、题目里没说清楚的地方
@@ -220,7 +241,7 @@ coding-questions/
 全部通过时最后一行是：
 
 ```
-ALL PASSED (2770 checks)
+ALL PASSED (3215 checks)
 ```
 
 有失败的话会打印 `FAIL <名字>: got ..., expected ...`，退出码为 1。
