@@ -36,11 +36,11 @@ Out of scope: files, tools, memory, voice
 - GET /streams/{message_id} → the reply, streamed over SSE (Last-Event-ID resumes after a disconnect)
 - GET /conversations?cursor= → my chats, newest first
 - GET /conversations/{id}/messages → a chat's history, to resume it
-- GET /messages/{id}/stream_token → a fresh stream token if the old one expired (DD1)
+- GET /conversations/{id}/messages/{message_id}/stream_token → a fresh stream token if the old one expired (DD1)
 
 **Below the line**
 
-- POST /messages/{id}/cancel (stop) · regenerate = send with parent_id of an earlier message · DELETE /conversations/{id}
+- POST /conversations/{id}/messages/{message_id}/cancel (stop) · regenerate = send with parent_id of an earlier message · DELETE /conversations/{id}
 
 Auth: user JWT on every call; the stream uses its short-lived stream token
 
@@ -133,7 +133,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Reserve prompt tokens + max_tokens keyed by generation_id, so a retried send can't reserve twice. Settle once with the real count when the reply finishes; the same script sets a settled marker for that generation_id. A reservation has a 10 min TTL, so a crash gives the tokens back; a settle that finds it expired just deducts the real count. The count is also saved on the reply's message row
 - Queue by model + priority (paid > free), kept in Redis. Admit by cost, not request count: cost = prompt tokens + max_tokens, and a request goes only to a replica with enough free KV-cache memory (the real limit). The same conversation goes to the same replica to reuse its prompt cache; if that replica is busy or gone, take the least-loaded one
 - Overload: queue full → 429 + Retry-After, not an endless queue; free traffic falls back to the small model; long free generations can be preempted (KV cache dropped) when paid requests wait; scale out early on queue depth
-- Stop: POST /messages/{id}/cancel → the scheduler tells the worker to stop; a generation nobody has read for 5 min is stopped too. A stop (or a moderation cut) commits like a finish: final row with the text so far, the same commit LWT to `done` (DD3), usage settled with the real count
+- Stop: POST …/messages/{message_id}/cancel → the scheduler tells the worker to stop; a generation nobody has read for 5 min is stopped too. A stop (or a moderation cut) commits like a finish: final row with the text so far, the same commit LWT to `done` (DD3), usage settled with the real count
 
 **Why vLLM:** continuous batching and paged KV cache keep GPUs busy; Kubernetes manages the nodes. The scheduler starts from an open-source router (llm-d, KServe, Ray Serve) with our tier rules on top. It only places requests, so it isn't on the per-token path
 
@@ -157,7 +157,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Problem:** clients submit twice; GPU workers die or pause mid-reply. Neither may duplicate or lose a reply
 
-**Changed:** Chat service (idempotent send flow); GPU scheduler (worker heartbeats, epochs). All control state lives in Conversation DB and changes by LWT
+**Changed:** Chat service (idempotent send flow); GPU scheduler (worker heartbeats, epochs). Dedupe, generation state and epochs live in Conversation DB and change by LWT; worker heartbeats are in Redis
 
 - Send flow: (1) dedupe row (conversation_id, client_message_id) IF NOT EXISTS, holding the message_id and generation_id chosen now; (2) reserve tokens; (3) input check; (4) save the user message and an empty reply holding the generation_id, using the message's ULID time as the write timestamp, so a repeat of this write can never overwrite newer text; (5) create the generation row IF NOT EXISTS, state `queued`, and hand it to the scheduler
 - A retry finds the dedupe row and reuses its ids. No generation row yet → re-run steps 2 to 5, all idempotent. Generation `queued` → queue it again; `rejected` → reserve again (step 2), then move it back to `queued` by LWT and queue it. Otherwise (`running` or `done`) return the ids and open the stream; a dead worker's generation is taken over by the scheduler
@@ -171,14 +171,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:**
 
-- A scheduler instance dies → they are stateless, so another reads the worker records from Redis and carries on; two acting on the same worker are harmless (only one epoch LWT wins). Redis loses the records → the next heartbeats refill them within \~5 s
+- A scheduler instance dies → they are stateless, so another reads the worker records from Redis and carries on; two acting on the same worker are harmless (only one epoch LWT wins). Redis loses the records → the next heartbeats refill them within \~5 s; if a worker died at that moment too, nothing lists its generations, so when a client re-POSTs, or Chat service serves that chat's history, and the generation is `running` with no fresh heartbeat from its worker, the same takeover runs
 - Worker paused, not dead → it comes back with an old epoch; its buffer writes and its commit are rejected, so it stops
 - Redis loses queued entries → the stream gets no tokens; if it sends nothing for \~15 s, the client re-POSTs with the same client_message_id, which finds the generation `queued` and queues it again. If the client is gone too (a reload, another device), Chat service queues it again when it serves that chat's history and finds a reply still `queued` after 15 s; the start LWT makes a double entry safe
 - Commit fails midway → it is retried until it succeeds (the LWT, then the copy); a repeat is harmless
 
 **Trade-off:** I chose LWT in the Conversation DB over a separate lease store like DynamoDB, because with one store dedupe, state and epochs never disagree and a failure needs no cross-store compensation. A dedicated store is better if LWT load slows the send path; then I'd move only the generation rows there.
 
-**In the interview:** "A send first writes a dedupe row on conversation and client_message_id, if not exists, with the message and generation ids chosen up front. Then it reserves, checks, saves and creates the generation row, again if not exists. A retry reuses the ids and re-runs what is missing. A worker starts a generation with an LWT, so a duplicate queue entry never runs twice. Workers heartbeat their generation ids, kept in Redis; when one stops, any scheduler instance bumps those epochs by LWT and re-places them. Buffer writes check the epoch in a Lua script and the commit is one conditional write on the epoch, so a paused worker is fenced and exactly one reply wins; the winner copies its text into the message row that history reads. It all lives in Cassandra, not a lease store, so nothing needs cross-store compensation. If Redis drops a queued entry, the client's retry finds the generation queued and queues it again. Here I'd do the math: 30k sends a second times 4 LWTs is about 120k LWTs a second."
+**In the interview:** "A send first writes a dedupe row on conversation and client_message_id, if not exists, with the message and generation ids chosen up front. Then it reserves, checks, saves and creates the generation row, again if not exists. A retry reuses the ids and re-runs what is missing. A worker starts a generation with an LWT, so a duplicate queue entry never runs twice. Workers heartbeat their generation ids, kept in Redis; when one stops, any scheduler instance bumps those epochs by LWT and re-places them. Buffer writes check the epoch in a Lua script and the commit is one conditional write on the epoch, so a paused worker is fenced and exactly one reply wins; the winner copies its text into the message row that history reads. Dedupe, state and epochs all live in Cassandra, not a lease store, so nothing needs cross-store compensation. If Redis drops a queued entry, the client's retry finds the generation queued and queues it again. Here I'd do the math: 30k sends a second times 4 LWTs is about 120k LWTs a second."
 
 **Below the line (if asked):**
 

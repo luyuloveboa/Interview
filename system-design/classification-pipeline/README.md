@@ -42,7 +42,8 @@ Below the line: POST /v1/jobs/{job_id}/cancel
 
 ### Entities
 
-- **project** (SQL DB): project_id, customer_id, categories + version, classifier head version + weights (a few KB), prompt version, threshold, llm_budget, llm_spend
+- **project** (SQL DB): project_id, customer_id, categories + version, classifier head version + weights (a few KB), prompt version, threshold (or gap cutoff, DD1), llm_budget, llm_spend
+- **example** (SQL DB): project_id, category, categories version, embedding, source (customer / LLM); trains the classifier head (DD1)
 - **upload** (SQL DB): upload_id, customer_id, uri
 - **job** (SQL DB): job_id, project_id, (customer_id, idempotency_key) unique, input uri, pinned versions, row_count, state (validating / running / done / failed), rows_done, llm_spend, output uri
 - **chunk** (SQL DB): (job_id, chunk_no) PK, byte range, state (pending / leased / done), epoch, lease_until, not_before, attempts, failures, result uri
@@ -89,7 +90,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Real-time pool:** the model server collects requests until it has 64 rows or 5 ms have passed, then runs one batch; a request's rows go in one call. Sized for peak with spare replicas, never shared with jobs
 - **Batch pool:** batch workers (not the API) read rows and send full batches of 256. It scales on the backlog of pending chunks, 2 to 20 GPUs. Both pools serve the same pinned model version, so a row gets the same embedding either way
-- **Classifier head:** with no examples, cosine similarity to each category's description embedding; with \~20+ examples per category, a logistic-regression head that the API trains in seconds on CPU when categories change and stores on the project row. Heads are a few KB, cached in API servers and workers by (project, head version). Confidence is the top class's calibrated probability; below the project's threshold (default 0.8, tuned so \~5% of rows fall below) the row goes to the LLM (DD2). With no examples there is nothing to calibrate, so instead the \~5% of rows with the smallest similarity gap between the top two categories go to the LLM; LLM answers then label rows, and at \~20 per category the calibrated classifier takes over
+- **Classifier head:** until every category has \~20 examples, cosine similarity to each category's description embedding; from then on, a logistic-regression head that the API trains in seconds on CPU when categories change and stores on the project row. Heads are a few KB, cached in API servers and workers by (project, head version). Confidence is the top class's calibrated probability; below the project's threshold (default 0.8, tuned so \~5% of rows fall below) the row goes to the LLM (DD2). Before there is a head there is nothing to calibrate, so a row goes to the LLM when the similarity gap between its top two categories is under a cutoff on the project row (a default at first, then reset by the API servers and batch workers so \~4% of the recent gaps they keep in memory fall under it), plus a random \~1%, so the labels aren't all close calls. Each LLM answer is saved as an example (up to \~200 per category and categories version, used only while the categories stay the same), and once every category has \~20 the API trains the calibrated classifier
 
 **Size:** real-time: multi-row requests plus the 5 ms window give batches of 16–64, \~500 rows/s per GPU → 2k rows/s needs 4 GPUs; we run 6 (a failure plus a deploy). Batch: full batches of 256 × 200 tokens give \~1,000 rows/s per GPU → 5.8k rows/s average needs 6 GPUs, scaled up to 20 when backlog builds. A 1M-row job is 1,000 GPU-seconds, under 2 min on 10 GPUs. At one row per call the same load would need \~20 real-time and \~58 batch GPUs
 

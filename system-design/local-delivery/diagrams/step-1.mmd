@@ -1,0 +1,11 @@
+flowchart LR
+CL[Client: app, browse · order] --> GW[API gateway: auth, rate limit, routes by coarse location]
+GW -- "availability" --> AV[Availability service: 5 s cache per DC and item, sums per item]
+GW -- "order" --> OR[Order service: check, then decrement]
+AV -- "stock rows on a miss" --> RR[(Read replicas: of Inventory DB, seconds behind)]
+OR -- "decrement · save" --> DB[(Inventory DB: Postgres, DCs · stock · orders)]
+DB -- "async replication" --> RR
+classDef new stroke:#f60,stroke-width:3px
+class GW,AV,RR new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

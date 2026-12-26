@@ -1,0 +1,15 @@
+flowchart LR
+CL[Client: app, browse · order] --> GW[API gateway: auth, rate limit, routes by coarse location]
+GW -- "availability" --> AV[Availability service: cell → DCs in memory, 5 s cache, sums per item]
+GW -- "order" --> OR[Order service: one transaction, conditional updates]
+AV -- "stock rows on a miss" --> RR[(Read replicas: of Inventory DB, seconds behind)]
+OR -- "decrement · save" --> DB[(Inventory DB: Postgres primary + sync standby)]
+DB -- "async replication" --> RR
+AV -- "load" --> S3[(Reachability: S3 snapshot, cell → DCs, 0.5 GB)]
+OR -- "load" --> S3
+RJ[Reachability job: every ~15 min, DC isochrones → cells] -- "new snapshot" --> S3
+RJ -- "isochrones" --> RE[Routing engine: Valhalla + traffic]
+classDef new stroke:#f60,stroke-width:3px
+class DB new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,RE ext

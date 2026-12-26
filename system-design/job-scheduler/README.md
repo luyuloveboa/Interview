@@ -115,12 +115,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Each minute, the Scheduler reads the new slice [last horizon, now + 5 min) plus overdue pending executions (sparse index, scheduled_time < now on each s) and sends each to SQS with DelaySeconds = scheduled_time − now (≤ 15 min), 10 per SendMessageBatch
 - Send first, then mark pending → queued (conditional). A crash in between leaves it pending, so it's re-sent; the duplicate is harmless because tasks are idempotent (by execution_id)
-- Whoever inserts an execution due before the horizon sends it right away: Job service for new jobs, the Scheduler pass for a recurring job's next run. The horizon is stored with the Scheduler's lease; the Scheduler stores the new horizon before it reads the slice, and Job service inserts first, then reads the horizon, so a run is never missed by both (one sent by both is a harmless duplicate)
+- Whoever inserts an execution due before the horizon sends it right away: Job service for new jobs, the Scheduler pass for a recurring job's next run. The horizon is stored with the Scheduler's lease; the Scheduler stores the new horizon before it reads the slice, and Job service inserts first, then reads the horizon, so a run is never missed by both (one sent by both is a harmless duplicate). A new lease holder first re-reads [now, horizon) and sends what is still pending, since the old one may have died after saving the horizon
 - Workers long-poll the queue and start a job the moment it appears: typically < 1 s late
 
 **Size:** 10k/s ÷ 10 per batch ≈ 1k send calls/s; 10k/s × 300 s ≈ 3M delayed messages waiting in SQS
 
-**When things fail:** a Scheduler pass missed → the next pass picks up everything still pending, overdue runs with no delay
+**When things fail:** a Scheduler dies mid-pass → the new lease holder sends what is still pending up to the horizon, overdue runs with no delay
 
 **Trade-off:** I chose two tiers, DynamoDB for the long-term schedule and SQS delay for the last few minutes, because SQS is managed, durable and accurate to the second. A Redis sorted set scored by run time (ZRANGEBYSCORE + ZREM in Lua) also works and is better for sub-second precision or delays over 15 min; I'd switch if SQS weren't available.
 
@@ -140,7 +140,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Worker dies → heartbeats stop → the message reappears within \~30 s. A worker takes over a running row only if ApproximateReceiveCount > 1 (lease expired) and the message's msg_id and attempt both equal the row's; any other message at the row's attempt, with the row running or finished, is a duplicate (DD2's send-then-mark crash) and is deleted. Takeover is one conditional write that sets running → queued with attempt + 1 and next_attempt_at = now, then it sends a fresh message carrying the new attempt and deletes the old one, so a second crash is handled the same way (a crash before the send leaves the row queued for the sweeper). At max_attempts it goes to a dead-letter queue and is marked failed
 - Task fails → the worker marks running → queued with attempt + 1, last_error and next_attempt_at, re-sends with the new attempt and backoff (10 s, 1 min, 5 min), then deletes the old message; after max_attempts → DLQ, failed
 - Every status write is also conditional on the row's attempt equalling the message's. A slow worker that was taken over fails that check, so it stops and writes nothing; a message whose attempt is behind the row's is stale and deleted
-- Scheduler: 2+ instances, one leader by DynamoDB lease (DD4 splits it into one lease per shard range). Every write that marks a row queued sets next_attempt_at (now for a first send or takeover, the end of the backoff for a retry; for a run sent early, its scheduled_time). A sweeper every \~30 s re-sends queued rows > \~2 min past next_attempt_at, first moving next_attempt_at to now with a conditional write, so a row is re-sent at most once per 2 min. It skips a pool whose oldest SQS message is over 2 min old: those rows are waiting in the queue, not lost; overdue pending rows are left to the Scheduler pass (DD2), running rows to SQS
+- Scheduler: 2+ instances, one leader by DynamoDB lease (DD4 splits it into one lease per shard range). Every write that marks a row queued sets next_attempt_at (now for a first send or takeover, the end of the backoff for a retry; for a run sent early, its scheduled_time). A sweeper every \~30 s re-sends queued rows > \~2 min past next_attempt_at, first moving next_attempt_at to now with a conditional write, so a row is re-sent at most once per 2 min. It skips a pool with a real backlog (ApproximateNumberOfMessagesVisible, which leaves out delayed and in-flight messages, above what the pool drains in a minute): those rows are waiting in the queue, not lost; overdue pending rows are left to the Scheduler pass (DD2), running rows to SQS
 
 **Size:** 10k/s × \~5 s ≈ 50k running ÷ one heartbeat per 10 s ≈ 5k ChangeMessageVisibility calls/s sustained; \~165k running at the :00 peak (DD4) ≈ 16.5k/s
 
@@ -167,7 +167,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** \~4 writes per execution ≈ 40k/s sustained, \~100k/s through the burst (\~500/s per shard); with GSIs ≈ 400k WCU, so the table is on-demand
 
-**When things fail:** a pool runs short anyway → messages wait in the queue; an oldest-message-age alarm adds capacity and the delay shows in each execution's start time
+**When things fail:** a pool runs short anyway → messages wait in the queue; an alarm on the visible backlog adds capacity and the delay shows in each execution's start time
 
 **Trade-off:** I chose jitter plus pre-scaling from the known due count because jitter flattens \~500k runs to \~23k/s and the schedule says how many slots to warm. A fixed pool sized for the peak also works and is better for unscheduled bursts; I'd switch if pre-scaling kept missing.
 

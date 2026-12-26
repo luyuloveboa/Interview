@@ -1,9 +1,10 @@
 flowchart LR
 CL[Client] -- "POST /v1/classify" --> API[API servers: idempotent job create, head, LLM router]
-CL -- "upload by signed URL" --> OS[(Object store: input, chunk files, output)]
+CL -- "upload, download by signed URL" --> OS[(Object store: input, chunk files, output)]
 CL -- "POST /v1/jobs + idempotency key" --> API
 API -- "rows, wait at most 5 ms" --> EMB[Real-time embedding pool: fixed, 6 GPUs]
-API -- "create job once, page results, answer cache, spend" --> DB[(SQL DB: jobs, 1k-row chunks, epoch, lease, LLM answer cache, spend)]
+API -- "create job once, list committed chunks, answer cache, spend" --> DB[(SQL DB: jobs, 1k-row chunks, epoch, lease, LLM answer cache, spend)]
+API -- "read chunk files for /results" --> OS
 W[Batch workers: split, fair-share lease, commit on epoch, assemble] -- "lease chunk, cache first, commit results + spend if epoch mine" --> DB
 W -- "read byte range, write file per epoch, output CSV" --> OS
 W -- "full batches of 256" --> BP[Batch embedding pool: autoscaled 2-20 GPUs]

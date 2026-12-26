@@ -30,8 +30,8 @@ Below the line: building segments, A/B tests, rich analytics, a template editor 
 
 **Core**
 
-- POST /notifications {idempotency_key, user_id, category, template_id, params, channels?, send_at?, expires_at?} → 202 {notification_id}
-- POST /campaigns {template_id, segment_id, channels, send_at?} → campaign_id · POST /campaigns/{id}/cancel
+- POST /notifications {idempotency_key, user_id, category, template_id, params, channels?, to?, send_at?, expires_at?} → 202 {notification_id}; to = the phone or email itself, sent with OTP and security
+- POST /campaigns {idempotency_key, template_id, segment_id, channels, send_at?} → campaign_id · POST /campaigns/{id}/cancel
 - PUT /users/{id}/preferences · POST /devices {user_id, platform, token}
 - GET /users/{id}/inbox?cursor (in-app list)
 
@@ -45,8 +45,8 @@ Auth: mTLS between services; each sending service has a quota
 
 **Core**
 
-- **notification** (Notification DB, Cassandra): (notification_id, channel) PK, user_id, sender, category, template_id + params, status (missing = queued / sent / failed / suppressed / cancelled), attempts, send_at, expires_at; TTL 30 days; only workers write status and attempts, except accept-time suppressed, written only if the row has no status yet, so a retry can't overwrite sent
-- **preferences**: user_id PK, (category, channel) → on / off, timezone, quiet hours
+- **notification** (Notification DB, Cassandra): (notification_id, channel) PK, user_id, sender, category, campaign_id (bulk only), template_id + params, to?, status (missing = queued / sent / failed / suppressed / cancelled), attempts, send_at, expires_at; TTL 30 days after send_at (or after accept); only workers write status and attempts, except accept-time suppressed, written only if the row has no status yet, so a retry can't overwrite sent
+- **preferences**: user_id PK, phone, email (each with a suppressed flag), (category, channel) → on / off, timezone, quiet hours
 - **device**: (user_id, device_id) → platform, token, last_seen · **template**: (template_id, channel, locale) → body
 - **inbox** (in-app): (user_id, created_at, notification_id) PK, read; created_at is set at accept time, so a redelivery rewrites the same row
 
@@ -54,7 +54,7 @@ Auth: mTLS between services; each sending service has a quota
 
 - **send claim** (DD1, Redis): id:channel → sending / sent
 - **scheduled** (Notification DB): (minute bucket, shard) → notification ids, plus a bucket row: lease_until, done; used by send_at and quiet hours (DD3)
-- **campaign + chunk** (DD4): campaign_id, status, chunk_n → offset range in the segment export, cursor (last offset produced), claim_owner + claim_until (taken by a conditional write, renewed while working), done
+- **campaign + chunk** (DD4): campaign_id, template_id, segment_id, channels, send_at, status, chunk_n → offset range in the segment export, cursor (last offset produced), claim_owner + claim_until (taken by a conditional write, renewed while working), done
 
 ## Part 2 · Design, step by step
 
@@ -149,11 +149,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** 500M preference rows × \~200 B ≈ 100 GB; counters at most \~60k INCR/s at peak (only marketing and social count), trivial for Redis
 
-**When things fail:** Redis down → limits fail closed for marketing, open for social; preferences unreadable → send only security, delay the rest; a retried accept can count twice against per-user limits; rare, accepted
+**When things fail:** Redis down → limits fail closed for marketing, open for social; preferences unreadable → send only security and OTP, to the address in the request (to), and delay the rest; a retried accept can count twice against per-user limits; rare, accepted
 
 **Trade-off:** I chose checking once at accept time plus a re-check when scheduled rows fire because it keeps workers simple and the window is about a minute for the critical and normal lanes; bulk, which can lag, re-checks quiet hours in the worker (DD4). A full re-check in every worker right before sending is better when all queues back up for hours; I'd add it if lag regularly passed minutes.
 
-**In the interview:** "Before enqueue, the Notification service applies the category's rules. Security and OTP bypass quiet hours and limits; transactional respects opt-outs and is never rate-limited; marketing also needs explicit opt-in. During quiet hours in the user's time zone, a non-urgent send becomes a row in the scheduled table, and a poller loop in the service leases each minute's bucket, re-runs the checks, and marks it done only after Kafka acks, so a crash loses nothing. Per-user limits apply only to marketing and social, as Redis counters per channel per hour and marketing per day; over the limit it's suppressed. If Redis is down, limits fail closed for marketing and open for social; if preferences are unreadable, only security goes and the rest waits. I chose checking at accept time over checking right before sending because workers stay simple; I'd add a worker check if lag regularly passed minutes. Here I'd do the math: 500M preference rows at about 200 bytes is 100 GB, and about 60k counter increments a second is trivial for Redis."
+**In the interview:** "Before enqueue, the Notification service applies the category's rules. Security and OTP bypass quiet hours and limits; transactional respects opt-outs and is never rate-limited; marketing also needs explicit opt-in. During quiet hours in the user's time zone, a non-urgent send becomes a row in the scheduled table, and a poller loop in the service leases each minute's bucket, re-runs the checks, and marks it done only after Kafka acks, so a crash loses nothing. Per-user limits apply only to marketing and social, as Redis counters per channel per hour and marketing per day; over the limit it's suppressed. If Redis is down, limits fail closed for marketing and open for social; if preferences are unreadable, only security and OTP go, to the address in the request, and the rest waits. I chose checking at accept time over checking right before sending because workers stay simple; I'd add a worker check if lag regularly passed minutes. Here I'd do the math: 500M preference rows at about 200 bytes is 100 GB, and about 60k counter increments a second is trivial for Redis."
 
 ### Step 4 · DD4 100M-user campaigns in their own lane
 
@@ -165,11 +165,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** campaign fan-out in Notification service; topics per channel × lane (critical, normal, bulk); a worker pool per lane
 
-- A campaign is split into \~1,000 chunks of 100k user ids from the segment's export; fan-out instances claim chunks, run the DD3 checks per user and produce to the bulk topics
+- campaign_id = hash(sender, idempotency_key), inserted only if absent, as are its chunk rows, so a retried POST adds any chunks a crash left out and changes nothing else. It is split into \~1,000 chunks of 100k user ids from the segment's export; fan-out instances claim chunks once send_at has passed, run the DD3 checks per user and produce to the bulk topics
 - Each chunk keeps its own cursor, so a crash resumes mid-chunk; notification_id = hash(campaign_id, user_id), so a re-run chunk rewrites the same row (status untouched) and the DD1 send claim drops the repeat
 - Lanes: critical (OTP, security), normal (transactional, social), bulk (campaigns). Separate pools, so bulk never queues ahead of an OTP
 - Bulk gets at most \~50% of each provider's token bucket and a total cap (e.g. 50k/s), leaving headroom for the other lanes
-- The bulk lane can lag 35 min (hours in an outage), so bulk messages carry the user's next quiet-hours start and end; a bulk worker that finds now inside that window writes a scheduled row for the end instead of sending
+- The bulk lane can lag 35 min (hours in an outage), so bulk messages carry the user's next quiet-hours start and end; a bulk worker that finds now inside that window writes a scheduled row for the end instead of sending; the poller sends it back to the bulk lane with its campaign_id, so the cancel check still applies
 - Cancel sets campaign status = cancelled (fan-out stops) and adds its id to a Redis set (TTL 7 days). Bulk messages carry campaign_id; workers check the set (1-min local cache) before sending and mark hits cancelled
 
 **Size:** 100M pushes at 50k/s ≈ 35 min; 100M rows × \~500 B ≈ 50 GB

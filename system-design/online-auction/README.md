@@ -41,7 +41,7 @@ Auth: OAuth tokens; a seller can't bid on their own item
 
 **Core**
 
-- **auction** (Postgres): auction_id PK, seller_id, title, description, start_price, increment, end_time, status (open / ended), high_bid, high_bidder_id, min_next (start_price at creation), version (accepted bid count); once ended, high_bidder_id and high_bid are the winner and final price
+- **auction** (Postgres): auction_id PK, seller_id, title, description, image_urls, start_price, increment, end_time, status (open / ended), high_bid, high_bidder_id, min_next (start_price at creation), version (accepted bid count); once ended, high_bidder_id and high_bid are the winner and final price
 - **bid** (Postgres): bid_id PK, auction_id, bidder_id, amount, created_at, idempotency_key; unique (bidder_id, idempotency_key); index (auction_id, created_at)
 
 **Used by the deep dives**

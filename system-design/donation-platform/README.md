@@ -30,7 +30,7 @@ Below the line: recurring donations, tax receipts beyond the email, fraud scorin
 
 ### API
 
-- POST /donations {charity_id, amount, payment_token, idempotency_key} → 202 {donation_id, state}
+- POST /donations {charity_id, amount, email, payment_token, idempotency_key} → 202 {donation_id, state}
 - GET /donations/{donation_id} → state (received / succeeded / failed / unknown)
 - GET /campaign/total → total and per-charity totals (cacheable)
 - POST /webhooks/processor (signed by the processor)

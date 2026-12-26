@@ -22,7 +22,7 @@ Below the line: place search and geocoding (assume a service turns text into a p
 ### Non-functional requirements
 
 - **Fast:** a route or reroute < 1 s at p99 on the phone (server search \~5 ms); a tile < 100 ms from the CDN
-- **Fresh traffic:** a new jam shows in routes and ETAs within \~2 min, in road colors within \~3 min
+- **Fresh traffic:** a new jam shows in new routes within \~2 min, in road colors within \~3 min, and for someone already driving at the next refresh (\~3 min typical, 4.5 at most)
 - **Accurate ETA:** median error under 10% on finished trips, measured continuously
 - **Available:** 99.99% for routing; navigation keeps working on the phone through network loss; old traffic data falls back to typical speeds, never stays stuck
 - **Scale (assumed):** 500M route requests/day (\~5.8k/s average, \~20k/s peak); 5M people navigating at peak, a GPS point each second sent in 15 s batches → 5M points/s, \~333k requests/s; 300M map sessions/day × \~40 tiles = 12B tile requests/day (\~140k/s average, \~500k/s peak); world road graph \~200M intersections, \~500M directed road segments

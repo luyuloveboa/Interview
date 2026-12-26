@@ -32,7 +32,7 @@ Out of scope: range scans, multi-key transactions, secondary indexes, multi-regi
 **Core**
 
 - get(key) → {value, version} or NOT_FOUND
-- put(key, value, if_version?) → version
+- put(key, value, if_version?, request_id?) → version
 - delete(key, if_version?) → ok
 - Errors: NOT_LEADER / WRONG_SHARD (with a hint), so the client refreshes and retries
 
@@ -52,7 +52,7 @@ Limits: key ≤ 256 B, value ≤ 1 MB; binary RPC (gRPC) from a client library; 
 
 **Used by the deep dives**
 
-- **Raft log entry** (DD2): shard_id, term, index, op (put / delete), key, value
+- **Raft log entry** (DD2): shard_id, term, index, op (put / delete), key, value, request_id?
 - **SSTable** (DD3): immutable sorted file of key → value blocks, a block index and a bloom filter
 
 ## Part 2 · Design, step by step

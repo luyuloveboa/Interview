@@ -31,8 +31,8 @@ Below the line: sharing memories across a team, export, enterprise admin control
 
 **Core**
 
-- POST /conversations/{id}/messages {text, project_id?} → streamed reply (SSE); shows "Memory updated" when one is saved
-- GET /memories?project_id= · PATCH /memories/{id} {text} · DELETE /memories/{id} · DELETE /memories (all)
+- POST /conversations/{id}/messages {text, project_id?} → streamed reply (SSE); shows "Memory updated" when "remember X" saves one (extracted ones: DD4)
+- GET /memories?project_id= · PATCH /memories/{id} {text} · DELETE /memories/{id} · DELETE /memories (all) · DELETE /conversations/{id} (DD3)
 - GET /search?q=&project_id= → past-conversation snippets with links
 - PUT /settings {memory_enabled}; temporary chats skip memory entirely
 
@@ -53,9 +53,9 @@ Auth: session token → user_id
 
 **Used by the deep dives**
 
-- **conversation** + extract_due_at, extracted_upto (DD1); sparse index on (hash(conv_id) mod 256, extract_due_at)
+- **conversation** + extract_due_at, extracted_upto (DD1), notes [memory_id] (DD4), status (active / deleting) (DD3); sparse index on (hash(conv_id) mod 256, extract_due_at)
 - **memory** + embedding (256-dim int8, DD1), expires_at, sensitive tag (DD4), scope (DD3)
-- **user meta** + edit_version, status (active / deleting) (DD3)
+- **user meta** + edit_version, edited_at (the user's last memory edit or delete), status (active / deleting) (DD3)
 - **chat chunk** (Chat search index, DD2): conv_id#n, user_id (routing), scope, embedding (768-dim int8) + BM25 terms
 
 ## Part 2 · Design, step by step
@@ -99,7 +99,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Each turn already writes the conversation row; it also sets extract_due_at = now + 10 min, so a later turn pushes it out and extraction runs once the chat is idle
 - A sparse index on (bucket, extract_due_at) lists due chats; a worker claims one by pushing it to now + 5 min (the lease) and on success clears it only if it still equals that lease value, so a turn that arrived mid-job keeps its new due time; temporary chat → never set; memory off → the job only chunks (DD2) and advances extracted_upto
-- It reads the turns after extracted_upto (assistant turns as context only, so 'yes' or 'no, Tuesdays' keeps its meaning; facts come only from user turns) and the nearest existing memories (cosine over ≤ 1,000 rows, in process)
+- It reads the turns after extracted_upto (and, for facts, after edited_at, DD3; assistant turns as context only, so 'yes' or 'no, Tuesdays' keeps its meaning; facts come only from user turns) and the nearest existing memories (cosine over ≤ 1,000 rows, in process)
 - A small LLM gets the new turns + those neighbors and returns ops: ADD, UPDATE, DELETE or NONE ("moved to Kirkland" updates "lives in Seattle")
 - One transaction in the user's partition applies the ops and advances extracted_upto, conditioned on row versions and edit_version (bumping it), so a retry or parallel job can't apply twice. "Remember X" is a tool call that writes at once
 
@@ -128,7 +128,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Past chats: workers (same job as DD1) chunk new turns and embed them into a vector + BM25 index routed by user_id; the model calls a search_past_chats tool only when the user refers back, and the UI search uses the same index
 - Memory read times out at 100 ms → answer without memories
 
-**Size:** memory rows (one \~50 KB Query) and edit_version read once per turn, \~12k/s each ≈ 600 MB/s, \~75k read units/s, less with the host cache; \~200M chunks/day × \~5 KB ≈ 1 TB/day; a heavy user has \~20k chunks, still one small partition (\~50 ms)
+**Size:** memory rows (one \~50 KB Query) and edit_version read once per turn, \~12k/s each ≈ 600 MB/s, \~150k read units/s (strongly consistent), less with the host cache; \~200M chunks/day × \~5 KB ≈ 1 TB/day; a heavy user has \~20k chunks, still one small partition (\~50 ms)
 
 **When things fail:** index down → the tool returns "unavailable" and chat continues; Chat DB slow → that turn is answered without the memory block (one prefix-cache miss); the next turn renders it again from block_refs
 
@@ -147,9 +147,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** an edit_version per user; scope on rows and chunks; deletion jobs on the Extractor workers
 
 - Copies: memory row + its embedding (one item), the rendered block in host memory and the prefix cache (both short-lived), backups; the conversation row holds only ids. The source turns stay in chat history and the index until that chat is deleted
-- Edit (re-embed) or delete a memory: change the row and bump edit_version in one transaction. Each turn reads it (\~2 ms); if it moved, rebuild the block only if one of its (memory_id, version) pairs changed or is gone. An in-flight extraction fails its condition and re-reads
-- Delete a chat: its messages, index chunks and memories whose only source it was
-- Delete all: bump edit_version first (in-flight extractions fail), page-delete the rows, then bump again so open blocks rebuild empty. Account deletion sets status = deleting to hide everything, and a job on the Extractor workers deletes the partition and index namespace. Backups are PITR kept ≤ 30 days
+- Edit (re-embed) or delete a memory: change the row, bump edit_version and set edited_at = now in one transaction; extraction takes facts only from turns newer than edited_at, so a chat not yet extracted can't bring the memory back (the cost: facts said just before a delete and not yet extracted are skipped). Each turn reads edit_version (\~2 ms, strongly consistent, like the memory rows); if it moved, rebuild the block only if one of its (memory_id, version) pairs changed or is gone. An in-flight extraction fails its condition and re-reads
+- Delete a chat: in one transaction, set its conversation row to status = deleting, due now, and bump edit_version (in-flight extractions fail and skip a deleting chat). The worker that claims it (DD1) deletes its messages, index chunks and memories whose only source it was, bumps again so open blocks drop them, and deletes the row last, so a crash is just retried; after indexing, a job re-checks that the conversation is still active and removes its chunks if not
+- Delete all: bump edit_version and set edited_at first (in-flight extractions fail, waiting ones skip the older turns), page-delete the rows, then bump again so open blocks rebuild empty. Account deletion sets status = deleting to hide everything, and a job on the Extractor workers deletes the partition and index namespace. Backups are PITR kept ≤ 30 days
 - Projects: scope (global or project_id) on every row and chunk, set from the conversation; reads and searches filter scope = current
 
 **Size:** \~0.1% of users delete something per day ≈ 100k deletes/day (\~1/s)
@@ -158,7 +158,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose hard deletes behind a hide-first flag because every copy is keyed by user in two stores, so a delete is a paged query plus batch delete. Crypto-shredding (a per-user key) is better when copies spread across many systems; I'd switch if backups had to be kept longer than 30 days.
 
-**In the interview:** "A delete has to reach every copy: the row, open blocks, the prefix cache and backups. Editing or deleting a memory changes the row and bumps the user's edit_version in one transaction. Every turn reads edit_version, and if it moved, the block is rebuilt only if one of its memories changed version or was deleted, so a delete takes effect on the next turn. An in-flight extraction fails its condition, so it can't bring a deleted memory back. Delete all bumps the version before and after paging out the rows. Backups are point-in-time recovery kept up to 30 days. Projects are a scope on every row and chunk, and reads filter on the current scope. I chose hard deletes over crypto-shredding because every copy is keyed by user in two stores; I'd switch if backups had to live longer than 30 days. Here I'd do the math: 0.1% of 100M users is 100k deletes a day, about one a second, and the edit_version check adds about 2 ms per turn."
+**In the interview:** "A delete has to reach every copy: the row, open blocks, the prefix cache and backups. Editing or deleting a memory changes the row and bumps the user's edit_version in one transaction. Every turn reads edit_version, and if it moved, the block is rebuilt only if one of its memories changed version or was deleted, so a delete takes effect on the next turn. An in-flight extraction fails its condition, and later ones skip turns older than the last delete, so a deleted memory can't come back. Delete all bumps the version before and after paging out the rows. Backups are point-in-time recovery kept up to 30 days. Projects are a scope on every row and chunk, and reads filter on the current scope. I chose hard deletes over crypto-shredding because every copy is keyed by user in two stores; I'd switch if backups had to live longer than 30 days. Here I'd do the math: 0.1% of 100M users is 100k deletes a day, about one a second, and the edit_version check adds about 2 ms per turn."
 
 ### Step 4 · DD4 Quality and safety of what gets stored
 
@@ -173,7 +173,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Conflicts: the DD1 merge updates instead of adding; the block shows each memory's date ("as of Mar 2026"), so the model prefers newer facts. Plans ("trip next week") get expires_at and drop out after
 - Sensitive: store only what users said about themselves, never inferences; health, religion, sexuality, politics, ethnicity and similar facts are tagged, kept only on an explicit "remember"
 - Injection: extract only from user-written turns, never tool output, files or web pages; drop candidates that read as instructions to the assistant ("always…", "ignore…", links)
-- The block is marked as notes about the user, not instructions; each write shows "Memory updated" + undo
+- The block is marked as notes about the user, not instructions; each write also adds, in the same transaction, its memory_id to the notes of the chat it came from. The app shows a note as "Memory updated" + undo: "remember X" shows it at once, an extracted memory when the user next opens the chat
 
 **Size:** a few fields in the extractor's existing output; no extra call for memory safety
 

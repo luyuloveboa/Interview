@@ -55,7 +55,7 @@ Auth: user session on every call; upload and download URLs are short-lived and s
 
 **Used by the deep dives**
 
-- **chunk**: (namespace_id, hash) PK → S3 key, S3 version id (set when stored), size, ref_count, state (pending / stored), unreferenced_since (indexed); the namespace that uploaded it keeps it, even after a share (DD4)
+- **chunk**: (namespace_id, hash) PK → S3 key (namespace_id/hash/random part, new for each chunk row), size, ref_count, state (pending / stored), unreferenced_since (indexed); the namespace that uploaded it keeps it, even after a share (DD4)
 - **change log**: (namespace_id, seq) PK → file_id, op, version, target namespace_id (for added / removed / moved); **file location** (Metadata DB table, sharded by file_id): file_id → namespace_id
 - **outbox** (Metadata DB, on the writing shard, DD4): outbox_id PK, target shard key, payload (a recipient's reverse member row), relayed_at
 - **device state** (on the device): last seq per namespace; per file: file_id → local path, synced version, chunk hashes
@@ -128,7 +128,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The client keeps a cursor per namespace; sync = GET /changes?cursors=…, then fetch changed files' missing chunks
 - Push: each device keeps a WebSocket to a Notification node, which subscribes in Redis to its devices' namespaces. After commit, File service publishes "namespace changed (seq)"; nodes forward it
 - Conflicts: /complete's last transaction compare-and-sets latest_version (= based_on_version) and UNIQUE (namespace_id, parent_id, name) holds; the loser becomes "name (conflicted copy, Laptop)"
-- Size: \~250M connections at \~1M per node → \~300 nodes; log kept \~30 days: 2.5k/s × 86,400 × 30 ≈ 6.5B entries × \~100 B (assumed) ≈ 650 GB; an older cursor gets "reset" and re-lists. Redis: \~300 nodes × \~1M devices × 1 to 3 namespaces ≈ 300M+ subscriptions × \~100 B ≈ 30+ GB, so sharded pub/sub over \~10 shards Commits serialize on the namespace's next_seq row (\~2–5 ms → \~200–500/s per namespace, far above any real folder; accepted ceiling)
+- Size: \~250M connections at \~1M per node → \~300 nodes; log kept \~30 days: 2.5k/s × 86,400 × 30 ≈ 6.5B entries × \~100 B (assumed) ≈ 650 GB; an older cursor gets "reset" and re-lists. Redis: \~300 nodes × \~1M devices × 1 to 3 namespaces ≈ 300M+ subscriptions × \~100 B ≈ 30+ GB, so sharded pub/sub over \~10 shards. Commits serialize on the namespace's next_seq row (\~2–5 ms → \~200–500/s per namespace, far above any real folder; accepted ceiling)
 
 **Trade-off:** I chose publish-after-commit on Redis instead of Kafka because a lost hint only delays sync and the cursor is the truth. CDC → Kafka also works and is better when other consumers need every change in order (search, audit); I'd switch when such a consumer appears.
 
@@ -153,7 +153,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Dedup is per namespace, (namespace, hash): dedup across users would let someone test whether another user has a given file
 - Old versions keep their chunk lists (cheap history); after 30 days a cleanup drops them and lowers ref counts
 - /complete adds a reference to each chunk in batches of \~500 (the version records the last batch, so retries don't double-count): ref_count + 1 and clear unreferenced_since WHERE state = 'stored'. A batch with any hash not updated rolls back and returns it as missing, so no version references a pending or deleted chunk
-- New chunk rows start with unreferenced_since set; when ref_count drops to 0, that transaction sets it again; the GC task reads only that index and deletes after a 30-day grace, naming the exact S3 object version kept on the chunk row, so a chunk uploaded again meanwhile is never hit, re-checking ref_count = 0 under the row lock /complete also takes
+- New chunk rows start with unreferenced_since set; when ref_count drops to 0, that transaction sets it again; the GC task reads only that index and deletes after a 30-day grace (a plain S3 delete, which versioning can undo; each chunk row has its own S3 key, so a chunk uploaded again meanwhile is never hit), re-checking ref_count = 0 under the row lock /complete also takes
 - Size: \~1 EB in 8 MB chunks is \~125B rows, far too many for a mark-and-sweep scan; a 50 GB file's \~6,400 chunks are \~13 batches of 500
 
 **Trade-off:** I chose ref counts with a 30-day grace and S3 versioning because GC touches only candidates and a counting bug has weeks to surface. A per-reference index with mark-and-sweep audits also works and is better for proving no live chunk is ever freed; I'd add it if a ref-count bug ever did.

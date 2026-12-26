@@ -3,10 +3,10 @@ C[Client: web / mobile, retries with the same client_message_id] -- "send" --> G
 GW --> Chat[Chat service: idempotent send, dedupe + generation by LWT]
 Chat -- "input check" --> Mod[Moderation: input before GPU, output every ~32 tokens]
 Chat -- "LWT: dedupe, create generation; save messages" --> DB[(Conversation DB: Cassandra, LWT epochs)]
-Chat -- "reserve / settle by generation_id" --> R[(Redis: stream buffer, token buckets, queues, epoch keys)]
+Chat -- "reserve / settle by generation_id" --> R[(Redis: stream buffer, token buckets, queues, worker heartbeats, epoch keys)]
 Chat -- "enqueue" --> Sch[GPU scheduler: worker heartbeats, bumps epoch on takeover]
 Sch -- "LWT: epoch + 1" --> DB
-Sch -- "queues" --> R
+Sch -- "queues, worker heartbeats" --> R
 Sch -- "place, cancel" --> GPU[GPU model pools: start + commit by LWT on epoch]
 GPU -- "heartbeat ~5 s" --> Sch
 GPU -- "output check" --> Mod

@@ -43,7 +43,7 @@ Auth: none; creates are rate-limited per IP
 
 **Core**
 
-- **url**: short_code PK, long_url, expires_at, status (active / disabled)
+- **url**: short_code PK, long_url, expires_at, status (active / unchecked / disabled; unchecked redirects like active, DD4)
 
 **Used by the deep dives**
 
@@ -167,7 +167,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Abuse: on create, the long URL is checked against a malicious-URL list (e.g. Google Safe Browsing, not drawn); the gateway rate-limits creates per IP
 - Takedown: status = disabled on the primary, the disabled entry is written into every region's cache (fills use SET NX, so a lagging replica can't bring the old URL back), then the CDN is purged
 
-**When things fail:** Safe Browsing unreachable → creates are allowed and re-checked by a later batch; a region's cache write on takedown fails → retried, CDN purge still applies
+**When things fail:** Safe Browsing unreachable → creates are allowed as unchecked, and a later batch reads a partial index on that status, re-checks them and sets active, or takes them down as above; a region's cache write on takedown fails → retried, CDN purge still applies
 
 **Trade-off:** I chose to check expiry on every read and keep expired rows because storage is small and no job can fall behind. A cleanup job that deletes expired rows is better if storage grows a lot; I'd add one past several TB, keeping a tombstone so codes are never reused.
 

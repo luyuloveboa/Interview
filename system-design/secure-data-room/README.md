@@ -35,17 +35,17 @@ Below the line: AI review and search over the documents, real-time co-editing, r
 - POST /folders {parent_id?, name} (no parent_id → a new workspace, the root node of a matter) · GET /folders/{id}/children?cursor= → only items the caller may see, with the caller's role on each · GET /shared?cursor= → nodes granted directly to the caller or their groups (where a guest starts)
 - POST /uploads {folder_id, name, size, upload_id?} → {upload_id, part URLs}; with the upload_id of a dropped upload it returns the parts received and fresh URLs for the rest · POST /uploads/{id}/complete → {file_id, version}
 - GET /files/{id}/content?version= (download role, Range supported; the view role gets rendered, watermarked pages instead)
-- PATCH /nodes/{id} {parent_id?, name?, restricted?} (move inside the same workspace, rename, or stop inheritance) · POST /workspaces/{id}/walls {user_id}, DELETE /walls/{id} (manage role) · DELETE /nodes/{id} (sets deleted_at)
+- PATCH /nodes/{id} {parent_id?, name?, restricted?} (move inside the same workspace, rename, or stop inheritance) · POST /workspaces/{id}/walls {user_id}, DELETE /workspaces/{id}/walls/{user_id} (manage role) · DELETE /nodes/{id} (sets deleted_at)
 - POST /nodes/{id}/grants {principal, role, expires_at} · DELETE /grants/{id}; principal = link {emails?} → a share link URL
 - GET /audit?node=&actor=&from=&to= (firm admins; the same query exports a range)
 
 ### Entities
 
-- **node** (SQL DB, sharded by tenant_id): node_id, tenant_id, workspace_id, parent_id, kind (workspace / folder / file), name, restricted (inheritance stops here), current_version, deleted_at
+- **node** (SQL DB, sharded by tenant_id): node_id (starts with tenant_id, as upload_id does, so any request finds its shard; a share link's URL carries the node_id), tenant_id, workspace_id, parent_id, kind (workspace / folder / file), name, restricted (inheritance stops here), current_version, deleted_at
 - **grant** (same shard): grant_id, node_id, principal (user / group / guest / link; a link is the SHA-256 of its token plus any required emails), role (view < download < edit < manage), expires_at, created_by; indexed by node_id and by principal
 - **group_member** and **wall** (same shard): user → groups; (workspace_id, user_id) excluded from a matter
 - **version** (same shard): (file node_id, version) → object key, page-version object key, data key wrapped by the tenant key, size, uploaded_by, state (processing / ready)
-- **account** (SQL DB): user_id, tenant_id (none for guests), kind (user / guest), email (verified), disabled
+- **account** (SQL DB): user_id, tenant_id (none for guests), kind (admin / user / guest), email (verified), disabled
 - **session** (SQL DB): SHA-256 of the session id, user or guest, expires_at
 - **audit event** (same shard, then archive): event_id, tenant_id, actor, action, node, version, decision and reason, IP, at
 

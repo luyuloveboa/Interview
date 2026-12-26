@@ -3,7 +3,7 @@ APP[Mobile app: watchlist, orders, portfolio] -- "SSE: symbols on screen" --> SG
 MD[Market data feed: exchange quotes · trades] -- "quotes · trades" --> PS[Price service: conflate per symbol, 250 ms batches]
 PS -- "all symbols, every batch" --> SG
 APP -- "place · cancel · poll status" --> OS[Order service: reserve hold, collar market orders]
-OS -- "last price for collar" --> PS
+OS -- "latest ask / bid for collar" --> PS
 OS -- "order + conditional hold, one txn" --> DB[(Brokerage DB: cash · held, shares · held_qty)]
 EG[Exchange gateway: fill moves cash · shares, same txn] -- "poll pending_new · apply reports" --> DB
 EG -- "FIX: ClOrdID = order_id, cancel · status" --> EX[Exchange: FIX sessions]

@@ -32,7 +32,7 @@ Below the line: browse/search the broader catalog; shipping, returns, refunds, o
 
 **Core**
 
-- GET /sales/{id} → item, price, starts_at, server time, status (upcoming / live / sold_out), units left (approx.)
+- GET /sales/{id} → item, price, starts_at, server time, status (upcoming / live / sold_out / ended), units left (approx.)
 - POST /sales/{id}/reservations → {reservation_id, expires_at} · 409 sold out / not started / ended · 429 try again (Retry-After)
 - POST /reservations/{id}/payment → provider client secret (idempotent per reservation)
 - GET /reservations/{id} → held / paying / sold, read from the unit row holding that reservation_id (not available); 404 once the hold is released, which the client shows as expired
@@ -48,7 +48,7 @@ Auth: logged in to reserve and pay (session token); viewing is anonymous
 
 **Core**
 
-- **sale** (Postgres): sale_id PK, item_id, total_units (10k), price, starts_at, ends_at
+- **sale** (Postgres): sale_id PK, item_id, total_units (10k), price, announced_at, starts_at, ends_at
 - **unit** (Postgres, one row per unit, created with the sale): (sale_id, unit_no) PK, status (available / held / paying / sold), holder_user_id, reservation_id (indexed), expires_at, payment_intent_id (indexed); partial UNIQUE (sale_id, holder_user_id) WHERE status ≠ available
 
 **Used by the deep dives**
@@ -121,7 +121,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The item page is static at the CDN; GET /sales/{id} is cached with s-maxage = 1 s, so origin sees \~1 req/s per edge location. It carries server time; the button enables at starts_at, and the Sale service enforces it (DD1)
 - Gateway limits, in this order: per user (2 reserve req/s; the load balancer hashes by user id, so one node sees all of a user's requests), so one script can't burn shared admission; then a token bucket per sale that admits \~20k req/s in total (each node takes 20k / live nodes, count from the load balancer every 10 s; no coordination). The rest get 429 with a jittered Retry-After of 1–3 s
 - Account rules: reserve needs a logged-in account that existed before the sale was announced, with a verified phone; checked from the session token, no extra call. This is what stops one person with many new accounts. There is no per-IP limit: units go in half a second, so a limit loose enough for a shared carrier or office IP wouldn't stop bots
-- Sold out: the script answers 409 straight from Redis (at most the admitted 20k/s, 20% of one shard), and the cached status flips to sold_out within \~1 s. Expired holds return units (DD3), so clients keep polling that cached status slowly (every 10–30 s) and enable the button again when units left > 0
+- Sold out: the script answers 409 straight from Redis (at most the admitted 20k/s, 20% of one shard), and the cached status flips to sold_out within \~1 s. Expired holds return units (DD3), so clients keep polling that cached status slowly (every 10–30 s) and enable the button again when units left > 0 and the sale hasn't ended
 
 **Size:** 1M users × 2–3 tries over \~5 s ≈ 500k req/s at the gateway (\~50 nodes × 10k/s); 20k/s admitted → 10k units claimed in \~0.5 s; Redis at 20% of one shard. Nearly every admitted request wins while units last, so 20k/s is also the Postgres write rate (DD1); the bucket is the knob: if one primary can't take it, 10k/s still sells out in \~1 s. Per-user counters live in gateway memory: the load balancer hashes user id to one node
 
@@ -146,10 +146,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Sweeper (every 10 s), rows past expires_at: held → available WHERE status = held AND reservation_id = r AND expires_at < now(), so a slow sweeper can't free someone's newer hold, then RPUSH the unit. Paying → retrieve the intent first: authorized (its webhook was lost) → take the webhook path above. Otherwise cancel it; only if the cancel succeeds, status = available WHERE status = paying AND reservation_id = r, then RPUSH. If the capture already won, the cancel fails and the webhook marks the row sold. It also re-adds available units missing from the list
 - Reconciliation (hourly): captures without a sold row (crash after capture) → mark sold or refund
 
-**Size:** ≤ 10k holds; index on (status, expires_at): a few ms per sweep
+**Size:** ≤ 10k holds; index on (status, expires_at): a few ms to find expired rows. All unpaid holds expire together at minute 10: e.g. 1,000 paying rows × 2 provider calls × 200 ms, 50 at a time ≈ 8 s
 
 **When things fail:** provider down → expired rows stay paying and the next sweep retries the cancel (cancel is idempotent); a unit is released only after a confirmed cancel, so it is never sold twice
 
 **Trade-off:** I chose a 10 s sweeper over expires_at because the index is tiny and it reuses the Sale service. Redis key expiry or a delayed queue releases closer to the second; I'd switch if the hold dropped to under a minute.
 
-**In the interview:** "The provider's intent decides any race with the 10-minute hold. Pay creates the intent first, keyed by reservation_id with manual capture, then marks the row paying only if it's still held and unexpired; if that matches nothing, the intent is voided. The authorized webhook reads the row by intent id: sold is a duplicate, no paying row means released so we void, else we capture and mark sold. A sweeper every 10 seconds frees expired held rows; for an expired paying row it retrieves the intent: if it's authorized, the webhook was lost, so it captures; otherwise it cancels and frees the unit only if the cancel succeeds. If the provider is down, the next sweep retries. I chose a sweeper over Redis key expiry because the index is tiny; I'd switch if holds dropped under a minute. Here I'd do the math: at most 10k holds, indexed on status and expires_at, so a sweep takes a few milliseconds."
+**In the interview:** "The provider's intent decides any race with the 10-minute hold. Pay creates the intent first, keyed by reservation_id with manual capture, then marks the row paying only if it's still held and unexpired; if that matches nothing, the intent is voided. The authorized webhook reads the row by intent id: sold is a duplicate, no paying row means released so we void, else we capture and mark sold. A sweeper every 10 seconds frees expired held rows; for an expired paying row it retrieves the intent: if it's authorized, the webhook was lost, so it captures; otherwise it cancels and frees the unit only if the cancel succeeds. If the provider is down, the next sweep retries. I chose a sweeper over Redis key expiry because the index is tiny; I'd switch if holds dropped under a minute. Here I'd do the math: at most 10k holds, indexed on status and expires_at, so finding expired rows takes a few milliseconds. The big sweep is at minute 10: say 1,000 abandoned payments, two provider calls each, 50 at a time, about 8 seconds."

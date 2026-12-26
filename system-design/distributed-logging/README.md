@@ -34,8 +34,8 @@ Below the line: alerting on log patterns (a consumer of the same Kafka, as in [M
 **Core**
 
 - POST /v1/logs (zstd batch) [{labels {service, env, region, level}, ts, line, host, line_id}] → 202 once Kafka has it; 429 + Retry-After when over the tenant's limit
-- GET /v1/search?q={service="checkout", level="error"} \|= "timeout" \| json \| status >= 500 &start=&end=&limit=1000&cursor= → lines [{ts, labels, line}], partial flag, bytes scanned
-- POST /v1/archive-searches {q, start, end} → job_id · GET /v1/archive-searches/{id} → status, results link
+- GET /v1/search?q={service="checkout", level="error"} \|= "timeout" \| json \| status >= 500 &start=&end=&limit=1000&cursor=&confirm= → lines [{ts, labels, line}], partial flag, bytes scanned; or only the estimated bytes when it needs confirming (DD4)
+- POST /v1/archive-searches {q, start, end, confirm?} → block count and cost, or job_id once confirmed · GET /v1/archive-searches/{id} → status, results link
 
 **Below the line**
 
@@ -155,7 +155,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Retention classes:** e.g. 7 days hot only; 30 days hot, 1 year in total (the default); 90 days hot, 1 year in total. Each tenant has one; the ingester writes a block per class under a prefix {class}/{day}/, so one lifecycle rule per class does all moving and deleting. A class change applies to new data
 - **Why blocks, not chunk objects:** 11.5M objects a day would pay a fee per lifecycle transition and Glacier's per-object overhead; 100 ingesters × 96 windows × 3 classes ≈ 29k objects a day, \~750 MB each
 - **Index:** chunk refs carry a DynamoDB TTL equal to their class's full retention, so they stay to find archived blocks and then vanish for free; search ignores refs older than the class's hot window
-- **Archive search:** the job maps the query to chunk refs, collects their distinct blocks, asks Glacier to restore them (standard: 3–5 h; the copy stays 2 days), then scans them with the same code as hot search, writes results to S3 and notifies the user. The job shows its block count and cost first and has a per-tenant cap
+- **Archive search:** the Query service maps the query to chunk refs and collects their distinct blocks. Once the user confirms the block count and cost, a job asks Glacier to restore them (standard: 3–5 h; the copy stays 2 days), then scans them with the same code as hot search, writes results to S3 and notifies the user. Restores are capped per tenant
 
 **Size:** hot 30 × 21.6 TB ≈ 650 TB × \~$0.023/GB-month ≈ $15k/month; archive 335 × 21.6 TB ≈ 7.2 PB × \~$0.0036 ≈ $26k/month instead of \~$166k; index 11.5M refs × \~200 B ≈ 2.3 GB/day, \~840 GB for a year. Restores work per block, and a block holds every tenant's lines on that ingester: one service (\~60 streams on up to 60 ingesters) for one day is up to 60 × 96 ≈ 5.8k blocks ≈ 4.3 TB, \~$43 at \~$0.01/GB; one hour ≈ 240 blocks, \~$2
 

@@ -55,7 +55,8 @@ Auth: the plugin signs in once (OAuth through the code host or the tenant's IdP)
 **Used by the deep dives**
 
 - **prefix cache** (DD3, GPU memory on each model server): hash(tenant salt, previous block hash, 16 tokens) → KV block
-- **completion event** (App DB at first; ClickHouse in DD4): event_id, completion_id, tenant_id, user_hash, model_version (from DD4 on, read from the API's request record), language, type, chars, latency_ms, ts; never code text
+- **completion event** (App DB at first; ClickHouse in DD4): event_id, completion_id, tenant_id, user_hash, model_version and language (from DD4 on, read from the API's request record), type, chars, latency_ms, ts; never code text
+- **request record** (DD4, ClickHouse; written by the API): completion_id, tenant_id, language, model_version, A/B group, tokens, cancelled, server latency, ts; never code text
 
 ## Part 2 · Design, step by step
 
@@ -109,7 +110,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a small fill-in-the-middle model with debounce and streaming because a suggestion is worthless after the next keystroke and the small model fits the budget at a fraction of the GPU cost. A larger model writes better multi-line blocks; I'd route to it only on a blank line or an explicit "more" request, where users wait longer.
 
-**In the interview:** "A suggestion that shows after the next keystroke is useless. The plugin waits for a 75-millisecond pause, and typing that matches the suggestion on screen just trims it, no request. A keystroke that doesn't match cancels the in-flight HTTP/2 stream, and the model server drops it from its batch at the next step. Each request carries a time budget, not a clock time, since laptop clocks drift; the API turns it into a deadline on its own clock, and a server that can't get the first line back by then refuses at once. I use a small 7B fill-in-the-middle model in 4 regions, stream tokens, and show the first line as soon as its newline arrives. If a region is down, its users spread over the other three, slower but working; EU-pinned tenants go only to the other EU region. Here I'd do the math: 75 ms debounce, 30 round trip, 40 for queue and prefill, 12 tokens at 8 ms is about 100, plus 10 for the API and render, so about 255 ms, under the 300 p95."
+**In the interview:** "A suggestion that shows after the next keystroke is useless. The plugin waits for a 75-millisecond pause, and typing that matches the suggestion on screen just trims it, no request. A keystroke that doesn't match cancels the in-flight HTTP/2 stream, and the model server drops it from its batch at the next step. Each request carries a time budget, not a clock time, since laptop clocks drift; a server that can't get the first line back in time refuses at once. I chose a small 7B fill-in-the-middle model in 4 regions because it fits the budget; a larger one writes better blocks, so I'd use it only on a blank line. Tokens stream, and the first line shows when its newline arrives. If a region is down, its users spread over the other three, slower but working; EU-pinned tenants go only to the other EU region. Here I'd do the math: 75 ms debounce, 30 round trip, 40 for queue and prefill, 12 tokens at 8 ms is about 100, plus 10 for the API and render, so about 255 ms, under the 300 p95."
 
 ### Step 2 · DD2 Context: build the prompt in the IDE within 2k tokens
 
@@ -171,9 +172,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the plugin batches events; the API batch-inserts them into ClickHouse, which answers acceptance queries; the App DB keeps only tenants and seats
 
-- **Events:** shown (latency, length, model, language); accepted (full or partial, chars); rejected (typed over, Esc, cursor moved); survived: at 30 s, 2 min and 10 min the plugin compares the inserted text with what is there now and reports the share of characters still present. Numbers only, never code
-- **Path:** the plugin posts every 30 s or 50 events; the API adds tenant_id, buffers \~1 s and inserts one batch per host into ClickHouse. The API's own record for each request (tokens, cancelled, server latency) goes in the same batches with the model_version and A/B group that served it; events join it on completion_id, so an event that arrives after a rollout step still counts for the right model
-- **Store:** ClickHouse (ReplacingMergeTree), partitioned by day, ordered by (tenant_id, ts, event_id), so a retried batch collapses at merge and queries count uniqExact(event_id); hourly rollups by model (joined on completion_id), language and tenant feed dashboards
+- **Events:** shown (latency, length); accepted (full or partial, chars); rejected (typed over, Esc, cursor moved); survived: at 30 s, 2 min and 10 min the plugin compares the inserted text with what is there now and reports the share of characters still present. Numbers only, never code
+- **Path:** the plugin posts every 30 s or 50 events; the API adds tenant_id, buffers \~1 s and inserts one batch per host into ClickHouse. The API's own record for each request (language, tokens, cancelled, server latency) goes in the same batches with the model_version and A/B group that served it; events join it on completion_id, so an event that arrives after a rollout step still counts for the right model
+- **Store:** ClickHouse (ReplacingMergeTree), partitioned by day, ordered by (tenant_id, ts, event_id), so a retried batch collapses at merge and queries count uniqExact(event_id); hourly rollups by model and language (joined on completion_id) and by tenant feed dashboards
 - **A/B:** the API puts each user in a model group by hash(user_id) % 100 (seat.model_group overrides); a new model starts at 1% and widens while acceptance and survival hold, as in [AI Model Rollout](../ai-model-rollout/README.md); each group has its own replica pool and ring (DD3)
 - **Privacy:** user ids are hashed per tenant; tenant admins see only rows with their tenant_id; with telemetry_level = minimal the plugin sends only hourly counts; events carry no code and hashed ids, so one global ClickHouse serves all regions
 

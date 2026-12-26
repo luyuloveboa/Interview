@@ -48,7 +48,7 @@ Auth: API key (only its hash is stored); the usage API uses the console login
 
 **Used by the deep dives**
 
-- **bucket** (Redis, DD2): (key_hash, rpm | tpm) → tokens, last refill; mtd_spend:{key_hash}
+- **bucket** (Redis, DD2): (key_hash, rpm | tpm) → tokens, last refill; mtd_spend:{key_hash}; region_share:{key_hash} (this region's split, no TTL)
 - **model route** (DD4): model alias → ordered backends (our pools, provider regions), concurrency cap; per-org allowed backends
 - **change log** (DD1): seq → (kind: key | route, id), committed_at
 
@@ -91,12 +91,12 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Keys are hashed (SHA-256) before lookup; the plain key is shown once and never stored. A checksum in the key, an HMAC with a server secret, rejects forged or malformed keys without any lookup, so only keys we issued can reach the primary
 - Each Gateway keeps key_hash → {org, limits, status} in memory, loaded on first use from a read replica
-- Every key change (create, revoke, new limits) is appended to a change log in Postgres; each Gateway polls it every \~1 s, starting 10 s before the last change it has read (the overlap catches out-of-order commits), so a revocation applies within \~1–2 s, and after a gap of any length the next poll reads everything it missed. As a backstop, cached keys are re-read after \~5 min
+- Every key change (create, revoke, new limits) is appended to a change log in Postgres; each Gateway polls it every \~1 s, starting 10 s before the last change it has read (the overlap catches out-of-order commits), so a revocation applies within \~1–2 s, and after a gap of any length the next poll reads everything it missed. As a backstop, every \~5 min it re-reads the last hour of the log, for a commit that landed more than 10 s late
 - Unknown key: a replica miss is checked on the primary (a just-created key may not have replicated), then cached as invalid for \~10 s
 
 **Size:** \~1M active keys × \~200 B ≈ 200 MB per Gateway; polling is a few hundred cheap queries/s in total
 
-**When things fail:** Postgres replica down → polls and new keys go to another replica or the primary; if none answers, cached keys keep working even past 5 min, and revocations wait until polling is back
+**When things fail:** Postgres replica down → polls and new keys go to another replica or the primary; if none answers, cached keys keep working, and revocations wait until polling is back
 
 **Trade-off:** I chose an in-process cache plus polling a change log because keys fit in memory, lookups take microseconds and it adds no new system. Redis lookups or pushed invalidations (pub/sub) are better when revocation must be sub-second or keys don't fit in memory; I'd switch if polling load on Postgres passed a few thousand queries/s.
 
@@ -112,18 +112,18 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Rate limit store (Redis Cluster per region): token buckets per key, reserve then settle
 
-- One Lua script per request: take 1 from the rpm bucket and reserve the estimate from the tpm bucket; over either → 429 with Retry-After
-- Estimate = prompt bytes ÷ 3 (a slightly high guess at prompt tokens, no tokenizer on the hot path) + max_tokens (4k if omitted). Settle adds back (reserved − actual), capped at bucket capacity; sent once, never retried (a lost settle only under-admits until refill, ≤ 1 min). A retry before the first token settles the failed attempt first. A crashed Gateway never settles; the bucket refills within a minute
-- Regions (3 Gateway regions): each gets 10% of the key's limit (e.g. 10 rpm of a 100 rpm key) so an idle region can still start; the other 70% splits by each region's share of the key's usage in the last minute, which the DD3 job computes from `usage` rows every \~30 s and writes to each region's Redis
+- One Lua script per request: take 1 from the rpm bucket and reserve the estimate from the tpm bucket; an estimate above the key's whole tpm limit → 400, since it could never fit; either one empty → 429 with Retry-After; otherwise admit even if tpm goes negative, so a request bigger than the region's share still starts
+- Estimate = prompt bytes ÷ 3 (a slightly high guess at prompt tokens, no tokenizer on the hot path) + max_tokens (4k if omitted). Settle adds back (reserved − actual), capped at bucket capacity; sent once, never retried (a lost settle only under-admits until the bucket refills). A retry before the first token settles the failed attempt first. A crashed Gateway never settles; the bucket just refills, in \~1 min or longer if tpm went negative
+- Regions (3 Gateway regions): each gets 10% of the key's limit (e.g. 10 rpm of a 100 rpm key) so an idle region can still start; the other 70% splits by each region's share of the key's usage in the last minute, which the DD3 job computes from `usage` rows every \~30 s and writes to each region's Redis (no usage in the last minute → the last split stays; equal for a new key)
 - Monthly budgets: a scheduled job writes month-to-date spend per key to Redis every \~30 s (DD3), read by the same script; overshoot ≤ \~1 min of spend
 
 **Size:** \~100k script calls/s at peak (reserve + settle), spread by {key_hash} over \~10 shards per region
 
 **When things fail:** a Redis shard down → its replica takes over in seconds; meanwhile each Gateway fails open with a local bucket of limit × 2 ÷ Gateways: it debits the estimate at admission, settles to actual at the end, and admits while the balance is > 0 (may go negative), so the fleet stays near 2× the limit (100k tpm, 300 Gateways → \~667 tpm each)
 
-**Trade-off:** I chose reserve-then-settle because it's one Lua call each way, a key can't exceed its limit beyond a small, brief overshoot, and corrects to actual usage. Charging only actual tokens after the reply is simpler and better when limits are loose; I'd switch if clients complained that reserving max_tokens cuts their concurrency.
+**Trade-off:** I chose reserve-then-settle because it's one Lua call each way, a key can overshoot its limit by at most one request per region, and it corrects to actual usage. Charging only actual tokens after the reply is simpler and better when limits are loose; I'd switch if clients complained that reserving max_tokens cuts their concurrency.
 
-**In the interview:** "Output length is only known at the end, so I reserve, then settle. One Lua script takes one from the requests bucket and reserves prompt bytes divided by 3 plus max_tokens from the tokens bucket; over either is a 429. At stream end I add back reserved minus actual, once, never retried; a crashed Gateway never settles, so its reservation refills within a minute. Each region gets a 10% floor and splits the rest by its share of last minute's usage, written by the metering job. If a Redis shard fails, each Gateway fails open with a local bucket of twice the limit divided by Gateways, so the fleet stays near 2 times the limit. I chose this over charging only actual tokens after the reply because it caps overshoot; I'd switch if clients complained that reserving max_tokens cuts their concurrency. Here I'd do the math: 50k requests a second is about 100k script calls with reserve and settle, spread over about 10 shards per region."
+**In the interview:** "Output length is only known at the end, so I reserve, then settle. One Lua script takes one from the requests bucket and reserves prompt bytes divided by 3 plus max_tokens from the tokens bucket; an empty bucket is a 429. At stream end I add back reserved minus actual, once, never retried; a crashed Gateway never settles, so its reservation just refills over time. Each region gets a 10% floor and splits the rest by its share of last minute's usage, written by the metering job. If a Redis shard fails, each Gateway fails open with a local bucket of twice the limit divided by Gateways, so the fleet stays near 2 times the limit. I chose this over charging only actual tokens after the reply because it caps overshoot; I'd switch if clients complained that reserving max_tokens cuts their concurrency. Here I'd do the math: 50k requests a second is about 100k script calls with reserve and settle, spread over about 10 shards per region."
 
 ### Step 3 · DD3 Exact metering for billing
 

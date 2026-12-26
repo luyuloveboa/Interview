@@ -33,8 +33,8 @@ Below the line: "Run" with custom input (the same path with a few tests), proble
 
 **Core**
 
-- GET /problems?difficulty=&tag=&cursor= → id, title, difficulty · GET /problems/{slug} → statement, examples, starter code per language, limits
-- POST /submissions {problem_id, language, code, contest_id?} + Idempotency-Key → 202 {submission_id} (429 if the user already has one in flight, DD2)
+- GET /problems?difficulty=&tag=&cursor= → id, title, difficulty · GET /problems/{slug} → statement, examples, starter code per language, limits (both show only problems past visible_at)
+- POST /submissions {problem_id, language, code, kind (run / submit), contest_id?} + Idempotency-Key → 202 {submission_id} (404 if the problem isn't past visible_at, 429 if the user already has one in flight, DD2)
 - GET /submissions/{id} → status, verdict, tests passed / total, first failing case, runtime, memory (polled every 1 s until done)
 - POST /contests/{id}/register → inserts the user's contest_entry (points 0); a contest submit needs it, and must arrive between start_at and end_at (403 otherwise) · GET /contests/{id}/problems → problems (403 before start) · GET /contests/{id}/leaderboard?page= → top rows, my rank (polled every 5 s)
 
@@ -48,7 +48,7 @@ Auth: session cookie or OAuth token; every submission belongs to one user
 
 **Core**
 
-- **problem** (Postgres): problem_id, slug, title, difficulty, tags, statement, starter code per language, time and memory limits, test_version
+- **problem** (Postgres): problem_id, slug, title, difficulty, tags, statement, starter code per language, time and memory limits, test_version, visible_at (publish time; the contest's start_at for a contest problem)
 - **test bundle** (S3): tests/{problem_id}/{test_version}: inputs and expected outputs in one standard format, checker type (exact, float tolerance, any order)
 - **submission** (Postgres): submission_id PK, user_id, problem_id, language, code, kind (submit / run: "Run" uses the example tests and never scores), contest_id, submitted_at (set by the API), status (queued / running / done), verdict (accepted / wrong answer / time limit / memory limit / runtime error / compile error / system error), tests_passed, tests_total, first failing input / expected / actual, runtime_ms, memory_kb, idempotency_key (unique per user)
 - **contest** (Postgres): contest_id, start_at, end_at, problems with points
@@ -148,7 +148,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** the judge worker updates the user's contest_entry in the same transaction as the verdict; every 2 s each API instance reads the contest's entries sorted from a replica and answers ranks from memory
 
 - **Rules (LeetCode style):** points for solved problems; ties broken by finish time = last accepted submitted_at − start_at + 5 min × wrong tries before the accept on solved problems; compile errors and tries on unsolved problems cost nothing
-- **Truth in Postgres:** with a contest submit's verdict (kind = submit; runs never touch it), the worker locks the user's contest_entry row, recomputes that problem from the user's submits for it with start_at ≤ submitted_at < end_at (first accept by submitted_at, wrong tries before it, a handful of rows) and sums points and finish_secs. Recomputing, not adding, makes rejudges, re-runs and repeated writes come out right
+- **Truth in Postgres:** with a contest submit's verdict (kind = submit; runs never touch it), the worker locks the user's contest_entry row, recomputes that problem from the user's submits for it with start_at ≤ submitted_at < end_at (first accept by submitted_at, wrong tries before it, a handful of rows) then sums points and sets finish_secs = latest first accept − start_at + 5 min × wrong tries on solved problems. Recomputing, not adding, makes rejudges, re-runs and repeated writes come out right
 - **Snapshot:** every 2 s each API instance runs SELECT user_id, points, finish_secs FROM contest_entry WHERE contest_id = c ORDER BY points DESC, finish_secs ASC on a replica (an index scan, \~2 MB) and builds a sorted array plus a user_id → rank map; a row equal to the one before it gets the same rank, so ties share a rank
 - **Reads:** the top page is a slice of the array; my rank is one map lookup, both from memory. The leaderboard is at most \~8 s behind (5 s poll + 2 s snapshot + replica lag under 1 s)
 - **End:** at end_at the board says "judging"; once the contest's queue is empty, final standings are one ORDER BY points DESC, finish_secs ASC over contest_entry, stored with the contest

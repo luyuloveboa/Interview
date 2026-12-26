@@ -9,6 +9,7 @@ EV -- "index after commit, query" --> ES[(Elasticsearch: one doc per event)]
 EV -- "badges" --> RD[(Redis: seat states per event)]
 BK -- "claim seats, 15 min hold" --> PG
 BK -- "seat states" --> RD
+BK -- "seat-map snapshot every 1 s" --> CDN
 BK -- "charge once, key booking_id" --> PAY[Payment provider: Stripe / Adyen]
 classDef new stroke:#f60,stroke-width:3px
 classDef ext fill:#fff,stroke:#8c8c8c

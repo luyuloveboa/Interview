@@ -1,10 +1,9 @@
 flowchart LR
-APP[Web and mobile apps] -- "views, edits, RSVP, free/busy" --> API[Calendar API: version checks, late reminder sends]
+APP[Web and mobile apps] -- "views, edits, RSVP, free/busy" --> API[Calendar API: version checks, late reminders to outbox]
 API -- "one txn: event, attendees, outbox" --> PG[(Postgres shards x16: + start index, scan cursor)]
 WK[Shard worker: materializer, notifier, reminder loops, advisory lock] -- "outbox, attendees, mirrors" --> PG
 WK -- "starts at minute + offset" --> PG
 WK -- "notices + reminders, idempotency keys" --> PUSH[Notification system: push, email, drops repeats]
-API -- "reminder due within 30 s: send now" --> PUSH
 classDef new stroke:#f60,stroke-width:3px
 class API,PG,WK new
 classDef ext fill:#fff,stroke:#8c8c8c

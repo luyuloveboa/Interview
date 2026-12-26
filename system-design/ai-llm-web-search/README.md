@@ -50,6 +50,7 @@ Auth: internal only (mTLS from the assistant runtime), which passes the org's sa
 **Used by the deep dives**
 
 - **search result** (DD2, cache): (normalized query, locale, freshness) → top 10 {url, title, snippet}
+- **passage verdict** (DD4, same cache): passage text hash → injection / unsafe verdict
 - **domain state** (DD4, fetcher memory): robots rules, token bucket, backoff_until
 
 ## Part 2 · Design, step by step
@@ -164,7 +165,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Injection: drop hidden text at extraction (display:none, comments); a small classifier drops instruction-like passages; results wrapped as untrusted tool output
 - Runtime: with web text in context, side-effect tools (email, purchases) need confirmation; open() only takes URLs from results or the user, so a page can't leak data via a URL
-- Unsafe content: safe-search, domain blocklists, and a second head on the same small classifier. One pass with both heads (injection, unsafe) runs on the top \~4k ranked tokens; drops backfilled from the next-ranked; verdicts cached by passage hash
+- Unsafe content: safe-search, domain blocklists, and a second head on the same small classifier. One pass with both heads (injection, unsafe) runs on the top \~4k ranked tokens (for /open or a larger max_tokens, on every passage returned); drops backfilled from the next-ranked; verdicts cached by passage hash
 - Own user agent; robots.txt cached 24 h, obeyed; paywalled / login pages → snippet only. Private / metadata IPs blocked: resolve once, check the IP, connect to that IP; repeat per redirect
 - Per domain, in fetcher memory (domain routing): \~5 concurrent, \~10 req/s default; big domains get higher limits from a config list; ÷ N if split; back off on 429 / 503; over limit → cache or snippet
 

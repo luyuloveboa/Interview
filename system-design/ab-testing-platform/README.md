@@ -48,16 +48,16 @@ Auth: company SSO for the console; services read the snapshot with their service
 
 **Core**
 
-- **experiment** (Config DB): exp_id PK, layer_id, salt, status, version, variants (name, weight, params), allocation_pct, targeting rule, primary metric, mde, guardrails, start_at, end_at (computed)
+- **experiment** (Config DB): exp_id PK, layer_id, salt, status, version, variants (name, weight, params), allocation_pct, targeting rule, primary metric, mde, users_per_arm (computed), guardrails, start_at, end_at (computed)
 - **exposure** (log): user_id, exp_id, variant, config_version, ts
 - **product event** (log, already exists): user_id, event name, value, ts
 
 **Used by the deep dives**
 
-- **layer** (DD1, Config DB): layer_id PK, salt, bucket map (10,000 buckets → exp_id or free; the only record of who owns which buckets)
+- **layer** (DD1, Config DB): layer_id PK, salt, bucket map (10,000 buckets → exp_id, or free with the date it was freed; the only record of who owns which buckets)
 - **config snapshot** (DD1, S3): every running experiment and layer, one JSON per environment, with config_version
 - **assignment, user-day metric** (DD2, warehouse): (exp_id, user_id) → variant, first_ts, running x and pre-period y per metric (y: DD3); (date, user_id, metric_id) → value
-- **result** (DD2–DD4, Config DB): (exp_id, metric_id, variant, date) → n, Σx, Σx², Σy, Σy², Σxy (y = pre-period value, DD3)
+- **result** (DD2–DD4, Config DB): (exp_id, metric_id, variant, date, source: batch / stream) → n, Σx, Σx², Σy, Σy², Σxy (y = pre-period value, DD3)
 
 ## Part 2 · Design, step by step
 
@@ -108,7 +108,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** 50B calls/day ≈ 600k/s fleet-wide, two hashes each ≈ 100 ns, so \~12 calls/s per host on average costs nothing. Snapshot: 1,000 experiments × \~2 KB ≈ 2 MB (\~300 KB gzipped). Polls: 50k hosts ÷ 30 s ≈ 1.7k GET/s on S3, nearly all 304 Not Modified; a change makes 50k × 300 KB = 15 GB of downloads spread over 30 s
 
-**When things fail:** the Experiment service or S3 is down → SDKs keep their last snapshot and assignment never stops, only config changes wait. A new host with no snapshot and no disk copy → every call returns the default and logs no exposure, so results aren't skewed. A bad config → rejected by validation before publish; rollback is republishing the previous version. Two hosts on different versions for up to 30 s → exposures carry config_version, and users seen in two variants are dropped from analysis (DD2)
+**When things fail:** the Experiment service or S3 is down → SDKs keep their last snapshot and assignment never stops, only config changes wait. A new host with no snapshot and no disk copy → every call returns the default and logs no exposure, so results aren't skewed. A bad config → rejected by validation before publish; rollback puts the old values back in the Config DB and bumps config_version, so the next snapshot carries the previous content under a higher version. Two hosts on different versions for up to 30 s → exposures carry config_version, and users seen in two variants are dropped from analysis (DD2)
 
 **Trade-off:** I chose deterministic hashing in an SDK over a remote assignment service, because it costs nothing per call, can't go down with the platform, and needs no per-user storage. Stored assignments are better when a user's variant must survive config changes or isn't a pure function of user_id (bandits); I'd add a store for those experiments only.
 
@@ -173,8 +173,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** a Flink job keeps running totals for \~10 guardrail metrics from Kafka and runs a sequential test every 5 minutes; the Experiment service stops an experiment with a conditional update
 
-- **State per user:** keyed by user_id, the list of (exp, variant, first_ts, value per guardrail) from exposures; an entry lives until its experiment stops. A guardrail event for that user updates each of their experiments where ts ≥ first_ts. An event for a user with no entry yet (a crash can beat the exposure batch) waits 5 min in that user's state and is applied when the exposure arrives. When a user's value goes from x to x + v, the variant's totals add Σx += v and Σx² += 2xv + v², so mean and variance per variant stay exact without rescanning users. A new exposure adds 1 to the variant's n
-- **Totals per variant:** one variant's users are spread over all 32 slots, so each slot sums its changes (n, Σx, Σx²) and every 10 s sends them to a second step of the same job, keyed by exp_id. That step holds the running totals, runs the test and upserts the results
+- **State per user:** keyed by user_id, the list of (exp, variant, first_ts, value per guardrail) from exposures; an entry lives until its experiment stops. A guardrail event for that user updates each of their experiments where ts ≥ first_ts. Every guardrail event is also kept for 5 min in that user's state, so an exposure that arrives after it (a crash can beat the exposure batch) still counts it, for that experiment only. When a user's value goes from x to x + v, the variant's totals add Σx += v and Σx² += 2xv + v², so mean and variance per variant stay exact without rescanning users. A new exposure adds 1 to the variant's n
+- **Totals per variant:** one variant's users are spread over all 32 slots, so each slot sums its changes (n, Σx, Σx²) and every 10 s sends them to a second step of the same job, keyed by exp_id. That step holds the running totals, runs the test and upserts the results; both steps read max_harm, weights and status from the same S3 snapshot the SDKs poll
 - **Test:** every 5 minutes, per (exp, guardrail), an always-valid sequential test (mSPRT) on treatment vs control; checking 288 times a day doesn't raise false stops. Stop when harm beyond the guardrail's max_harm has always-valid p < 0.01 with at least 1,000 users per arm. A streaming SRM check alerts the owner too, since a crash before logging shows up there first
 - **Stop:** Flink calls PATCH /experiments/{id} {status: stopped, reason}; the Experiment service runs UPDATE experiment SET status = stopped WHERE id = ? AND status = running and bumps config_version; a repeat call matches 0 rows and does nothing. The next snapshot sends everyone to the default, and the owner is paged. Restarting needs the owner to acknowledge the guardrail
 - **Only guardrails:** \~10 metrics with simple sums (crash, error, revenue, latency over a threshold); everything else stays in the daily batch, which also re-checks guardrails exactly and alerts if the two disagree

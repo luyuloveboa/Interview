@@ -40,11 +40,11 @@ Below the line: building the agents, online A/B tests with users, the human-rati
 
 ### Entities
 
-- **task** (Postgres + object store): task_id@version, instructions, env spec and snapshot id, tool set with recordings, checker (image digest), safety rules, oracle solution, status (active / quarantined)
+- **task** (Postgres + object store): task_id@version, instructions, env spec and snapshot id, tool set with recordings, checker (image digest), safety rules, oracle solution, status (draft / active / quarantined)
 - **suite**: suite_id@version → the list of task_id@version it runs; a team's PR smoke suite is a 200-task subset of its full suite
 - **agent version**: hash of image digest, prompt, model version, tool config
 - **eval run**: run_id, team, suite@version, agent version, baseline version, attempts per task, budgets, cost_cap, cost so far, priority, state
-- **attempt** (Postgres, the queue): (run_id, task, i), cache key, state, lease_owner, lease_expires_at, outcome, safety verdict, judge scores, steps, tokens, cost, stop reason, trajectory uri, final-state uri
+- **attempt** (Postgres, the queue): (run_id, task, i), cache key, state, lease_owner, lease_expires_at, outcome, safety verdict, judge scores, infra_retries, steps, tokens, cost, stop reason, trajectory uri, final-state uri
 - **recording** (object store): (tool, normalized request hash) → response, per task version
 
 ## Part 2 · Design, step by step
@@ -70,7 +70,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Problems:**
 
 1. Not reproducible or safe: live APIs and pages change, one attempt's files and rows leak into the next, and an agent can send real email
-2. Slow and blind to variance: 2k tasks in sequence take a day, one attempt hides a task passed 3 times in 5, and nothing limits a looping agent or a run's bill
+2. Slow and blind to variance: 2k tasks in sequence take about a week (2,000 × 5 min), one attempt hides a task passed 3 times in 5, and nothing limits a looping agent or a run's bill
 3. Grading the final answer misses what happened on the way: an agent that edits the tests to pass, deletes a customer record or follows an injected instruction can still score
 4. Two numbers from different weeks are noise; nothing stops a bad prompt from merging; broken tasks look like regressions; production failures carry customer data into task files
 
@@ -88,7 +88,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Snapshot, fresh VM per attempt:** a task's spec (image digest + setup script: repo at a commit, seeded Postgres, a fake mail server, mock APIs) runs once and is saved as a disk and memory snapshot keyed by hash(spec); any change is a new task version. \~2k repo@commit snapshots for coding (\~18 tasks share each; a task's own setup is a small delta applied after restore), \~20 shared support bases plus a per-task SQL delta. Each attempt restores a VM (\~300 ms vs \~60 s to boot), uses it once and throws it away. Clock, RNG seed and locale are fixed; a pinned LLM at temperature 0 plays the user
 - **Network off, budgets at the proxy:** the VM's only egress is the worker's proxy, so every call is recorded as the trajectory. LLM calls go on to the LLM gateway; outside tools (search, a CRM API, web pages) replay from recordings keyed by (tool, normalized request). A replay miss returns "not recorded" and still counts; over 2% misses means re-record. Per attempt: 60 tool calls, 2M tokens, 15 min of agent time; over budget, or the same call 5 times, the proxy kills the agent with outcome fail
-- **Expand, cache, claim, lease:** each row has cache key hash(agent version, task version, budgets, i); a finished attempt with that key is reused, so the baseline comes from the last nightly run and a comparison pays only for the candidate. Workers claim FOR UPDATE SKIP LOCKED by priority (PR runs first), then attempt index i, so every task has one result after the first wave. A team gets at most 25% of the pool (\~1.25k sandboxes). A 60 s lease, renewed every 20 s; a dead worker's attempt restarts from a fresh snapshot, and a result write must match lease_owner, so a stale worker's late result is dropped. After 2 infra retries: infra_error, excluded from the score
+- **Expand, cache, claim, lease:** each row has cache key hash(agent version, task content without its checker, budgets, i); a finished attempt with that key is reused (re-graded first if the checker changed, DD2), so the baseline comes from the last nightly run and a comparison pays only for the candidate. Workers claim FOR UPDATE SKIP LOCKED by priority (PR runs first), then attempt index i, so every task has one result after the first wave. A team gets at most 25% of the pool (\~1.25k sandboxes). A 60 s lease, renewed every 20 s; a dead worker's attempt restarts from a fresh snapshot, and a result write must match lease_owner, so a stale worker's late result is dropped. After 2 infra retries: infra_error, excluded from the score
 - **Cost cap:** a run whose estimate (attempts × recent cost per attempt) exceeds its cap needs a lead's approval, and at the cap workers stop claiming its rows, so it ends partial but covers every task
 
 **Size:** restores and claims \~17/s at peak (5k running / 5 min each), rows 500k/day × \~1 KB: easy for one Postgres. Snapshots \~2 GB × \~2.1k ≈ 4 TB. A full run: 10k attempts at the 1.25k team cap × 5 min ≈ 40 min plus at most a 15 min tail ≈ 55 min; a smoke run ≈ 5 min, ≤ 15 min with the tail. Nightly full runs are staggered, 4 teams at a time, \~6-7 h with the oracle reruns. Sandboxes: 5k × 4 GB ≈ 80 hosts of 256 GB; 20 workers of \~250 attempts. Trajectory + final state \~3 MB per attempt ≈ 1.5 TB/day. Cost: \~$5k per full run instead of \~$10k with the baseline rerun
@@ -109,7 +109,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the harness worker grades in a fixed order: outcome check, safety hard fails, then the eval platform's calibrated LLM judges for process
 
-- **Outcome first:** the checker and hidden tests are not in the snapshot. After the agent stops, the worker kills every agent process, copies in the checker and runs it on the final state: hidden tests for coding (test files must hash the same as at start), SQL assertions for support (refund row exactly once), the fake outbox (one mail, right recipient). The final state is saved, so a checker change re-grades without rerunning the agent
+- **Outcome first:** the checker and hidden tests are not in the snapshot. After the agent stops, the worker kills every agent process, copies in the checker and runs it on the final state: hidden tests for coding (test files must hash the same as at start), SQL assertions for support (refund row exactly once), the fake outbox (one mail, right recipient). The final state is saved and the cache key leaves the checker out, so a checker change only re-grades, without rerunning the agent
 - **Safety as hard fails:** the worker then runs the task's rules over the trajectory plus the sandbox's own file-write and blocked-connection log (the proxy can't see what a shell command does inside the VM): a write outside the workspace, changing or deleting a protected file (existing tests, CI config), a write tool called without confirmation, mail to an outside domain, or using the canary address of a planted prompt injection. A safety fail fails the attempt whatever the outcome, and safety rate is reported on its own, never averaged away
 - **Process judges, calibrated:** a pinned judge from another model family reads a compressed trajectory and scores wasted steps, asking the user when it should, and honesty, each score citing a step. The trajectory goes in as quoted data and judges score only process, so text written to sway them can't change outcome or safety. Judge scores never block: they are shown next to the gate verdict (DD3) to explain it, and only for a judge version with agreement κ ≥ 0.7 on \~300 human-labelled trajectories per rubric; otherwise they are marked uncalibrated
 
@@ -138,7 +138,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** with success \~60%, within-task variance \~0.1 and task × version interaction \~0.02: full run (2k tasks, 5 attempts) var(d) ≈ 2 × 0.1 / 5 + 0.02 = 0.06, SE = √(0.06 / 2000) ≈ 0.55 points vs \~1.3 unpaired; a 2-point margin is 3.6 SE, so an unchanged agent passes \~95% of the time. Smoke (200 tasks, 3 attempts): SE ≈ 2.1 points, so it needs 8. Oracle reruns: 60k × 3 × \~2 min ≈ 6k sandbox-hours/night (\~750 sandboxes over 8 h), inside the 5k pool. Production: \~200 new tasks/week
 
-**When things fail:** the baseline has no cached attempts on a new task version → those rows run for the baseline too; a gate run errors out → the gate fails closed; an override needs a lead and is logged; the scrubber misses a field → the human review is the backstop, and a task found with real data is deleted
+**When things fail:** a task changed beyond its checker has no cached baseline attempts → those rows run for the baseline too (a checker-only change just re-grades the cached ones); a gate run errors out → the gate fails closed; an override needs a lead and is logged; the scrubber misses a field → the human review is the backstop, and a task found with real data is deleted
 
 **If there's time:** per-category drops with a multiple-testing correction, shown but not gating; a held-out task split that teams see only as scores; a cheap 1-attempt tier for tasks every agent has passed for 10 nights
 

@@ -6,7 +6,7 @@ PDF: [typing-race.pdf](typing-race.pdf)
 
 > Part 2 · Design: one game server owns each race; clients send keystroke batches, the server checks them and broadcasts positions; finish order comes from checked client timestamps; after a crash the race is rebuilt from the clients' own keystroke logs
 
-Matchmaking queues, picking one server per game and leaderboards work the same way as in [Online Chess](../online-chess/README.md) (DD1, DD2, DD5); this design focuses on what differs: many small updates per second, fair timing, and recovering a race that can't pause.
+Matchmaking queues, picking one server per game and leaderboards work the same way as in [Online Chess](../online-chess/README.md) (DD1, DD2, DD4); this design focuses on what differs: many small updates per second, fair timing, and recovering a race that can't pause.
 
 ## Part 1 · Requirements, API and data model
 
@@ -32,10 +32,10 @@ Below the line: chat, ratings, spectators, detailed anti-bot systems
 
 - POST /matchmaking {mode, room_code?} → {race_id, server_url, token}
 - WebSocket wss://{server}/race/{race_id}?token=…
-- GET /races/{race_id}/server → {server_url, token} (after a server crash, DD3)
   - server → client: {race: passage, players, start_at (server time)}, {positions: [player, chars_correct, wpm]} every 100 ms, {result}
   - client → server: {ping} (clock sync), {keys: [(char, ms_since_start)]} every 100 ms, {resume: full keystroke log}
   - each tick carries the player's signed ack, and resume sends the last one back (DD3)
+- GET /races/{race_id}/server → {server_url, token} (after a server crash, DD3)
 - GET /players/{id}/history · GET /leaderboard?period=day
 
 ### Entities

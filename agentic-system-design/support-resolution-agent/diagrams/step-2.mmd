@@ -7,7 +7,7 @@ IW -- "write version chunks" --> SI[(Search index: BM25 + vectors, tenant filter
 AG -- "hybrid query, rerank" --> SI
 AG -- "check hits live; action rows, advisory lock" --> DB
 AG -- "reads, write once with key" --> TA[Tenant account APIs]
-AG -- "over limit approval, model says escalate" --> HD[Tenant helpdesk, human agents]
+AG -- "over-limit handoff, model says escalate" --> HD[Tenant helpdesk, human agents]
 AG -- "LLM calls" --> LLM[LLM provider]
 classDef new stroke:#f60,stroke-width:3px
 class AG,DB new

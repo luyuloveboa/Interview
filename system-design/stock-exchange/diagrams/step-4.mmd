@@ -5,10 +5,11 @@ GW -- "order · cancel, session msg_seq" --> SEQ[Sequencer = Raft leader: pinned
 SEQ -- "append · replicate to 2 of 3" --> LOG[(Event log: journal per shard, snapshots)]
 SEQ -- "committed entries in seq order" --> ME[Matching engine: busy-spin thread, tick-array book, no allocation]
 ME -- "acks · fills, out_seq" --> GW
-LOG -- "trades copied after the fact" --> DB
+LOG -- "replayed by a reader: trades copied after the fact" --> DB
 ME -- "book deltas · trades, out_seq + channel seq" --> MD[Market data publisher: A and B multicast, snapshots, retransmit]
 MD -- "UDP multicast A · B, seq per channel" --> BR
 BR -- "gap: retransmit request (TCP)" --> MD
+MD -- "last trade price" --> GW
 classDef new stroke:#f60,stroke-width:3px
 linkStyle 8 stroke:#f60
 class MD new

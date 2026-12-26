@@ -8,6 +8,7 @@ KF -- "hourly Parquet" --> WH
 AJ[Analysis job: daily Spark, SRM · CUPED · fixed horizon] -- "join · pre-period covariate" --> WH
 AJ -- "delta, CI, SRM" --> CDB
 KF -- "exposures · guardrail events" --> GJ[Guardrail job: Flink, 5-min sequential test]
+WH -- "config snapshot: max_harm, weights, status" --> GJ
 GJ -- "guardrail stats every 5 min" --> CDB
 GJ -- "PATCH status = stopped, reason" --> ES
 classDef new stroke:#f60,stroke-width:3px

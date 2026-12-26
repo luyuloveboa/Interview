@@ -30,7 +30,7 @@ Below the line: multi-turn chat memory, answer feedback, analytics
 **Core**
 
 - POST /ask {question} → streamed answer (SSE) with citations [{doc_id, chunk_id, title, snippet}]
-- POST /documents (upload) → doc_id · DELETE /documents/{id}
+- POST /documents {file, folder_id} → doc_id (readable by the folder's ACL set) · DELETE /documents/{id}
 - Connectors: webhooks from sources + periodic delta sync (internal)
 
 **Below the line**
@@ -45,7 +45,7 @@ Auth: SSO (SAML / OIDC) → user_id, org_id; the user's groups come from the org
 
 - **document** (Document store): doc_id PK, org_id, source, source_id, folder_id, live_version (source modified time + our sequence), title, acl_set_id, status (indexing / ready / failed / deleted)
 - **chunk**: chunk_id PK (doc_id#version#n), org_id, doc_id, version, text (\~500 tokens), embedding (1024 dims), acl_set_id, position in doc
-- **acl set** (DD3): acl_set_id → allowed principals (users, groups); one per folder or distinct permission set
+- **acl set** (DD3): acl_set_id → allowed principals (users, groups); one per folder (a folder_id → acl_set_id row, read on upload) or distinct permission set
 - **principal**: (org_id, user_id) → group ids (synced from the directory)
 
 **Used by the deep dives**

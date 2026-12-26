@@ -43,7 +43,7 @@ Auth: API key or the agent platform's service token; each session belongs to one
 
 **Core**
 
-- **session**: session_id PK, tenant_id, image, size class (vCPU, memory, disk), egress on/off, host_id, vm_id, state (starting / ready / gone; busy, idle and last use are tracked by the host agent, so no write per exec, DD3)
+- **session**: session_id PK, tenant_id, image, size class (vCPU, memory, disk), egress on/off, host_id, vm_id, created_at, state (starting / ready / gone; busy, idle and last use are tracked by the host agent, so no write per exec, DD3)
 
 **Used by the deep dives**
 
@@ -87,7 +87,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** each session runs in its own Firecracker microVM managed by a host agent; fixed limits per exec and per VM; network only through an egress proxy
 
-- **MicroVM:** Firecracker (KVM) gives each session its own guest kernel; the host exposes only a few virtual devices (virtio block, vsock), so an escape needs a hypervisor or KVM bug. The VM process runs under a jailer on dedicated, credential-free hosts, so even a Firecracker bug lands in an empty jail
+- **MicroVM:** Firecracker (KVM) gives each session its own guest kernel; the host exposes only a few virtual devices (virtio block, vsock), so an escape needs a hypervisor or KVM bug. The VM process runs under a jailer on dedicated hosts that hold no database or customer credentials, so even a Firecracker bug lands in an empty jail
 - **Per VM:** the interpreter runs as an unprivileged user on a read-only root; writes go to a capped overlay disk; memory is fixed by size class, process count is limited, and a cgroup CPU quota per VM protects neighbors
 - **Per exec:** on timeout (default 30 s, max \~10 min) the agent interrupts the code and keeps the session; if it won't stop, the interpreter restarts and the caller is told memory state is lost. Output is capped (64 KB inline, rest to S3, then truncated)
 - **Network:** no NIC by default. Egress sessions get a tap device whose only route is the egress proxy: allowlisted domains, bandwidth caps, logging; metadata endpoints and internal ranges are never reachable. Mining-like CPU or scanning at the proxy → kill the session, flag the tenant. The host agent talks to the guest over vsock, never over a network

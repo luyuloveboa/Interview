@@ -4,7 +4,7 @@ BR -- "push whole desired state" --> DV
 BR -- "by device_id" --> KF[(Kafka: telemetry, reported)]
 KF --> SP[Stream processor: rollups, 15-min averages]
 SP -- "latest values, 15-min averages" --> RD[(Redis: values, conn registry, pending set, leases)]
-SP -- "history, late 1-min rollups" --> SH[(Cassandra: rollups, devices, shadows, grid events, event_device)]
+SP -- "history, late uploads" --> SH[(Cassandra: rollups, devices, shadows, grid events, event_device)]
 KF -- "raw Parquet, 30 days" --> OB[(Object store: raw Parquet)]
 US[Homeowner / operator] --> API[API servers: desired writes, reconciler loop, grid-event planner on a region lease, measures cut]
 API -- "live view, registry, pending set, 15-min averages, latest values every 10 s" --> RD

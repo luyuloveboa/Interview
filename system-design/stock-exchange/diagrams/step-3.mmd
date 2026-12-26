@@ -5,11 +5,12 @@ GW -- "order · cancel, session msg_seq" --> SEQ[Sequencer = Raft leader: pinned
 SEQ -- "append · replicate to 2 of 3" --> LOG[(Event log: journal per shard, snapshots)]
 SEQ -- "committed entries in seq order" --> ME[Matching engine: busy-spin thread, tick-array book, no allocation]
 ME -- "acks · fills, out_seq" --> GW
-LOG -- "trades copied after the fact" --> DB
+LOG -- "replayed by a reader: trades, top of each book" --> DB
 MD[Market data service: polls book · trades] -- "poll every 100 ms" --> DB
 MD -- "book · trades" --> BR
+MD -- "last trade price" --> GW
 classDef new stroke:#f60,stroke-width:3px
-linkStyle 0 stroke:#f60
+linkStyle 0,9 stroke:#f60
 class GW,SEQ,ME new
 classDef ext fill:#fff,stroke:#8c8c8c
 class BR ext

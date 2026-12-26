@@ -39,7 +39,7 @@ Below the line: loading weights into GPUs and shifting traffic (that is a rollou
 
 **Internal (machine agent ↔ tracker, agent ↔ agent)**
 
-- POST /heartbeat {node_id} every 5 s → active dist_ids for this node, each with its signed manifest URL (how an agent learns of a new distribution or a cancel)
+- POST /heartbeat {node_id} every 5 s → dist_ids whose targets include this node, each with its state (running / paused / done / cancelled) and signed manifest URL (how an agent learns of a new distribution or a cancel; only an explicit cancelled stops one, a missing id changes nothing)
 - POST /announce {dist_id, node_id, have (bitmap or diff), rates, current role} → {role, peers [{node, addr, rack}], rate caps}
 - Have channel (agent ↔ agent, on each peer connection): full have bitmap once on connect, then HAVE(index) to every connected peer the moment a piece verifies
 - Tracker → coordinator, every \~10 s: {dist_id, dc, pieces held (summed from announce bitmaps), download rate, node_ids heard from since the last summary} (DD3)

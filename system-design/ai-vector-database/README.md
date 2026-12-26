@@ -33,7 +33,7 @@ Below the line: keyword / hybrid search, computing embeddings, cross-region repl
 
 - PUT /collections/{c}/vectors {vectors: [{id, values[], metadata}]} → {offsets: {shard: offset}} (upsert, ≤ 1,000 per batch)
 - POST /collections/{c}/delete {ids[] | filter} → {offsets} (filter on indexed fields; each shard resolves it, DD4)
-- POST /collections/{c}/query {vector, top_k, filter?, min_offsets?} → [{id, score, metadata}]
+- POST /collections/{c}/query {vector, top_k, filter?, min_offsets?} → {results: [{id, score, metadata}], partial}
 
 **Below the line**
 
@@ -51,7 +51,7 @@ Auth: API key → tenant_id; every collection belongs to one tenant
 
 **Used by the deep dives**
 
-- **shard** (DD2, Metadata DB): shard_id → Kafka partition, replica nodes, seal leader (lease); collection → shard(s)
+- **shard** (DD2, Metadata DB): shard_id → Kafka partition, replica nodes, seal leader (lease); collection → shard(s); during a move (DD4) also new_shards, writes_paused
 - **segment** (DD3, S3): IVF centroids, PQ codebook and codes, full vectors, metadata columns + bitmaps, sorted (collection_id, id) → row map; one (dims, metric) per segment; per-shard **manifest**: live segments, delete bitmaps, log offset
 
 ## Part 2 · Design, step by step
@@ -95,9 +95,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - IVF: k-means on a sample gives \~16k centroids per 50M vectors; each vector joins the list of its nearest centroid
 - PQ: each vector is cut into dims/8 pieces of 8 dims, each coded as 1 byte → 128 B at 1024 dims (32× smaller)
-- Query: compare with the centroids, scan the nearest \~64 lists (\~200k codes, 26 MB) with lookup tables (\~5 ms on one core), keep the best \~200
+- Query: find the nearest \~64 centroids with a small HNSW over them (< 1 ms; comparing all 16k would read 67 MB), scan their lists (\~200k codes, 26 MB) with lookup tables (\~5 ms on one core), keep the best \~200
 - Re-rank those 200 with full vectors read from local NVMe (200 × 4 KB in parallel ≈ 1–2 ms), return the top k
-- Weekly, per collection, one API instance (the one whose conditional update moves recall_checked_at forward a week) coordinates a check: it sends \~1k of the collection's own vectors as queries, each excluding itself, to one replica of every shard; each replica scans its own full vectors on local NVMe at low priority and returns its exact top 10, merged like any search: recall@10 < 0.95 → raise nprobe / rerank_depth; > 0.98 with p99 headroom → lower them. Both live on the collection row; the API sends them with each query
+- Weekly, per collection, one API instance (the one whose conditional update moves recall_checked_at forward a week) coordinates a check: it sends \~1k of the collection's own vectors as one batched query (one pass over the data), each excluding itself, to one replica of every shard; each replica scans its own full vectors on local NVMe at low priority and returns its exact top 10, merged like any search: recall@10 < 0.95 → raise nprobe / rerank_depth; > 0.98 with p99 headroom → lower them. Both live on the collection row; the API sends them with each query
 
 **Size:** 10B × (128 B code + 8 B id) ≈ 1.4 TB RAM per copy (vs \~41 TB for HNSW); 40 TB of full vectors on NVMe; the weekly recall check reads each shard's full vectors once, 50M × 4 KB = 200 GB, \~7 min at 500 MB/s
 
@@ -105,7 +105,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose IVF-PQ with SSD re-ranking because it needs \~30× less RAM, scan cost is predictable and segments are easy to rebuild. HNSW in RAM also works and is better for small collections (< \~50M vectors) or p99 < 10 ms; I'd offer it if a tier needed that.
 
-**In the interview:** "40 TB of float vectors won't fit in RAM, so I store each shard as IVF-PQ. K-means gives about 16k centroids per 50M vectors, and product quantization cuts each 1024-dim vector to 128 bytes, 32 times smaller. A query compares against the centroids, scans the nearest 64 lists with lookup tables, keeps the best 200, and re-ranks those with full vectors from local NVMe. I chose this over HNSW in RAM because it needs about 30 times less memory and segments are easy to rebuild; HNSW is better for collections under about 50M or a p99 under 10 ms. Recall drifts as new data moves away from the centroids, so compaction retrains them, and a weekly check sends 1k of the collection's own vectors to one replica per shard for an exact scan of its local disk, then tunes lists probed and re-rank depth. A slow SSD means re-ranking fewer. Here I'd do the math: 10B times 136 bytes of code and id is about 1.4 TB of RAM per copy, versus about 41 TB for HNSW."
+**In the interview:** "40 TB of float vectors won't fit in RAM, so I store each shard as IVF-PQ. K-means gives about 16k centroids per 50M vectors, and product quantization cuts each 1024-dim vector to 128 bytes, 32 times smaller. A query finds the nearest 64 centroids through a small graph over them, scans their lists with lookup tables, keeps the best 200, and re-ranks those with full vectors from local NVMe. I chose this over HNSW in RAM because it needs about 30 times less memory and segments are easy to rebuild; HNSW is better for collections under about 50M or a p99 under 10 ms. Recall drifts as new data moves away from the centroids, so compaction retrains them, and a weekly check sends 1k of the collection's own vectors to one replica per shard for an exact scan of its local disk, then tunes lists probed and re-rank depth. A slow SSD means re-ranking fewer. Here I'd do the math: 10B times 136 bytes of code and id is about 1.4 TB of RAM per copy, versus about 41 TB for HNSW."
 
 ### Step 2 · DD2 Scale: shards, scatter-gather, replicas from a log
 
@@ -119,7 +119,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Shards hold ≤ \~50M vectors: small collections with the same (dims, metric) share a shard by placement only; bigger ones are split over several by hash(id)
 - Writes: the Router appends each upsert or delete to the shard's Kafka partition (acks=all, min.insync.replicas=2) and returns {shard: offset}; 3 replicas in 3 zones consume it, so they apply the same writes in the same order
-- Query: the Router finds the collection's shards (map cached from Postgres), sends to one replica of each, each returns its top k, the Router merges them
+- Query: the Router finds the collection's shards (map cached from Postgres for \~5 s), sends to one replica of each, each returns its top k, the Router merges them
 - Tail latency: no answer by \~15 ms (p95) → send the same request to another replica; past the deadline, return partial results, flagged
 
 **Size:** 10B / 50M = 200 shards; a node with 256 GB RAM + 8 TB NVMe holds \~20 (\~140 GB codes, \~4 TB vectors) → \~10 nodes per copy, \~30 with 3 replicas. CPU: assume most queries hit 1 shard (most tenants < 1M vectors), so 20k/s × \~5 ms (DD1) ≈ 100 cores across 30 nodes; a query on a 1B-vector collection hits 20 shards (\~100 core-ms), which is why the largest tenants get dedicated nodes (DD4). Kafka keeps 6 h: a replay starts at the manifest's offset, at most \~10 min old (DD3), so 6 h covers a stalled sealer for hours; 50k upserts/s × 4 KB × 21,600 s ≈ 4.3 TB per copy, \~13 TB at replication factor 3
@@ -141,9 +141,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** each shard = a small mutable segment + immutable IVF-PQ segments in S3; tombstones; compaction
 
 - Each replica inserts consumed writes into a mutable segment, a small in-memory HNSW searched alongside the sealed ones: visible \~1 s after the write
-- Every \~10 min one replica (lease in the Metadata DB) seals it into IVF-PQ in S3 and writes a manifest (segments + log offset); the others download it
+- Every \~10 min one replica (lease in the Metadata DB) seals it into IVF-PQ in S3 and writes a manifest (segments + log offset) with a conditional put over the version it started from, so a sealer that lost its lease can't replace a newer one; the others download it
 - Delete = a tombstone in the log carrying (collection_id, id), so a shared shard never hits another collection's row; replicas find it in each segment's sorted (collection_id, id) → row map and set its delete bit. Upsert = tombstone + insert
-- The lease holder also compacts: merges small segments, rewrites any > \~20% deleted, retrains centroids
+- The lease holder also compacts: merges small segments, rewrites any > \~20% deleted, retrains centroids, then, if the files it replaces are still in the latest manifest, swaps the new ones in with the same conditional put, keeping segments and deletes added meanwhile
 - On a manifest swap, replicas drop mutable-segment rows with seq ≤ its offset and re-apply tombstones with seq > it: no deleted row returns
 - Read-your-writes: a query with min_offsets waits until each shard has applied its offset
 
@@ -153,7 +153,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a small mutable HNSW plus immutable IVF-PQ segments because writes stay cheap, sealed segments never change and recovery is a download. Updating one HNSW in place also works and is better for small collections with few deletes; I'd use it if seals and compactions cost too much CPU.
 
-**In the interview:** "IVF-PQ needs trained centroids, so new writes can't go into it directly. Each replica inserts consumed writes into a small in-memory HNSW, searched next to the sealed segments, so a write is visible in about a second. Every 10 minutes one replica holding a lease seals it into IVF-PQ in S3 and writes a manifest with the log offset. A delete is a tombstone keyed by collection and id that sets a delete bit through each segment's id to row map. On a manifest swap, replicas drop mutable rows at or below its offset and re-apply newer tombstones, so no deleted row comes back. I chose this over one HNSW updated in place because sealed segments never change; in place is better for small collections with few deletes. If the sealer dies mid-build, the lease moves and the seal is redone from the log. Here I'd do the math: 50k writes a second over 200 shards is 250 per shard, so 10 minutes is about 0.6 GB per shard."
+**In the interview:** "IVF-PQ needs trained centroids, so new writes can't go into it directly. Each replica inserts consumed writes into a small in-memory HNSW, searched next to the sealed segments, so a write is visible in about a second. Every 10 minutes one replica holding a lease seals it into IVF-PQ in S3 and writes a manifest with the log offset, unless a newer one exists. A delete is a tombstone keyed by collection and id that sets a delete bit through each segment's id to row map. On a manifest swap, replicas drop mutable rows at or below its offset and re-apply newer tombstones, so no deleted row comes back. I chose this over one HNSW updated in place because sealed segments never change; in place is better for small collections with few deletes. If the sealer dies mid-build, the lease moves and the seal is redone from the log. Here I'd do the math: 50k writes a second over 200 shards is 250 per shard, so 10 minutes is about 0.6 GB per shard."
 
 ### Step 4 · DD4 Filtered search and multi-tenancy
 
@@ -168,7 +168,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Each segment keeps an inverted index on indexed fields (value → roaring bitmap of rows); a range is the OR of the bitmaps of the values in it, with high-cardinality numbers bucketed (e.g. by day) and the edge buckets checked per row; a filter becomes one bitmap, ANDed with the delete bitmap
 - Pre-filter in the scan: IVF skips codes whose bit is 0 and probes more lists until it has \~200 candidates
 - Very selective (< \~1%) → skip IVF, scan the matching PQ codes, then re-rank; in the mutable HNSW, brute-force the matching rows (< \~1.5k at < 1%): k results whenever k exist
-- Shared shards: the Router checks that the collection belongs to the API key's tenant (else 404), then adds collection_id = X to every shard request; past \~5M vectors a collection gets its own segments; past 50M it moves to its own shards: their replicas load its rows from the shared segments and tail the old partition (its writes only) until caught up, then the Router pauses its writes for a moment, flips the shard map once the new shards reach the old partition's last offset, and a filter tombstone removes it from the old shard
+- Shared shards: the Router checks that the collection belongs to the API key's tenant (else 404), then adds collection_id = X to every shard request; past \~5M vectors a collection gets its own segments; past 50M it moves to its own shards. The old shard's lease holder (DD3) runs the move; if it dies, the next holder continues from the shard map. The new replicas load its rows from the shared segments and tail the old partition (its writes only) until caught up. Then the shard map marks its writes paused (Routers answer 503, retry). After one cache TTL plus the write timeout (\~6 s) every Router has seen that and no append is in flight, so once the new shards reach the old partition's last offset, the map flips to them. Another TTL later a filter tombstone removes it from the old shard
 - Delete by filter: the Router logs one tombstone (filter AND collection_id = X) per shard; replicas delete matching rows with seq < its offset (bitmaps + mutable rows); re-applied on manifest swap like id tombstones
 - Per-tenant query and write quotas in the Router (429 when exceeded); the largest tenants get dedicated nodes
 

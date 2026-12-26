@@ -31,8 +31,9 @@ Out of scope: exactly-once transactions across partitions, cross-region replicat
 **Core** (binary protocol over long-lived TCP connections)
 
 - Produce(topic, partition, record batch, acks, producer_id, epoch, base_seq) → base offset
+- InitProducer() → producer_id, epoch (DD4)
 - Fetch(topic, partition, offset, max_bytes) → record batches up to the high-watermark
-- JoinGroup / Heartbeat (group_id) → assigned partitions, generation · CommitOffset(group, generation, topic, partition, offset) · FetchOffset
+- JoinGroup / Heartbeat (group_id, member_id) → assigned partitions, generation · CommitOffset(group, generation, topic, partition, offset) · FetchOffset
 - Metadata(topics) → partition → leader broker (any broker answers)
 
 **Below the line**
@@ -51,7 +52,7 @@ Out of scope: exactly-once transactions across partitions, cross-region replicat
 **Used by the deep dives**
 
 - **committed offset** (DD3): (group, topic, partition) → offset, plus each group's generation and members, in a compacted internal topic
-- **producer state** (DD4): (producer_id, partition) → epoch, last 5 batch sequences
+- **producer state** (DD4): (producer_id, partition) → epoch, last 5 batches' (base_seq, base offset)
 
 ## Part 2 · Design, step by step
 
@@ -142,7 +143,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - A group's coordinator is the leader of partition hash(group_id) mod 50 of the __consumer_offsets topic (replicated like any other)
 - Members join and heartbeat; the coordinator assigns each partition to exactly one member, so order per partition holds within the group
 - Each rebalance bumps the group's generation; commits carry it and the coordinator rejects a commit from an old generation, so a consumer that paused past the session timeout can't overwrite the new owner's offset; the member list and generation are written to the same offsets partition, so a new coordinator keeps them
-- Rebalances are incremental: only partitions that move are paused; a restarting member keeps its partitions if it rejoins within the session timeout (static membership)
+- Rebalances are incremental: only partitions that move are paused; a restarting member keeps its partitions if it rejoins within the session timeout with the same member_id, set in its config (static membership)
 - A consumer commits (group, topic, partition) → next offset after processing, every \~5 s: at-least-once; the coordinator keeps the latest in memory
 - Lag = high-watermark − committed offset, per partition; alert on it
 

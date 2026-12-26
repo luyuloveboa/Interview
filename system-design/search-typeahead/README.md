@@ -47,7 +47,7 @@ Auth: none for suggestions (public); results never include anything tied to one 
 
 **Core**
 
-- **query**: query_id, normalized text, locale, score (decayed count of distinct searchers; from DD1 on, kept in a score file in S3 that the Index builder rewrites daily)
+- **query**: query_id, normalized text, locale, score (decayed count of distinct searchers), eligible (set the first day 50 distinct searchers search it, DD4); from DD1 on, both are kept in a score file in S3 that the Index builder rewrites daily
 
 **Used by the deep dives**
 

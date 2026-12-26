@@ -38,7 +38,7 @@ Out of scope: comments and suggestions, images and tables, export, search inside
 - WebSocket /docs/{id}/live, doc_token in the first message (edit together in real time):
   - client → server: op {client_id, seq, base_rev, ops: insert / delete at a position}
   - server → client: ack {seq, rev} · remote op {rev, author, client_id, seq, ops} · on join: snapshot + rev + your last applied seq
-  - both ways: cursor {user_id, position, selection} · join / leave
+  - both ways: cursor {user_id, rev, position, selection} · join / leave
 - GET /docs/{id}/ops?since=rev → ops missed while disconnected
 
 **Below the line**
@@ -99,7 +99,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The server is the single sequencer for a doc: every accepted op gets the next revision number (rev)
 - The client sends each op with base_rev, the last rev it had seen. The server transforms it against every op applied since then (Bob's delete before position 5 moves Alice's insert to 4), applies it and broadcasts it with its new rev
 - The client keeps one op in flight and buffers the rest, merging buffered keystrokes into one op. Incoming ops are transformed against its pending ones, so its own typing never waits (the Jupiter model Google Docs uses). Cost: a transform is O(ops since base_rev); a client far behind catches up and rebases its pending ops before it resends (DD3)
-- Cursors are positions at a rev, so they're transformed with every op and stay on the right character. They are never stored: the client sends one only when it moves, at most \~10/s; the server coalesces them and broadcasts every \~50–100 ms. Presence is the live connections, with a \~10 s heartbeat; a client silent for \~30 s is dropped
+- Cursors are positions at a rev, so they're transformed with every later op (except the sender's own, which the position already counts) and stay on the right character. They are never stored: the client sends one only when it moves, at most \~10/s; the server coalesces them and broadcasts every \~50–100 ms. Presence is the live connections, with a \~10 s heartbeat; a client silent for \~30 s is dropped
 
 **When things fail:** a transform bug makes copies diverge silently → every 200 revs (and on idle) the server sends (rev, hash of its copy); a client at that rev compares its confirmed state and reloads on mismatch. A background task hashes, not the ack path: ≤ \~25k/s fleet-wide (5M ops/s ÷ 200). The server fails over → presence is empty until reconnecting clients resend their cursor; under load, cursor rate is cut first
 
@@ -165,7 +165,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** doc tokens; pending ops in IndexedDB; a home region per doc with an async replica
 
 - Opening a doc checks the ACL in Document service and returns a short-lived doc token with the user's role and the doc's home region; the WebSocket gateway verifies it locally, which is enough to find the home region and reject forged tokens. The token alone doesn't grant editing: when a connection joins, the owner first registers it, then reads that user's current row in doc_acl once (so a revoke during the join either shows in the read or finds the connection to close), and rejects viewer ops
-- When access changes, Document service commits doc_acl, then finds the owner (shard map) and tells it to close that connection, retrying until it answers. If the user reconnects with the old token, the owner reads the new row and refuses; a new owner after a crash does the same read for every connection that joins
+- When access changes, Document service commits doc_acl, then finds the owner (shard map) and tells it to close that connection, retrying until it answers. In case that call is lost in a crash, the owner also re-reads each open connection's row every \~10 min (10M ÷ 600 s ≈ 17k reads/s). If the user reconnects with the old token, the owner reads the new row and refuses; a new owner after a crash does the same read for every connection that joins
 - Offline: the client saves pending ops in IndexedDB, each with (client_id, seq), and resends them on reconnect as in DD3, while the op log still holds the missed ops (\~3 days). Offline longer: the client's version is saved as a copy of the doc; the UI warns when edits haven't synced for a while
 - Multi-region: each doc's owner runs in its home region (in the token; etcd per region), remote users' nearest gateway forwards there, and Document DB (docs, ACLs, op log) and snapshots replicate async to a second region while clients keep acked ops in IndexedDB for about a minute, far above the few seconds of replication lag the NFR allows (lag is alarmed above \~10 s)
 - Size: the offline limit is the op log's \~3 days, \~120 TB at \~40 TB/day (DD3); remote editors see others' edits \~100 to 200 ms later, their own instantly

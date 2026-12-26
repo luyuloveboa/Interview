@@ -47,7 +47,7 @@ Below the line: ranking quality, loyalty programs, split payments, visa rules, f
 
 **Used by the deep dives**
 
-- **booking_step** (DD2, SQL DB): (booking_id, step_no) PK, kind (reprice / authorize / hold_flight / book_hotel / ticket / capture / void / cancel / release_hold / refund), idempotency_key, status (started / succeeded / failed / unknown), provider_ref, response
+- **booking_step** (DD2, SQL DB): (booking_id, step_no) PK, kind (reprice / authorize / hold_flight / book_hotel / ticket / exchange / capture / void / cancel / release_hold / refund), idempotency_key, status (started / succeeded / failed / unknown), provider_ref, response
 - **watch** (DD3, SQL DB): watch_id, trip_item_id, kind (price / schedule), next_check_at, last_price, alerted_bucket, state
 - **trip_event** (DD3, SQL DB): partner event id (unique), trip_item_id, kind (schedule change / cancellation), payload, status
 

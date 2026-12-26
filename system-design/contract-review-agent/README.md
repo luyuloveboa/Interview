@@ -34,7 +34,7 @@ Below the line: negotiating with the counterparty, drafting contracts from scrat
 - POST /contracts (file) → contract_id, version
 - POST /reviews {contract_id, version, playbook_id} → review_id
 - GET /reviews/{review_id} → state, findings and edits (streamed as each rule finishes)
-- POST /edits/{edit_id}:decide {accept | reject | modify, new_text?, reason?}
+- POST /edits/{edit_id}:decide {accept | reject | modify | confirm (second lawyer, DD3), new_text?, reason?}
 - GET /reviews/{review_id}/export → document with accepted edits as tracked changes and comments
 
 ### Entities

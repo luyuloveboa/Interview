@@ -32,7 +32,7 @@ Below the line: labeler payroll and invoicing, recruiting and onboarding tests, 
 
 **Core**
 
-- POST /campaigns {prompt_set@version, models [checkpoint ids], task_type, rubric@version, requirements {language, skill, clearance}, overlap_rate} → campaign_id
+- POST /campaigns {prompt_set@version, models [checkpoint ids], task_type, rubric@version, requirements {language, skill, clearance, vendors?, regions?}, overlap_rate} → campaign_id
 - POST /tasks/next → {task_id, prompt, responses (shuffled), rubric, lease_until}
 - POST /tasks/{id}/labels {choice or ranking, ratings, rewrite?, time_spent} → 200, or 409 if the lease was lost
 - POST /tasks/{id}/lease → new lease_until, or 409 if the lease was lost (the open task page renews every \~5 min, DD1)
@@ -53,13 +53,13 @@ Auth: SSO for researchers and employees; vendor labelers via their own IdP, scop
 - **task**: task_id, campaign_id, item_id (prompt hash), response ids, labels_needed, open_slots, language, skill, priority, severity, sensitive category (DD4), gold flag + expert_answer (DD2; gold tasks are their own pool, no open_slots)
 - **response** (DD3): response_id, prompt_id, model checkpoint hash, sampling settings + seed, system prompt version, text
 - **label** (append-only): label_id, task_id, labeler_id, values, display order (the shuffled order this labeler saw), rubric version, time_spent, created_at, excluded_at (nullable; the one field set later, by DD2)
-- **labeler**: labeler_id, languages, skills, clearance + opted-in categories, vendor, trust score per skill
+- **labeler**: labeler_id, languages, skills, clearance + opted-in categories, vendor, region, trust score and paused flag per skill
 
 **Used by the deep dives**
 
 - **assignment** (DD1): (labeler_id, item_id) UNIQUE → task_id, lease_until, status, display order (set at claim; a re-returned lease reuses it, and submit copies it into the label)
 - **dataset version** (DD3): name, v, parent, manifest path in S3, content hash, filter policy
-- **exposure** (DD4): (labeler_id, day) → sensitive tasks seen, per category
+- **exposure** (DD4): (labeler_id, day) → sensitive tasks seen per category, run_count, last_sensitive_at
 
 ## Part 2 · Design, step by step
 
@@ -126,15 +126,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Gold: \~5% of claims return a gold item (expert answer) of the same skill and language, like any task; probation labelers get \~20% gold and only overlap tasks. Gold is its own pool (≥ \~1k per skill + language, topped up by experts), no slots; each labeler sees one once; DD4 filters apply. The claim transaction rolls the dice first; on a gold roll it runs the same query on gold tasks without the open_slots filter, inserts the assignment (its unique key gives the once per labeler) and decrements nothing; if no unseen gold is left, it falls back to a normal task
 - Agreement: on overlap tasks each label is compared with the other two; per campaign we report Krippendorff's alpha, and items where labelers split are sent to expert review as ambiguous, not counted as errors
 - Trust score (cron every \~10 min): a Beta estimate of gold accuracy, recent weeks weighted more, blended with agreement with peers. Flags: median time far below others, or always choosing the same position (responses are shown in random order); skips never count toward trust or flags
-- Below a threshold → paused for that skill; labels since their last good score are marked excluded (never deleted); the same transaction adds 1 to each such task's open_slots, so it is claimable again until labels_needed valid labels exist
+- Below a threshold, or flagged → paused for that skill; their last 2 weeks of labels in it (as long as gold needs to confirm, see Size) are marked excluded (never deleted); the same transaction adds 1 to each such task's open_slots, so it is claimable again until labels_needed valid labels exist
 
 **Size:** \~200 labels/labeler/week → \~10 gold/week, so gold confirms within \~1–2 weeks; speed and position flags catch spammers within a day (\~40 labels); \~50k gold labels/week
 
-**When things fail:** a wrong gold answer → good labelers miss it; items missed by > 50% are pulled for review; a labeler who has used all gold is scored on agreement and flagged for new gold
+**When things fail:** a wrong gold answer → good labelers miss it; items missed by > 50% are pulled for review; a labeler who has used all gold is scored on agreement until experts add new gold
 
 **Trade-off:** I chose gold items plus a simple Beta score because they are explainable to labelers and vendors and need no model. Dawid–Skene (learns each labeler's error pattern from overlap alone) is better when most items have several labels; I'd switch if gold became too costly to write.
 
-**In the interview:** "About 5% of claims return a hidden gold item with an expert answer; new labelers get 20% gold and only overlap tasks. On overlap tasks, items where labelers split go to expert review as ambiguous, not as errors. A cron every 10 minutes turns gold accuracy, as a Beta estimate, plus peer agreement into a trust score per labeler and skill, and flags anyone far faster than others or always picking the same position. Below the threshold they're paused, their recent labels are marked excluded, never deleted, and those slots reopen. Gold that over half of labelers miss is pulled for review. I chose gold plus a Beta score because labelers and vendors can understand it; Dawid-Skene is better when most items have several labels. Here I'd do the math: 200 labels a week at 5% is 10 gold a week, so gold takes 1 to 2 weeks, while speed and position flags catch spammers within a day."
+**In the interview:** "About 5% of claims return a hidden gold item with an expert answer; new labelers get 20% gold and only overlap tasks. On overlap tasks, items where labelers split go to expert review as ambiguous, not as errors. A cron every 10 minutes turns gold accuracy, as a Beta estimate, plus peer agreement into a trust score per labeler and skill, and flags anyone far faster than others or always picking the same position. Below the threshold or flagged, they're paused, their last two weeks of labels are marked excluded, never deleted, and those slots reopen. Gold that over half of labelers miss is pulled for review. I chose gold plus a Beta score because labelers and vendors can understand it; Dawid-Skene is better when most items have several labels. Here I'd do the math: 200 labels a week at 5% is 10 gold a week, so gold takes 1 to 2 weeks, while speed and position flags catch spammers within a day."
 
 ### Step 3 · DD3 Datasets: immutable snapshots with lineage
 
@@ -150,7 +150,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Labels are append-only: a correction is a new row; exclusions (DD2) are timestamped flags, so state "as of T" in the hot window is queryable
 - Export job: one query as of T (created_at ≤ T, flags set ≤ T) applies the filter policy (not excluded; overlap → majority or keep all) and writes Parquet to S3. Trust acts only through timestamped exclusions, so reruns match
 - A version is a manifest listing the Parquet files, T, the filter policy and a content hash; files are written once (S3 Object Lock). A version row records parent and manifest; training records name@v
-- Archive: weeks older than \~6 months move out of Postgres into a raw label archive in S3 (every label with its flags, written once); an export reads Postgres for the hot window and the archive for older weeks, so a new filter policy can still be applied to old weeks. Exclusions (DD2) only touch labels since a labeler's last good score, so archived weeks never change
+- Archive: weeks older than \~6 months move out of Postgres into a raw label archive in S3 (every label with its flags, written once); an export reads Postgres for the hot window and the archive for older weeks, so a new filter policy can still be applied to old weeks. Exclusions (DD2) only reach back 2 weeks, so archived weeks never change
 
 **Size:** \~1M labels/week × \~10 KB (rows carry prompt + responses) ≈ 10 GB/week raw, \~3 GB Parquet; \~6 months hot in Postgres (\~250 GB), older weeks only in the raw archive
 

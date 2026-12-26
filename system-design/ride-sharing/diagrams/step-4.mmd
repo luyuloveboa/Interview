@@ -4,7 +4,7 @@ RA -- "poll driver position" --> LS[Location service: driver WebSockets, demand 
 RS -- "conditional step + ride_event" --> RDB[(Ride DB: sharded by city, events · outbox)]
 RS -- "signed quote · match" --> DS[Dispatch service: surge every 30 s, hot-cell batches]
 RS -- "mark driver free" --> LS
-RS -- "hold · charge, key = ride_id" --> PAY[Payments: hold · charge]
+RS -- "hold · charge · release, key = ride_id:op" --> PAY[Payments: hold · charge · release]
 DS -- "route · ETA" --> MAPS[Maps API: route · ETA]
 DS -- "nearby · offer · demand" --> LS
 LS -- "HSET · ZADD · INCR demand" --> LST[(Location store: Redis, cells · demand · surge)]

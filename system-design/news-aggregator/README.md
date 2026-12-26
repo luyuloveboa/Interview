@@ -33,7 +33,7 @@ Below the line: training the ranking model, full-text search, breaking-news push
 
 - GET /feed?cursor= → {stories: [card], next_cursor}; a card is story_id, title, lead article (publisher, url, image), source count, updated_at
 - GET /topics/{topic_id}?region=&lang=&cursor= → same shape, not personalized
-- GET /stories/{story_id} → all coverage, grouped by publisher
+- GET /stories/{story_id}?cursor= → {coverage, next_cursor}, highest publisher authority first, \~50 a page
 - POST /me/topics {topic_id, follow / unfollow} · POST /me/feedback {story_id, click / hide}
 - Publishers: POST /publisher/articles {url, title, published_at, ...} with an API key → 202 (push); opt out in a publisher console
 
@@ -42,7 +42,7 @@ Below the line: training the ranking model, full-text search, breaking-news push
 - **source** (Postgres): source_id, publisher_id, kind (feed / api / page), url, host, interval, next_poll_at, lease_seq, etag, last_modified, status
 - **publisher** (Postgres): publisher_id, country, authority (0–1), opt_out
 - **article** (key-value store): article_id = first 16 bytes of SHA-256(normalized URL), url, publisher_id, title, summary, image_url, published_at, language, topics, entities, simhash, embedding (256 × fp16), dup_of, story_id; text in object storage
-- **story** (same store): story_id = article_id of its first article, language, regions (from publisher countries and place entities), lead_article_id, topics, updated_at; **story_member** rows (story_id, article_id)
+- **story** (same store): story_id = article_id of its first article, language, regions (from publisher countries and place entities), lead_article_id, topics, updated_at; **story_member** rows: (story_id, article_id) PK, publisher authority (the story page sorts by it)
 - **topic list** (Redis): toplist:{lang, region, topic}:{version} → top 500 entries (story_id, score, lead publisher_id), by score; pointer :current → version
 - **story card** (Redis): story_id → title, lead article (publisher, url, image), source count, updated_at
 - **feed snapshot** (Redis, TTL 30 min): snap:{user_id}:{snap_id} → 200 story ids

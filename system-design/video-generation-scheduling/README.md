@@ -37,7 +37,7 @@ Below the line: the model itself, training, editing an existing video, billing
 
 ### Entities
 
-- **job** (Postgres): job_id PK, user_id, idempotency_key (unique per user), tier, shape (seconds, resolution → GPUs, est. GPU-seconds), state (queued / running stage X / done / failed / cancelled), submitted_at, attempt (fencing token), failures (job's own errors, fail at 3), checkpoint uri, output uri, queue position and eta (written by the scheduler while queued)
+- **job** (Postgres): job_id PK, user_id, idempotency_key (unique per user), tier, shape (seconds, resolution → GPUs, est. GPU-seconds), state (queued / running stage X / done / failed / cancelled), prompt, image uri, submitted_at, attempt (fencing token), lease_until (text and decode stages), step (for progress), failures (job's own errors, fail at 3), checkpoint uri, output uri, notify_pending, queue position and eta (written by the scheduler while queued)
 - **tier_stats** (Postgres, written by the scheduler every \~5 s): tier → queued GPU-seconds, current GPU rate
 - **user_usage** (scheduler memory, rebuilt from job rows indexed by user_id, state): user_id → running jobs, recent GPU-seconds
 - **node** (scheduler memory, rebuilt from heartbeats): node_id, free GPUs, model loaded, health

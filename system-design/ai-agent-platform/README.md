@@ -21,7 +21,7 @@ Below the line: multi-agent orchestration, a builder UI, memory across runs, bil
 
 ### Non-functional requirements
 
-- **Durable:** a run survives any machine failure or deploy; a tool that accepts an idempotency key is never run twice, and any other is never silently re-run
+- **Durable:** a run survives any machine failure or deploy; a tool that accepts an idempotency key is never run twice, and any other tool with side effects is never silently re-run
 - **Low overhead:** the platform adds < 200 ms per step on top of the model and tool time
 - **Isolated:** tenants' code and data never mix; tools run with only the permissions the run was given
 - **Fair:** one tenant's burst can't starve others of model capacity or workers
@@ -94,7 +94,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Log and lease:** (run_id, seq) → event in DynamoDB, plus a run item with the lease (worker, epoch, expires_at). A worker claims it (epoch + 1, \~60 s, renewed every \~20 s); each write checks the epoch is current and seq n is new, so a worker that lost its lease is fenced out. Rebuild = replay: model outputs and tool results come from the log, so replay is deterministic and free (\~120 events, one Query)
 - **Wake-up and inbox:** the Run API sends an SQS message on run create and every inbox write (approvals, messages, cancel); the worker moves inbox items into the log between steps, and after releasing its lease re-reads the inbox once and re-queues the run if it isn't empty. A sweeper in the workers re-queues runs with an expired lease or a lost send. SQS is a fair queue grouped by tenant, and the LLM Gateway's per-tenant token quotas park an over-limit run instead of holding a worker. Running-runs cap per tenant: the claim is one DynamoDB transaction that also adds 1 to the tenant's running count only if it is under the cap (taking over an expired lease the sweeper hasn't ended yet adds nothing, the slot just moves); over the cap, the worker returns the message to SQS with a delay. A worker releasing its lease, or the sweeper ending an expired one (epoch + 1), subtracts 1 in the same transaction
-- **Live stream:** after each committed write the worker XADDs the event with its seq to the run's Redis stream (last \~1k events); any API server tails it with SSE id = seq. On a reconnect or seq gap it reads the Run store by seq first. Token chunks (\~100 ms) carry no id and are never replayed; the model_output event has the full text
+- **Live stream:** after each committed write the worker XADDs the event with its seq to the run's Redis stream (last \~1k events); any API server tails it with SSE id = seq. On a reconnect, a seq gap or \~15 s without an event it reads the Run store by seq first. Token chunks (\~100 ms) carry no id and are never replayed; the model_output event has the full text
 
 **Size:** \~1k steps/s peak × \~4 events ≈ 4k writes/s of \~5 KB, < 100 ms per step; \~1k runs per async worker → \~20–40 workers. Stream: \~20k active runs, \~25% in a model call × \~10 chunks/s ≈ 50k XADD/s peak ÷ \~15k XADD/s per shard (assumed: each entry is also replicated and read by SSE tails) ≈ \~4 shards of the existing Redis
 
@@ -102,7 +102,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a DynamoDB log + SQS + a sweeper, with the worker pushing to Redis after commit: services we already run, one writer per run, free replay. Temporal is better with many workflow types, timers and signals; I'd switch if we start rebuilding its features by hand.
 
-**In the interview:** "A run is an append-only event log in DynamoDB plus a run item with a lease. A worker claims it by bumping the epoch, and every append checks epoch and sequence, so a stale worker is fenced out. Replay is free because model outputs and tool results come from the log. The Run API sends an SQS wake-up on create and on every inbox write, and a sweeper re-queues runs with expired leases. For fairness SQS is grouped by tenant, and the claim adds 1 to the tenant's running count only if it's under a cap; release and the sweeper subtract it. After each commit the worker pushes the event to a Redis stream for SSE; on a gap the API reads the log by seq. I chose this over Temporal because we run these services already. Here I'd do the math: 1k steps a second at peak times 4 events is 4k writes a second, and 20k active runs at 1k per worker need 20 to 40 workers."
+**In the interview:** "A run is an append-only event log in DynamoDB plus a run item with a lease. A worker claims it by bumping the epoch, and every append checks epoch and sequence, so a stale worker is fenced out. Replay is free because model outputs and tool results come from the log. The Run API sends an SQS wake-up on create and on every inbox write, and a sweeper re-queues runs with expired leases. For fairness SQS is grouped by tenant, and the claim adds 1 to the tenant's running count only if it's under a cap; release and the sweeper subtract it. After each commit the worker pushes the event to a Redis stream for SSE; on a gap, or after 15 quiet seconds, the API reads the log by seq. I chose this over Temporal because we run these services already. Here I'd do the math: 1k steps a second at peak times 4 events is 4k writes a second, and 20k active runs at 1k per worker need 20 to 40 workers."
 
 ### Step 2 · DD2 Tools: side effects once, approvals that wait
 
@@ -120,7 +120,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** \~1k steps/s peak with \~1 tool call per step ≈ \~1k tool calls/s (2 of the \~4 events per step: started, result). A waiting run is one run item plus one event, no worker slot; held in memory instead, a 24 h wait pins a slot \~144× longer than a \~10 min average run
 
-**When things fail:** a tool times out → keyed: retry; not keyed: check status or ask; never a silent repeat
+**When things fail:** a tool times out → keyed or read-only: retry; any other: check status or ask; never a silent repeat
 
 **Trade-off:** I chose to stop on an unknown outcome: a payment sent twice is worse than a paused run, and most tools are read-only or keyed. Automatic retries are better when every tool dedups on a key; I'd enable them per tool as owners add key support.
 

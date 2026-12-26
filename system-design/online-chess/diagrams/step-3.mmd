@@ -1,14 +1,12 @@
 flowchart LR
 CL[Client: resends from last ply, shows reconnecting] -- "HTTP" --> GWY[API gateway: match, ranks, auth, rate limit]
 CL -- "WebSocket to owner" --> GS[Game server: epoch-checked write, then ack, pauses]
-GS -- "lease" --> ET[(Game ownership: etcd, shard to server, epoch)]
 GWY -- "join, long-poll" --> MM[Matchmaking: owner from cached shard map, returns its address]
-MM -- "shard map" --> ET
 GWY -- "ranks" --> RS[Rating service: ratings, leaderboard]
 MM -- "rating" --> RS
 MM -- "join, sweep, claim pair" --> RD[(Redis: match queue, sorted set per time control)]
-MM -- "create header + active_game items, one transaction" --> GST[(Game store: DynamoDB, moves by ply, active_game, players, ratings)]
-GS -- "conditional write per move" --> GST
+MM -- "create header + active_game items, one transaction; shard map" --> GST[(Game store: DynamoDB, moves by ply, active_game, players, ratings, shard owners + leases)]
+GS -- "conditional write per move, renew lease" --> GST
 GS -- "ended" --> RS
 RS -- "ratings" --> GST
 classDef new stroke:#f60,stroke-width:3px

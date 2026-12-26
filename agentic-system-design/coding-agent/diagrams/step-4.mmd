@@ -11,6 +11,8 @@ W -- "big outputs, diff checkpoints" --> OS
 W -- "open PR: task_id, diff, summary" --> PS[PR service: diff checks, 1 h one-repo token]
 PS -- "push agent/task-id, find or create PR" --> GH
 REV[Human reviewer] -- "approve, merge or close" --> GH
+GH -- "review webhook" --> PS
+PS -- "read-only clone token" --> SB
 classDef new stroke:#f60,stroke-width:3px
 class API,PS,GH new
 classDef ext fill:#fff,stroke:#8c8c8c

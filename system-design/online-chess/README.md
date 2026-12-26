@@ -59,7 +59,7 @@ Auth: user session for HTTP; the WebSocket uses the short-lived game_token
 
 - **ticket** (Redis hash, TTL \~10 min): ticket_id → player, time_control, rating, deviation, region, enqueued_at, status, claimed_at, game_id; player_ticket:{player_id} → ticket_id (SET NX, same TTL, deleted on match / cancel); one sorted set per time control: player → rating
 - **active_game** (Game DB; from DD3: an item in the Game store): player_id PK → game_id, so nobody is in two games
-- **shard_owner** (etcd): shard (= hash(game_id) mod \~4k) → game server, epoch
+- **shard_owner** (Game DB; from DD3: items in the Game store): shard (= hash(game_id) mod \~4k) → game server, epoch; **server_lease**: game server → address, lease_until
 - **leaderboard** (same Redis as the queue): sorted set per time control + rating hash {rating, deviation}
 - **processed_game** (Game store): game_id PK, so a game's rating update is applied once
 
@@ -112,17 +112,17 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **In the interview:** "I keep one Redis sorted set per time control, scored by rating. One matchmaker per time control sweeps every 100 ms and pairs neighbors within plus or minus 50, widening to 100 after 10 seconds and 200 after 30. A Lua script marks both as matching only if both are still queued, and an active_game row per player in the DB is the real guard; if one exists, the other is re-queued. If the matchmaker dies mid-match, the next sweep re-queues tickets stuck in matching after 5 seconds. A no-show is aborted after about 20 seconds and the other player goes back in. I chose this over a DB transaction per pairing, which costs a round trip per attempt; I'd switch if Redis failovers caused many re-queues. Here I'd do the math: 800 games a second is 1,600 joins; half are blitz, so with a 2 second mean wait about 1.6k blitz players wait, roughly 3 per rating point near the middle, so most match on the first sweep."
 
-### Step 2 · DD2 One server per game: add etcd, server-owned clocks
+### Step 2 · DD2 One server per game: a shard_owner table, server-owned clocks
 
-![Step 2 · DD2 One server per game: add etcd, server-owned clocks](diagrams/step-2.png)
+![Step 2 · DD2 One server per game: a shard_owner table, server-owned clocks](diagrams/step-2.png)
 
 #### DD2 · One authoritative server per game, and a fair clock
 
 **Problem:** both players' moves must go through one place that holds the board and the clock; 1M connections at peak; with seconds left, lag and retries can delay, repeat or reorder moves
 
-**Added:** Game ownership in etcd; clients connect straight to the game's server, which owns both clocks and the move order
+**Added:** game ownership as two small tables in the Game DB; clients connect straight to the game's server, which owns both clocks and the move order
 
-- Each live game lives in memory on exactly one game server (one actor per game: board, clocks, move list). game_id hashes into \~4k shards; etcd maps shard → server, epoch, with one lease per server
+- Each live game lives in memory on exactly one game server (one actor per game: board, clocks, move list). game_id hashes into \~4k shards; the shard_owner table maps shard → server, epoch, and each server renews one lease row every \~2 s (valid \~5 s)
 - Matchmaking returns the owner's address (from its cached shard map) with game_id. Both clients open a WebSocket straight to that server, which loads the game on the first join and pushes each move to both players
 - Move order: each move carries its ply; the server accepts it only if ply = next expected; a repeat of the last move is acked again; anything else is rejected and the client resyncs
 - Clocks: when a move arrives, the server charges the mover for the time since the opponent's move was sent, credits back the player's network delay (the lowest of the recent pings, so slow answers to a ping gain little; capped at \~0.5 s a move and a few seconds a game), and starts the other clock. Every broadcast carries both times; clients count down locally and snap to them. Running out of time is decided by a server timer, never a client
@@ -130,13 +130,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:**
 
-- A game server dies → its etcd lease expires and the surviving servers take its shards, each with a conditional write on shard_owner (epoch + 1); clients ask GET /games/{id}/server for the new owner and reconnect (DD3)
-- etcd unavailable → servers keep running the games they own, because DD3's epoch check on every move write fences any stale owner; only failover waits for etcd, so only games on a server that dies meanwhile pause
+- A game server dies → its lease row expires, and the surviving servers, which read the \~100 lease rows every second, take its shards, each with a conditional write on shard_owner (epoch + 1); clients ask GET /games/{id}/server for the new owner and reconnect (DD3)
+- Game DB unavailable → no move can be saved, so games pause until it's back; ownership adds no new dependency. Every lease has expired by then, so a server takes over shards only after it has renewed its own lease for \~5 s: live servers renew first and keep their games. A stale owner that comes back is fenced by DD3's epoch check on every move write
 - A delayed or duplicated message can't change the game, because the ply must match
 
-**Trade-off:** I chose direct WebSockets because \~10k sockets per server is easy, it removes a hop and a tier, and one lookup handles failover. A WebSocket gateway tier is better when deploys must not drop sockets or spectators far outnumber players; I'd add one if either became real. With server-only clocks a cheating client gains at most the capped credit; trusting client-reported think time is fairer on jittery mobile links, and I'd switch if mobile time-loss complaints grew.
+**Trade-off:** I chose direct WebSockets because \~10k sockets per server is easy, it removes a hop and a tier, and one lookup handles failover. Ownership sits in the Game DB, not etcd, because every move already depends on that DB; I'd add etcd if other services needed leases too. A WebSocket gateway tier is better when deploys must not drop sockets or spectators far outnumber players; I'd add one if either became real. With server-only clocks a cheating client gains at most the capped credit; trusting client-reported think time is fairer on jittery mobile links, and I'd switch if mobile time-loss complaints grew.
 
-**In the interview:** "Each live game lives in memory on exactly one game server. The game id hashes into about 4k shards, and etcd maps each shard to a server and epoch, with a lease per server. Both clients connect straight to the owner. Each move carries its ply, and the server accepts only the next one, so a delayed or repeated message can't change the game. The server owns both clocks: it charges the mover since the opponent's move was sent, credits ping-measured lag capped at half a second, and a server timer decides flags. If a server dies, the others take its shards; if etcd is down, games keep going and only failover waits. I chose direct WebSockets over a gateway tier because it removes a hop; I'd add one if deploys must not drop sockets. Here I'd do the math: 1M connections over about 100 servers is 10k sockets each, and a move is about 30 ms in, 1 to validate, 30 out, about 65 ms."
+**In the interview:** "Each live game lives in memory on exactly one game server. The game id hashes into about 4k shards, and a small table in the game DB maps each shard to a server and epoch, with a lease row per server. Both clients connect straight to the owner. Each move carries its ply, and the server accepts only the next one, so a delayed or repeated message can't change the game. The server owns both clocks: it charges the mover since the opponent's move was sent, credits ping-measured lag capped at half a second, and a server timer decides flags. If a server dies, the others take its shards; an epoch check on every write fences a stale owner. I chose direct WebSockets over a gateway tier because it removes a hop; I'd add one if deploys must not drop sockets. Here I'd do the math: 1M connections over about 100 servers is 10k sockets each, and a move is about 30 ms in, 1 to validate, 30 out, about 65 ms."
 
 ### Step 3 · DD3 Crashes and reconnects: add DynamoDB game store
 

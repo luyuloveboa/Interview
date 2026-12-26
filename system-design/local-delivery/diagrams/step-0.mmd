@@ -1,0 +1,8 @@
+flowchart LR
+CL[Client: app, browse · order] --> GW[API gateway: auth, rate limit]
+GW -- "availability" --> AV[Availability service: DCs within 30 km, SUM inventory]
+GW -- "order" --> OR[Order service: check, then decrement]
+AV -- "SUM stock" --> DB[(Inventory DB: Postgres, DCs · stock · orders)]
+OR -- "decrement · save" --> DB
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

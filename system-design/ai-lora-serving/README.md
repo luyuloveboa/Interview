@@ -30,7 +30,7 @@ Below the line: full-parameter fine-tuning, RLHF / DPO, managed evaluation suite
 
 **Core**
 
-- POST /files {purpose: fine-tune} → file_id (upload via presigned URL)
+- POST /files {purpose: fine-tune} → file_id (upload via presigned URL); GET /files/{id} → status, row-level errors
 - POST /fine_tuning/jobs {base_model, training_file, validation_file?, hyperparameters {rank, epochs, learning_rate}} → job_id; GET /fine_tuning/jobs/{id} → status, progress, loss, cost; POST …/cancel
 - POST /deployments {model: ft:…} → ready when callable (DD2); DELETE to undeploy
 - POST /v1/chat/completions {model: "ft:llama-8b:acme:abc123", messages} (the normal inference API)
@@ -45,8 +45,8 @@ Auth: tenant API keys; every model id is checked against its owner on every call
 
 **Core**
 
-- **dataset**: file_id, tenant_id, S3 key (encrypted), rows, tokens, status (validating / ready / rejected), errors
-- **job**: job_id, tenant_id, base_model, hyperparameters, status (validating / queued / running / succeeded / failed / cancelled), error (row-level validation errors, DD4), progress, latest checkpoint
+- **dataset**: file_id, tenant_id, S3 key (encrypted), rows, tokens, status (validating / ready / rejected), status_at, errors
+- **job**: job_id, tenant_id, base_model, hyperparameters, status (validating / queued / running / succeeded / failed / cancelled), status_at, error (row-level validation errors, DD4), progress, latest checkpoint
 - **adapter**: adapter_id (= model id), tenant_id, base_model + exact base version (an adapter only fits the weights it was trained on), rank, S3 key, size (\~50–80 MB for an 8B base at rank 16; all linear layers ≈ 80 MB; \~300 MB for 70B), deployed?
 
 **Used by the deep dives**
@@ -159,7 +159,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Ownership: model id → tenant in the Job DB, cached in the Router; the Router checks the caller owns the model, and the replica checks the adapter's tenant tag again
 - Training sandboxes: own container, no internet, only its dataset and its tenant's S3 prefix
 
-**When things fail:** a validation task crashes → the job stays in validating and the task is retried (idempotent by file_id); no job skips the checks
+**When things fail:** a validation task crashes → the dataset or job stays in validating, and a periodic check in the API re-runs any stuck there for 10 min (idempotent by file_id); no job skips the checks
 
 **Trade-off:** I chose validation as an async step in the Fine-tune API: at \~2k jobs/day the checks are cheap CPU work with the same data access. A separate validator service is better when scans get heavy (large files, GPU safety classifiers) and need their own scaling; I'd split it out if validation starts slowing the API.
 
