@@ -1,0 +1,20 @@
+flowchart LR
+CL[Clients: web · mobile apps] <-- "feed page" --> FS[Feed service: + cursor paging, rebuild on miss]
+CL -- "post" --> PS[Post service: in-process cache + single-flight]
+CL -- "follow" --> FL[Follow service: follow · unfollow]
+FS -- "posts" --> PS
+FS -- "my list" --> FC[(Feed cache: Redis, ~200 posts per user)]
+FS -- "who I follow" --> FDB[(Follows DB: DynamoDB, follows + GSI · users)]
+PS <-- "read · write" --> PDB[(Posts DB: DynamoDB, by post · by author)]
+PS <-- "cache" --> PC[(Post cache: Redis, post bodies + celebrity recent posts)]
+PS -- "author rows" --> FDB
+FL -- "write" --> FDB
+PDB -- "change stream" --> Q[Fan-out queue: Kafka · posts]
+Q -- "posts" --> FW[Fan-out workers: + follow changes, backfill via Post service]
+FW -- "push ids" --> FC
+FW -- "followers" --> FDB
+FDB -- "follow changes via Kafka" --> FW
+classDef new stroke:#f60,stroke-width:3px
+class FS,FW new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

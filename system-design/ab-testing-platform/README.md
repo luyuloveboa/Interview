@@ -77,7 +77,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 4 · guardrails:** the same nightly job stops experiments whose guardrail metric is significantly worse
 
-**Why start here:** the shortest path that meets all four; then fix problems one at a time
+**Why start here:** the shortest path that covers all four; then fix problems one at a time
 
 **Problems:**
 

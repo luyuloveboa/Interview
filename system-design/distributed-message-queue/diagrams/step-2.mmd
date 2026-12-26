@@ -1,0 +1,11 @@
+flowchart LR
+PR[Producers: batch per broker, compress] -- "batches" --> BR[Leader brokers: ISR · high-watermark, acks=all]
+FR[Follower replicas: other brokers, 3 zones, fetch from leader] -- "fetch to replicate" --> BR
+CO[Consumers: fetch from offset] <-- "fetch" --> BR
+BR <-- "heartbeat · metadata" --> MD[(Controller quorum: Raft log: leaders, ISR · offsets)]
+CO -- "commit offset" --> MD
+classDef new stroke:#f60,stroke-width:3px
+class BR,MD,FR new
+linkStyle 1,3 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class PR,CO ext

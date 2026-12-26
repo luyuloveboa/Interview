@@ -72,7 +72,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 5 · export:** the worker mixes all clips over the background stem into one track per language
 
-**Why start here:** the simplest thing that meets every functional requirement; then fix the problems one by one
+**Why start here:** the simplest design that covers the core flows; then fix the problems one by one
 
 **Problems:**
 

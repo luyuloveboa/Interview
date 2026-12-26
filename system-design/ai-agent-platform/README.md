@@ -72,7 +72,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 4 · approvals:** before a risky tool the process waits in memory for POST /approvals
 
-**Why start here:** the shortest path that meets the core requirements; make it clear first, then fix problems one at a time
+**Why start here:** the shortest path that covers the core flows; make it clear first, then fix problems one at a time
 
 **Problems:**
 

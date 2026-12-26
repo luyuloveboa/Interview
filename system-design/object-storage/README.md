@@ -78,7 +78,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 4 · versioning:** a versioned bucket keeps old rows and a DELETE adds a delete marker; an unversioned one replaces them
 
-**Why start here:** the simplest path that meets all four and is already strongly consistent; then fix the problems one at a time
+**Why start here:** the simplest path that covers all four and is already strongly consistent; then fix the problems one at a time
 
 **Problems:**
 

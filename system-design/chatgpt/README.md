@@ -79,7 +79,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Why Cassandra:** write-heavy (2 to 3 TB of new messages a day), one partition per conversation read in order, multi-region replication, and LWT (compare-and-set) where we need it
 
-**Why start here:** the shortest path that meets both core requirements; make it clear first, then fix problems one at a time
+**Why start here:** the shortest path that covers both core flows; make it clear first, then fix problems one at a time
 
 **Problems:**
 

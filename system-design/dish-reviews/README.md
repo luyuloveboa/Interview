@@ -56,7 +56,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 3 · list:** SELECT ... ORDER BY score DESC (or created_at DESC) LIMIT 20 OFFSET n
 
-**Why start here:** the simplest thing that meets every functional requirement, and already exact; then fix the problems one by one
+**Why start here:** the simplest design that covers the core flows, and already exact; then fix the problems one by one
 
 **Problems:**
 

@@ -1,0 +1,8 @@
+flowchart LR
+CL[Client app: API key] <-- "upsert · query" --> API[Vector API: upsert · delete · query]
+API -- "auth" --> DB[(Metadata DB: Postgres, tenants · collections)]
+API -- "upsert · query" --> IX[Index node: IVF-PQ codes in RAM, full vectors on NVMe]
+classDef new stroke:#f60,stroke-width:3px
+class IX new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

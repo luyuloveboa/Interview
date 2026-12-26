@@ -70,7 +70,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 4 · safety:** the Inference service checks the prompt with the Safety classifiers before any GPU work (\~30–50 ms), and holds generated tokens until the output guard passes them: the first \~10 with a fast classifier, then batches growing from \~20 toward 50 (\~20–30 ms each, checked while the next is generated), so text streams steadily at \~30 tokens/s. Classifiers run on their own GPU pool (\~a few % of the fleet); if slow or down, fail closed: after \~2 s the stream ends with a retryable error. Budget for a 2k prompt: input check \~50 ms + prefill \~0.15 s + first 10 tokens \~0.33 s + guard \~30 ms ≈ 0.55–0.6 s to the first visible token
 
-**Why start here:** the shortest path that meets the core requirements; make it clear first, then fix problems one at a time
+**Why start here:** the shortest path that covers the core flows; make it clear first, then fix problems one at a time
 
 **Problems:**
 

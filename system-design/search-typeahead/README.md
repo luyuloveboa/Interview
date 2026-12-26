@@ -69,7 +69,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 3 · counts:** the Search service logs every search to Kafka; a nightly Count job (Spark) sums them per query and updates scores in the Queries DB
 
-**Why start here:** the shortest path that meets the core requirements; make it clear first, then fix problems one at a time
+**Why start here:** the shortest path that covers the core flows; make it clear first, then fix problems one at a time
 
 **Problems:**
 

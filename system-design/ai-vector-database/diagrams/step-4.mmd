@@ -1,0 +1,12 @@
+flowchart LR
+CL[Client app: API key] <-- "upsert · query" --> API[Router: forced collection filter · quotas per tenant]
+API -- "auth · map" --> DB[(Metadata DB: shard map + seal leases)]
+API -- "scatter-gather" --> IX[Index nodes: filter bitmaps in the scan, tenant partitions]
+API -- "writes" --> LOG[Write log: Kafka, partition per shard]
+LOG -- "consume" --> IX
+IX -- "lease" --> DB
+IX <-- "seal · load" --> S3[(Segment store: S3, segments · manifests)]
+classDef new stroke:#f60,stroke-width:3px
+class API,IX new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

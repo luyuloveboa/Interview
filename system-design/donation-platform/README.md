@@ -63,7 +63,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 4 · payout:** after the campaign a script sums each charity's donations and sends bank transfers
 
-**Why start here:** the simplest thing that meets every functional requirement
+**Why start here:** the simplest design that covers the core flows
 
 **Problems:**
 

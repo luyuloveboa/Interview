@@ -1,0 +1,9 @@
+flowchart LR
+SRC[Raw sources: web crawl WARC, code · books] -- "land raw" --> S3[(Object store: S3, stage/code/input/part, write-once outputs)]
+DT[Data team: recipes · launches] -- "launch" --> PL[Pipeline stages: + MinHash LSH, union-find]
+PL <-- "read · write" --> S3
+S3 <-- "shards · checkpoints" --> TR[Training job: 4,096 GPUs, file-list loader]
+classDef new stroke:#f60,stroke-width:3px
+class PL new
+classDef ext fill:#fff,stroke:#8c8c8c
+class SRC,DT ext

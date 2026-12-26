@@ -71,7 +71,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 3 + 4 · compare and gate:** people read the scores off a dashboard and decide
 
-**Why start here:** the shortest path that meets the core requirements; make it clear first, then fix problems one at a time
+**Why start here:** the shortest path that covers the core flows; make it clear first, then fix problems one at a time
 
 **Problems:**
 

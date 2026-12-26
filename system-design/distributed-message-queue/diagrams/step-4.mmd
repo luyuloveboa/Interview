@@ -1,0 +1,10 @@
+flowchart LR
+PR[Producers: producer_id + seq per batch] -- "batch + seq" --> BR[Leader brokers: dedup by sequence, retention, compaction]
+FR[Follower replicas: other brokers, 3 zones, fetch from leader] -- "fetch to replicate" --> BR
+CO[Consumer groups: one owner per partition, commit after process] <-- "fetch · commit" --> BR
+BR <-- "heartbeat · metadata" --> MD[(Controller quorum: Raft metadata log, leaders · ISR)]
+classDef new stroke:#f60,stroke-width:3px
+class PR,BR new
+linkStyle 0 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class PR,CO ext

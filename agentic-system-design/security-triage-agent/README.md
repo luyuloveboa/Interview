@@ -65,7 +65,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 4 · review:** analysts work the alert queue
 
-**Why start here:** it uses the log store analysts already search, and meets every functional requirement; then fix the problems one by one
+**Why start here:** it uses the log store analysts already search, and covers the core flows; then fix the problems one by one
 
 **Problems:**
 

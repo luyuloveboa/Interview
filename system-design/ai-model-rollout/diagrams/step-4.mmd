@@ -1,0 +1,14 @@
+flowchart LR
+ENG[Engineer / CI: register · start] -- "register · start" --> RC[Rollout controller: canary vs control, auto rollback]
+CL[Clients: chat backend · API] <-- "requests" --> RT[Router: pool per version, hash of conversation id]
+RC -- "split %" --> RT
+MET[Metrics + safety: per version label, safety flags] -- "signals" --> RC
+RC -- "drain · swap" --> GPU[GPU nodes: swap in place, warmup · golden check]
+RT <-- "by version" --> GPU
+GPU -- "metrics" --> MET
+GPU -- "seeds read" --> WS[(Weights store: S3 copy per region, 2 GB shards)]
+classDef new stroke:#f60,stroke-width:3px
+class MET,RC new
+linkStyle 3 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class ENG,CL ext

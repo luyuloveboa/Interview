@@ -1,0 +1,13 @@
+flowchart LR
+RES[Researchers: and training jobs] <-- "run · compare" --> EV[Eval API: runs → work items, progress · compare]
+EV -- "read dataset" --> DS[(Datasets: S3 · JSONL)]
+EV -- "work items" --> WQ[Work queue: per-sample items]
+WQ -- "lease" --> WK[Workers: batched calls, generation cache in Postgres]
+WK -- "generate" --> INF[Inference fleet: models under test]
+WK -- "outputs" --> RS[(Results store: Postgres rows · outputs in S3, nightly → Parquet)]
+EV <-- "progress count · samples" --> RS
+classDef new stroke:#f60,stroke-width:3px
+class EV,WQ,WK,RS new
+linkStyle 2,3,4,5,6 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class RES,INF ext

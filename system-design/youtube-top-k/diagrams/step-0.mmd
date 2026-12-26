@@ -1,0 +1,7 @@
+flowchart LR
+VF[View firehose: Kafka topic from upstream, video_id · viewed_at] -- "views" --> CNT[Counter service: count += 1 per view]
+CNT -- "count += 1" --> DB[(Counts DB: Postgres, counts · hour counts)]
+API[API clients: GET /views/top] <-- "top k" --> TK[Top-K service: ORDER BY views LIMIT k]
+TK <-- "read" --> DB
+classDef ext fill:#fff,stroke:#8c8c8c
+class VF,API ext

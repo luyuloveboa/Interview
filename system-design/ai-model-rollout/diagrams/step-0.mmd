@@ -1,0 +1,10 @@
+flowchart LR
+ENG[Engineer / CI: register · start] -- "register · start" --> RC[Rollout controller: versions · Postgres, flip all at once]
+CL[Clients: chat backend · API] <-- "requests" --> RT[Router: model → replicas]
+RC -- "flip" --> RT
+RC -- "start" --> GPU[GPU replicas: download · load · serve]
+RT <--> GPU
+GPU -- "metrics" --> MET[Metrics: dashboards]
+GPU -- "download" --> WS[(Weights store: S3 · one bucket)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class ENG,CL ext

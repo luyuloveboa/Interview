@@ -1,0 +1,7 @@
+flowchart LR
+PR[Producers: key → partition] -- "produce" --> BR[Brokers: one copy per partition, append, read]
+CO[Consumers: fetch from offset] <-- "fetch" --> BR
+BR <-- "metadata" --> MD[(Metadata store: partition → broker, consumer offsets)]
+CO -- "commit offset" --> MD
+classDef ext fill:#fff,stroke:#8c8c8c
+class PR,CO ext

@@ -1,0 +1,13 @@
+flowchart LR
+BR[Browser: Clicks an ad] -- "visit" --> AS[Advertiser site]
+BR <-- "click → 302" --> CS[Click service: Publish · ack · 302]
+CS -- "click event" --> K[Kafka: clicks by impression]
+K --> F[Flink: 1-min windows per ad]
+F -- "upsert counts" --> DB[(OLAP store: ClickHouse, ad + minute → clicks)]
+AD[Advertiser: Dashboard] -- "metrics" --> QS[Query service: Sums minutes]
+QS -- "read" --> DB
+classDef new stroke:#f60,stroke-width:3px
+class CS,K,F,DB,QS new
+linkStyle 2,3,4 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class BR,AS,AD ext

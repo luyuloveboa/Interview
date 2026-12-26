@@ -1,0 +1,11 @@
+flowchart LR
+CL[Client app: API key] <-- "upsert · query" --> API[Router: shard map · scatter · hedge, merge top-k]
+API -- "auth · map" --> DB[(Metadata DB: Postgres, + shard map)]
+API -- "scatter-gather" --> IX[Index nodes: shards × 3 replicas, consume log]
+API -- "writes" --> LOG[Write log: Kafka, partition per shard]
+LOG -- "consume" --> IX
+classDef new stroke:#f60,stroke-width:3px
+class API,DB,IX,LOG new
+linkStyle 1,2,3,4 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

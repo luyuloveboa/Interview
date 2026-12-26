@@ -65,7 +65,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 4 · fix a mapping:** change the converter code and deploy; new points use it
 
-**Why start here:** the simplest thing that meets every functional requirement; then fix the problems one by one
+**Why start here:** the simplest design that covers the core flows; then fix the problems one by one
 
 **Problems:**
 

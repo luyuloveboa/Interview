@@ -62,7 +62,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 4 · log and replay:** the dashboard reads delivery rows; replay sets a row due again
 
-**Why start here:** the simplest thing that meets every functional requirement; then fix the problems one by one
+**Why start here:** the simplest design that covers the core flows; then fix the problems one by one
 
 **Problems:**
 

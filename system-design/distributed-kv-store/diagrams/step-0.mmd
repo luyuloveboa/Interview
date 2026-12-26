@@ -1,0 +1,5 @@
+flowchart LR
+APP[Application: KV client library, hash of key mod N] -- "get · put · delete" --> SN[Storage nodes ×N: hash map in RAM, 1 copy per key]
+SN -- "append · read" --> DISK[(Local disk: append-only log)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP ext

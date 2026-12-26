@@ -1,0 +1,9 @@
+flowchart LR
+SRC[Raw sources: web crawl WARC, code · books] -- "land raw" --> S3[(Object store: S3, mixed shards + manifests)]
+DT[Data team: recipes · launches] -- "launch" --> PL[Pipeline stages: + classifiers · mix, manifests]
+PL <-- "read · write" --> S3
+S3 <-- "shards · checkpoints" --> TR[Training job: loader: sample g → shard + offset]
+classDef new stroke:#f60,stroke-width:3px
+class TR new
+classDef ext fill:#fff,stroke:#8c8c8c
+class SRC,DT ext

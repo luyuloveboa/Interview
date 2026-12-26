@@ -1,0 +1,7 @@
+flowchart LR
+RES[Researchers: and training jobs] <-- "run · compare" --> EV[Eval scripts: one per suite, loop · call · grade]
+EV -- "read dataset" --> DS[(Datasets: S3 · JSONL)]
+EV -- "model calls" --> INF[Inference fleet: models under test]
+EV -- "scores" --> RS[(Results: scores table)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class RES,INF ext

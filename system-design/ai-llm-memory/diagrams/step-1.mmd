@@ -1,0 +1,10 @@
+flowchart LR
+U[User: web · mobile apps] <-- "message · stream" --> CS[Chat service: sets extract_due_at, no inline extraction]
+CS <-- "prompt · reply" --> LLM[LLM: chat model, prefix cache]
+CS <-- "chats · memories" --> DB[(Chat DB: + due-time index, watermarks · vectors)]
+DB <-- "claim · ops" --> EX[Extractor workers: claim idle chats, small LLM → ops]
+classDef new stroke:#f60,stroke-width:3px
+class CS,DB,EX new
+linkStyle 3 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,LLM ext

@@ -1,0 +1,10 @@
+flowchart LR
+APP[Application: KV client library, caches the shard map] -- "get · put · delete" --> SN[Shard leader: re-elected in 1–2 s, NOT_LEADER + hint]
+SN -- "flush · get" --> DISK[(LSM engine: memtable · SSTables, bloom filters)]
+APP -- "shard map, cached" --> META[(Metadata service: heartbeats, re-replicates shards)]
+SN <-- "heartbeats · moves" --> META
+SN <-- "Raft log · acks" --> FOL[Followers ×2: catch up from log or snapshot]
+classDef new stroke:#f60,stroke-width:3px
+class SN,META,FOL new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP ext

@@ -1,0 +1,6 @@
+flowchart LR
+U[User: web · mobile apps] <-- "message · stream" --> CS[Chat service: all memories in prompt, extracts after reply]
+CS <-- "prompt · reply" --> LLM[LLM: chat model, prefix cache]
+CS <-- "chats · memories" --> DB[(Chat DB: DynamoDB, PK user_id, chats + memories)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,LLM ext

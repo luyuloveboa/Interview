@@ -1,0 +1,13 @@
+flowchart LR
+U[User: SSO] <-- "ask · stream" --> QS[Query service: hybrid · rerank, checks citations]
+QS <-- "prompt · answer" --> LLM[LLM: answer with citations]
+QS -- "search" --> IX[(Search index: HNSW + BM25)]
+IG[Ingestion workers: claim with SKIP LOCKED, then parse · embed] -- "upsert chunks" --> IX
+CN[Connectors: uploads · SharePoint · Drive, webhooks + delta sync] -- "job rows" --> DS[(Document store: Postgres, ingest job table · live versions)]
+IG <-- "claim · flip version" --> DS
+QS -- "live versions" --> DS
+IG -- "fetch to S3" --> S3[(S3: fetched source files)]
+classDef new stroke:#f60,stroke-width:3px
+class QS,IX new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,LLM ext

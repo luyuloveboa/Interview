@@ -1,0 +1,8 @@
+flowchart LR
+BR[Browser: Clicks an ad] -- "visit" --> AS[Advertiser site]
+BR <-- "click → 302" --> CS[Click service: Log click · 302]
+CS -- "insert" --> DB[(Click DB: Postgres, raw click rows)]
+AD[Advertiser: Dashboard] -- "metrics" --> QS[Query service: COUNT per minute]
+QS -- "read" --> DB
+classDef ext fill:#fff,stroke:#8c8c8c
+class BR,AS,AD ext

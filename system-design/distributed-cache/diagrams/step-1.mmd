@@ -1,0 +1,7 @@
+flowchart LR
+APP[Application: with cache client] <-- "get · set · delete" --> CS[Cache server: hash map + LRU list, lazy + sampled expiry]
+APP -- "on miss" --> SOT[(Source of truth: app database, refills misses)]
+classDef new stroke:#f60,stroke-width:3px
+class CS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,SOT ext

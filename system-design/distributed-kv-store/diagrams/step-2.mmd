@@ -1,0 +1,11 @@
+flowchart LR
+APP[Application: KV client library, caches the shard map] -- "get · put · delete" --> SN[Shard leader: Raft · commits on 2/3, reads under lease]
+SN -- "append · read" --> DISK[(Local disk: append-only log)]
+APP -- "shard map, cached" --> META[(Metadata service: controller + etcd · shard map, balances leaders)]
+SN <-- "heartbeats · moves" --> META
+SN <-- "Raft log · acks" --> FOL[Followers ×2: other 2 AZs, apply the Raft log]
+classDef new stroke:#f60,stroke-width:3px
+class SN,META,FOL new
+linkStyle 4 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP ext

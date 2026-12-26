@@ -1,0 +1,10 @@
+flowchart LR
+APP[Application: cache client, holds the ring] <-- "get · set · delete" --> CS[Cache shards ×32: consistent hashing, ~32 GB each]
+APP -- "on miss" --> SOT[(Source of truth: app database, refills misses)]
+CFG[(Config service: controller + etcd, ring_version)] --> APP
+CFG -- "ring" --> CS
+classDef new stroke:#f60,stroke-width:3px
+class APP,CS,CFG new
+linkStyle 2,3 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,SOT ext

@@ -1,0 +1,11 @@
+flowchart LR
+VF[View firehose: Kafka topic from upstream, video_id · viewed_at] -- "views" --> CNT[Counting job: Flink, pre-agg → keyBy video, checkpointed]
+CNT -- "upserts" --> DB[(Counts DB: Postgres, counts · hour counts)]
+CNT <--> JS[(Job state: RocksDB + S3 checkpoints)]
+API[API clients: GET /views/top] <-- "top k" --> TK[Top-K service: ORDER BY views LIMIT k]
+TK <-- "read" --> DB
+classDef new stroke:#f60,stroke-width:3px
+class CNT,JS new
+linkStyle 1,2 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class VF,API ext

@@ -1,0 +1,14 @@
+flowchart LR
+CL[Client: schedule · check status] --> GW[API gateway: auth · rate limit]
+GW --> JS[Job service: create jobs · status, sends runs due < 5 min]
+JS -- "jobs · status" --> DB[(Jobs + executions: DynamoDB, by hour bucket)]
+JS -- "send if due < 5 min" --> JQ[Job queue: SQS · delay ≤ 15 min]
+SC[Scheduler: sends next 5 min with delays] <-- "due?" --> DB
+SC -- "send" --> JQ
+JQ --> WK[Workers: run tasks]
+WK -- "status" --> DB
+classDef new stroke:#f60,stroke-width:3px
+class JS,SC,JQ new
+linkStyle 3,5,6 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

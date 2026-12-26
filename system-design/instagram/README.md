@@ -76,7 +76,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 3 · feed (pull):** Feed service reads my followees, queries each one's newest posts on the author index, merges them by (published_at, post_id) and returns 20 older than the cursor; the app loads media straight from S3
 
-**Why start here:** the shortest path that meets every core requirement, with one write service, one read service and one database; make it clear first, then fix problems one at a time
+**Why start here:** the shortest path that covers the core flows, with one write service, one read service and one database; make it clear first, then fix problems one at a time
 
 **Problems:**
 

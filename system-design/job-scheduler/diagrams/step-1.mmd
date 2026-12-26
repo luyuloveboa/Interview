@@ -1,0 +1,11 @@
+flowchart LR
+CL[Client: schedule · check status] --> GW[API gateway: auth · rate limit]
+GW --> JS[Job service: create jobs · status]
+JS -- "jobs · status" --> DB[(Jobs + executions: DynamoDB, by hour bucket)]
+SC[Scheduler: reads due buckets] <-- "due?" --> DB
+SC -- "run" --> WK[Workers: run tasks]
+WK -- "status" --> DB
+classDef new stroke:#f60,stroke-width:3px
+class DB,SC new
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

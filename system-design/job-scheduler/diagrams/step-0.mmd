@@ -1,0 +1,9 @@
+flowchart LR
+CL[Client: schedule · check status] --> GW[API gateway: auth · rate limit]
+GW --> JS[Job service: create jobs · status]
+JS -- "jobs · status" --> DB[(Jobs DB: Postgres, jobs + next_run_time)]
+SC[Scheduler: polls every second] <-- "due?" --> DB
+SC -- "run" --> WK[Workers: run tasks]
+WK -- "status" --> DB
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

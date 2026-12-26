@@ -67,7 +67,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 2 + 3 · run:** a Batch service picks up new batches, reads the file line by line, sends each request to the online inference path at a fixed rate, appends each answer to a results file, and marks the batch done
 
-**Why start here:** the shortest path that meets the core requirements; make it clear first, then fix problems one at a time
+**Why start here:** the shortest path that covers the core flows; make it clear first, then fix problems one at a time
 
 **Problems:**
 

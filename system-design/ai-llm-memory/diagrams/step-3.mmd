@@ -1,0 +1,12 @@
+flowchart LR
+U[User: web · mobile apps] <-- "message · stream" --> CS[Chat service: edit_version check, scope filter]
+CS <-- "prompt · reply" --> LLM[LLM: chat model, prefix cache]
+CS <-- "chats · memories" --> DB[(Chat DB: + scope, edit_version, status = deleting)]
+DB <-- "claim · ops" --> EX[Extractor workers: extract · index, + deletion jobs]
+CS -- "search" --> IX[(Chat search index: + scope, delete by conv / user)]
+EX -- "chunks · deletes" --> IX
+classDef new stroke:#f60,stroke-width:3px
+class CS,DB,EX,IX new
+linkStyle 5 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,LLM ext

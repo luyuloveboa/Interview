@@ -57,7 +57,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 3 · status:** the worker writes the seller's answer to the order row; the user polls GET /orders/{order_id}
 
-**Why start here:** the simplest thing that meets every functional requirement; then fix the problems one by one
+**Why start here:** the simplest design that covers the core flows; then fix the problems one by one
 
 **Problems:**
 

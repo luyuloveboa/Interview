@@ -1,0 +1,10 @@
+flowchart LR
+APP[Application: near cache for hot keys · single-flight] <-- "get · set · delete" --> CS[Shard primaries: top-K sketch, flags hot keys]
+APP -- "on miss" --> SOT[(Source of truth: app database, refills misses)]
+CFG[(Config service: controller + etcd · heartbeats, promotes replicas)] --> APP
+CFG <-- "ring · heartbeat" --> CS
+CS -- "stream" --> REP[Replicas ×2 each: other zones, for failover only]
+classDef new stroke:#f60,stroke-width:3px
+class APP,CS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class APP,SOT ext

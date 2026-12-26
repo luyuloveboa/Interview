@@ -1,0 +1,16 @@
+flowchart LR
+BR[Browser: Clicks an ad] -- "visit" --> AS[Advertiser site]
+BR <-- "click → 302" --> CS[Click service: Checks signature, flags invalid]
+CS -- "click event" --> K[Kafka: RF 3 · min ISR 2]
+CS -- "if Kafka down" --> RC[(Raw clicks: S3, by event hour)]
+K -- "Connect" --> RC
+K --> F[Flink: Bot filters, then dedup valid clicks]
+F -- "upsert counts" --> DB[(OLAP store: version per row, batch beats stream)]
+RC --> RJ[Reconcile job: Spark · hourly]
+RJ -- "fix counts" --> DB
+AD[Advertiser: Dashboard] -- "metrics" --> QS[Query service: Sums minutes]
+QS -- "read" --> DB
+classDef new stroke:#f60,stroke-width:3px
+class CS,F new
+classDef ext fill:#fff,stroke:#8c8c8c
+class BR,AS,AD ext

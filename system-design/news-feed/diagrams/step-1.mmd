@@ -1,0 +1,18 @@
+flowchart LR
+CL[Clients: web · mobile apps] <-- "feed page" --> FS[Feed service: reads my feed list, then hydrates ~30 posts]
+CL -- "post" --> PS[Post service: create · read posts]
+CL -- "follow" --> FL[Follow service: follow · unfollow]
+FS -- "posts" --> PS
+FS -- "my list" --> FC[(Feed cache: Redis, ~200 posts per user)]
+FS -- "rebuild only · who I follow" --> FDB[(Follows DB: DynamoDB, follows + GSI · users)]
+PS <-- "read · write" --> PDB[(Posts DB: DynamoDB, by post · by author)]
+FL -- "write" --> FDB
+PDB -- "change stream" --> Q[Fan-out queue: Kafka · posts]
+Q -- "posts" --> FW[Fan-out workers: push to follower feed lists]
+FW -- "push ids" --> FC
+FW -- "followers" --> FDB
+classDef new stroke:#f60,stroke-width:3px
+class FS,FC,Q,FW new
+linkStyle 4,5,8,9,10,11 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

@@ -1,0 +1,6 @@
+flowchart LR
+CL[Client app: API key] <-- "upsert · query" --> API[Vector API: upsert · delete · query]
+API -- "auth" --> DB[(Metadata DB: Postgres, tenants · collections)]
+API -- "upsert · query" --> IX[Index node: HNSW in RAM, local WAL]
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL ext

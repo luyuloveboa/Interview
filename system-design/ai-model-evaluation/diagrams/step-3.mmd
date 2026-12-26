@@ -1,0 +1,13 @@
+flowchart LR
+RES[Researchers: and training jobs] <-- "run · compare" --> EV[Eval API: + frozen manifests, runs → work items]
+EV <-- "suites · manifests" --> DS[(Eval registry: suites · datasets, graders · versioned)]
+EV -- "work items" --> WQ[Work queue: generate items + grade items]
+WQ <-- "lease · grade" --> WK[Workers: generate + grade, code → sandbox]
+WK -- "generate · judge" --> INF[Inference fleet: models under test + separate judge pool]
+WK -- "outputs · grades" --> RS[(Results store: Postgres rows · outputs in S3, nightly → Parquet)]
+EV <-- "progress count · samples" --> RS
+classDef new stroke:#f60,stroke-width:3px
+class WQ,WK,INF new
+linkStyle 3,4,5 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class RES,INF ext

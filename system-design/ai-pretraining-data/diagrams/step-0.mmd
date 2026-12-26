@@ -1,0 +1,7 @@
+flowchart LR
+SRC[Raw sources: web crawl WARC, code · books] -- "land raw" --> S3[(Object store: S3, raw · token files)]
+DT[Data team: recipes · launches] -- "launch" --> PL[Pipeline job: Spark · extract · hash, filter · tokenize]
+PL <-- "read · write" --> S3
+S3 <-- "shards · checkpoints" --> TR[Training job: 4,096 GPUs, file-list loader]
+classDef ext fill:#fff,stroke:#8c8c8c
+class SRC,DT ext

@@ -1,0 +1,12 @@
+flowchart LR
+RE[Researchers: CLI · notebooks] <-- "submit · status" --> API[Job API: submit · status · cancel]
+API <-- "jobs" --> DB[(Job DB: jobs · nodes · placements, + quotas · priorities)]
+API -- "queued jobs" --> SC[Gang scheduler: + quotas · priorities, + preemption]
+SC <-- "placements · quotas" --> DB
+SC <-- "gangs · health · restart" --> GC[GPU cluster: + health agents, + spare pool]
+GC <-- "checkpoints" --> CK[(Checkpoints: local NVMe → object storage)]
+classDef new stroke:#f60,stroke-width:3px
+class SC,DB new
+linkStyle 3 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class RE ext

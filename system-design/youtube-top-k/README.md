@@ -68,7 +68,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 2 · windows:** a second table counts per (hour, video_id); day and month queries sum the last full day's or month's hour rows at query time
 
-**Why start here:** the shortest path that meets the core requirements; make it clear first, then fix problems one at a time
+**Why start here:** the shortest path that covers the core flows; make it clear first, then fix problems one at a time
 
 **Problems:**
 

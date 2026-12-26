@@ -1,0 +1,9 @@
+flowchart LR
+RE[Researchers: CLI · notebooks] <-- "submit · status" --> API[Job API: submit · status · cancel]
+API <-- "jobs" --> DB[(Job DB: jobs · nodes · placements)]
+API -- "queued jobs" --> SC[Scheduler: Kubernetes default, one pod at a time]
+SC <-- "placements" --> DB
+SC -- "place pods" --> GC[GPU cluster: 2,500 nodes × 8 H100, InfiniBand]
+GC <-- "checkpoints" --> CK[(Checkpoint store: object storage)]
+classDef ext fill:#fff,stroke:#8c8c8c
+class RE ext

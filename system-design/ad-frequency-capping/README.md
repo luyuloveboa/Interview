@@ -59,7 +59,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 4 · change caps:** a new cap is just a new row, read on the next request
 
-**Why start here:** the simplest thing that meets every functional requirement; then fix the problems one by one
+**Why start here:** the simplest design that covers the core flows; then fix the problems one by one
 
 **Problems:**
 

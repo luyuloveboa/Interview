@@ -1,0 +1,17 @@
+flowchart LR
+BR[Browser: Clicks an ad] -- "visit" --> AS[Advertiser site]
+BR <-- "click → 302" --> CS[Click service: Kafka ack, else S3 batch · 302]
+CS -- "click event" --> K[Kafka: RF 3 · min ISR 2]
+CS -- "if Kafka down" --> RC[(Raw clicks: S3, by event hour)]
+K -- "Connect" --> RC
+K --> F[Flink: Checkpoints + offsets]
+F -- "upsert counts" --> DB[(OLAP store: version per row, batch beats stream)]
+RC --> RJ[Reconcile job: Spark · hourly]
+RJ -- "fix counts" --> DB
+AD[Advertiser: Dashboard] -- "metrics" --> QS[Query service: Sums minutes]
+QS -- "read" --> DB
+classDef new stroke:#f60,stroke-width:3px
+class CS,K,RC,F,DB,RJ new
+linkStyle 3,4,7,8 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class BR,AS,AD ext

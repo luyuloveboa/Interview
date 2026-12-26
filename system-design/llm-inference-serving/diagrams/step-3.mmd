@@ -1,0 +1,14 @@
+flowchart LR
+CL[Client / app: SSE stream] <-- "prompt · token stream" --> GW[API gateway: auth · SSE, tenant limits]
+GW <--> RT[Admission + Router: admit · reject early, holds output for guard]
+RT <-- "prompt · batches" --> SF[Safety classifiers: input moderation, output guard, 10 then 20–50 tokens]
+RT <-- "request · tokens" --> GR[GPU replicas: + prefix cache, report load]
+MW[(Model weights: object store + NVMe cache)] -- "weights" --> GR
+GW -- "limits" --> TL[(Tenant limits: Redis, token buckets)]
+GR -- "KV · queue metrics" --> AS[Autoscaler: KV usage · queue time]
+AS -- "add / drain" --> GR
+classDef new stroke:#f60,stroke-width:3px
+class GW,RT,MW,TL,AS new
+linkStyle 5,6,7 stroke:#f60
+classDef ext fill:#fff,stroke:#8c8c8c
+class CL,MW ext

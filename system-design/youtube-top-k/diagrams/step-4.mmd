@@ -1,0 +1,11 @@
+flowchart LR
+VF[View firehose: Kafka topic from upstream, video_id · viewed_at] -- "views" --> CNT[Counting job: Flink, + late updates in the grace period]
+CNT -- "task heaps" --> MG[Top-K merger: republishes on late changes]
+CNT <--> JS[(Job state: + closed windows, + daily savepoints)]
+MG -- "lists" --> ST[(Top-K store: Redis, one list per window)]
+API[API clients: GET /views/top] <-- "top k" --> TK[Top-K service: reads one list, returns first k]
+TK <-- "read" --> ST
+classDef new stroke:#f60,stroke-width:3px
+class CNT,MG,JS new
+classDef ext fill:#fff,stroke:#8c8c8c
+class VF,API ext

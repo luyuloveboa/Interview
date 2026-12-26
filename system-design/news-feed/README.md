@@ -46,7 +46,7 @@ Auth: the user's session; user_id always comes from the session, never from the 
 
 **Core**
 
-- **user**: user_id, name, avatar, follower_count
+- **user** (a row in Follows DB): user_id, name, avatar, follower_count
 - **post**: post_id (Snowflake: time-ordered 64-bit id), author_id, content, media_urls, created_at, deleted
 - **follow**: (follower_id, followee_id) PK, created_at; a GSI on followee_id (kept by DynamoDB, eventually consistent) answers "who follows X"
 
@@ -71,9 +71,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 2 · follow:** Follow service writes (follower_id, followee_id) to Follows DB (DynamoDB); a GSI on followee_id answers "who follows X"
 
-**Core 3 + 4 · feed (fan-out on read):** Feed service reads who I follow, asks the Post service for each followee's newest posts (author index), merges them by (created_at, post_id) and returns the 20 newest older than the cursor. The Post service owns every read of posts
+**Core 3 + 4 · feed (fan-out on read):** Feed service reads who I follow, asks the Post service for each followee's newest posts (author index), merges them by (created_at, post_id), adds author names from the user rows in Follows DB and returns the 20 newest older than the cursor. The Post service owns every read of posts
 
-**Why start here:** the shortest path that meets the core requirements; make it clear first, then fix problems one at a time
+**Why start here:** the shortest path that covers the core flows; make it clear first, then fix problems one at a time
 
 **Problems:**
 
@@ -138,7 +138,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** the Post cache also holds post bodies; the Post service gets an in-process cache and single-flight
 
-- Hydration reads the Post cache first (one MGET of \~30 ids); misses go to Posts DB in one BatchGetItem and are written back (TTL \~3 days). \~95%+ hit rate: feeds keep showing the same recent posts. Author name and avatar come from user:{id} entries in the same MGET (TTL \~1 h, filled from the user row on a miss); the in-process cache covers hot authors
+- Hydration reads the Post cache first (one MGET of \~30 ids); misses go to Posts DB in one BatchGetItem and are written back (TTL \~3 days). \~95%+ hit rate: feeds keep showing the same recent posts. Author name and avatar come from user:{id} entries in the same MGET (TTL \~1 h; on a miss the Post service reads the user row in Follows DB); the in-process cache covers hot authors
 - Hot keys: each Post service instance keeps an in-process cache (a few seconds TTL, \~100k entries) of post bodies and celebrity sets, so a viral key costs each instance one Redis read every few seconds
 - Single-flight: concurrent misses for the same post wait for one fetch, so a post that just went viral doesn't stampede Posts DB
 - Deletes mark the post in Posts DB, then delete the cache key, and again \~1 s later, so a miss in flight can't write back the undeleted body for \~3 days; in-process copies expire within seconds. Hydration drops posts marked deleted

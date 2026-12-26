@@ -1,0 +1,7 @@
+flowchart LR
+U[User: SSO] <-- "ask · stream" --> QS[Query service: embed · search · prompt]
+QS <-- "prompt · answer" --> LLM[LLM: answer with citations]
+QS -- "search" --> IX[(Vector index: chunks + embeddings)]
+IG[Ingestion: chunk · embed] -- "upsert chunks" --> IX
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,LLM ext

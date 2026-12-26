@@ -65,7 +65,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 4 · production failures:** pasted into the task file by hand
 
-**Why start here:** it is what most teams have today; it meets every requirement on paper, then fix the problems one by one
+**Why start here:** it is what most teams have today, and it covers the core flows; then fix the problems one by one
 
 **Problems:**
 

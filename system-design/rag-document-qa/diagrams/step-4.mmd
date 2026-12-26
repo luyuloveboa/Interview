@@ -1,0 +1,13 @@
+flowchart LR
+U[User: SSO] <-- "ask · stream" --> QS[Query service: readable ACL sets, final check]
+QS <-- "prompt · answer" --> LLM[LLM: answer with citations]
+QS -- "search" --> IX[(Search index: sharded by org, 8-bit · 2 replicas, no queries if lagging)]
+IG[Ingestion workers: ACL jobs first, parse · embed] -- "upsert chunks" --> IX
+CN[Connectors: sources + directory, webhooks + delta sync] -- "job rows" --> DS[(Document store: jobs · live versions, ACL sets)]
+IG <-- "claim · flip version" --> DS
+QS -- "ACL check" --> DS
+IG -- "fetch to S3" --> S3[(S3: fetched source files)]
+classDef new stroke:#f60,stroke-width:3px
+class IX new
+classDef ext fill:#fff,stroke:#8c8c8c
+class U,LLM ext

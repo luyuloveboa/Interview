@@ -60,7 +60,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 4 · confirm and log:** the model is told to ask before sending; calls go to the app log
 
-**Why start here:** it is the standard tool-use agent and meets every functional requirement; then fix the problems one by one
+**Why start here:** it is the standard tool-use agent and covers the core flows; then fix the problems one by one
 
 **Problems:**
 

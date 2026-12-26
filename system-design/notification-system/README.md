@@ -72,7 +72,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Core 3 · scheduled / bulk:** send_at rows are polled every minute; a campaign loops over the segment calling the same path
 
-**Why start here:** one service and one DB cover every requirement; make it clear first, then fix problems one at a time
+**Why start here:** one service and one DB cover the core flows; make it clear first, then fix problems one at a time
 
 **Problems:**
 
