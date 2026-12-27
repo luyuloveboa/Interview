@@ -10,10 +10,12 @@ PS <-- "cache" --> PC[(Post cache: Redis, post bodies + celebrity recent posts)]
 PS -- "author rows" --> FDB
 FL -- "write" --> FDB
 PDB -- "change stream" --> Q[Fan-out queue: Kafka · posts]
-Q -- "posts" --> FW[Fan-out workers: + follow changes, backfill via Post service]
+Q -- "posts" --> FW[Fan-out workers: + follow changes, backfill]
 FW -- "push ids" --> FC
 FW -- "followers" --> FDB
 FDB -- "follow changes via Kafka" --> FW
+FW -- "backfill posts" --> PS
+linkStyle 15 stroke:#f60
 classDef new stroke:#f60,stroke-width:3px
 class FS,FW new
 classDef ext fill:#fff,stroke:#8c8c8c
