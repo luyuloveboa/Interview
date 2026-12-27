@@ -1,6 +1,6 @@
 # coding-questions
 
-五十九道面试题（大多带 follow-up），Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
+六十二道面试题（大多带 follow-up），Java 实现。每道题的每个 follow-up 都在上一个版本的基础上改，
 新增 / 改动的代码用注释标出来：`// [FU2 NEW]`、`// [FU2 CHANGED]`。
 对比相邻两个版本，就能看到这一步到底改了什么。
 
@@ -63,6 +63,9 @@
 | Monthly Calendar Without Date Libraries（不用日期库：1900-01-01 是星期一算星期几、闰年、打印周日开头的月历，标题按 Python center 居中，base + FU1–FU2）<br>`Stripe` | `src/monthcalendar/base/DateMath.java`、`fu1/MonthCalendar.java`、`fu2/CalendarPrinter.java` | [problems/month-calendar.md](problems/month-calendar.md) |
 | KYC Business Verification（商户 KYC 校验：必填字段、描述符长度、通用描述符和违禁词整词匹配、公司名相似度，base + FU1–FU2）<br>`Stripe` | `src/kycverify/{base,fu1,fu2}/KycVerifier.java` | [problems/kyc-verify.md](problems/kyc-verify.md) |
 | Strongest Five-Card Poker Hands（五张牌扑克找最强手牌：九种牌型和比大小、每手牌的名次、德州扑克 7 选 5，base + FU1–FU2）<br>`OpenAI` | `src/pokerhands/{base,fu1,fu2}/PokerHands.java` | [problems/poker-hands.md](problems/poker-hands.md) |
+| Subscription and Usage-Based Billing Calculator（订阅和用量计费：月中换订阅按天折算、只在最后取整一次、用量按阶梯边际计价、纯新增订阅和同日换链校验，base + FU1–FU2）<br>`Stripe` | `src/subbilling/{base,fu1,fu2}/BillingCalculator.java` | [problems/subscription-billing.md](problems/subscription-billing.md) |
+| Customer Revenue with Referrals（客户收入加推荐收入：直接推荐、多层嵌套推荐、按阈值找最低 k 个和按收入排前 k，操作列表加错误处理，base + FU1–FU2）<br>`Databricks` | `src/customerrevenue/{base,fu1,fu2}/RevenueTracker.java` | [problems/customer-revenue.md](problems/customer-revenue.md) |
+| Task Manager with Child Tasks（任务管理：addTask 全面校验，printTasks 过滤排序，子任务递归打印，比父任务早到期的子任务整块排在父任务前面，标记完成和改负责人后缓存失效，base + FU1–FU2）<br>`Rippling` | `src/taskprint/{base,fu1,fu2}/TaskManager.java` | [problems/task-printer.md](problems/task-printer.md) |
 | Connect Groups（均匀随机连通边集，Prüfer 序列） | `src/connectgroups/base/Solution.java` | [problems/connect-groups.md](problems/connect-groups.md) |
 | Biased Coin Random Number Generator（偏置硬币生成公平随机位，FU1 均匀 0..n-1，拒绝时复用剩余随机性） | `src/biasedcoin/{base,fu1}/Solution.java` | [problems/biased-coin.md](problems/biased-coin.md) |
 
@@ -134,6 +137,9 @@ coding-questions/
 │   ├── monthcalendar/base … fu2/   (DateMath.java → MonthCalendar.java → CalendarPrinter.java)
 │   ├── kycverify/base … fu2/
 │   ├── pokerhands/base … fu2/
+│   ├── subbilling/base … fu2/
+│   ├── customerrevenue/base … fu2/
+│   ├── taskprint/base … fu2/
 │   ├── connectgroups/base/
 │   └── biasedcoin/base, fu1/
 ├── test/                    # 测试（只依赖 JDK，不需要 JUnit / Maven）
@@ -195,6 +201,9 @@ coding-questions/
 │   ├── monthcalendar/MonthCalendarSuite.java  (+ base/、fu1/、fu2/)
 │   ├── kycverify/KycVerifySuite.java  (+ base/、fu1/、fu2/)
 │   ├── pokerhands/PokerHandsTest.java
+│   ├── subbilling/SubBillingSuite.java  (+ base/、fu1/、fu2/)
+│   ├── customerrevenue/CustomerRevenueSuite.java  (+ base/、fu1/、fu2/)
+│   ├── taskprint/TaskPrintSuite.java  (+ base/、fu1/、fu2/)
 │   ├── biasedcoin/BiasedCoinTest.java
 │   └── testutil/Check.java
 ├── problems/                # 题面、思路、题目里没说清楚的地方
@@ -241,7 +250,7 @@ coding-questions/
 全部通过时最后一行是：
 
 ```
-ALL PASSED (3215 checks)
+ALL PASSED (3368 checks)
 ```
 
 有失败的话会打印 `FAIL <名字>: got ..., expected ...`，退出码为 1。

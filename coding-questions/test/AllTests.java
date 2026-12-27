@@ -71,6 +71,9 @@ public class AllTests {
         SUITES.put("Month calendar", monthcalendar.MonthCalendarSuite::run);
         SUITES.put("KYC verify", kycverify.KycVerifySuite::run);
         SUITES.put("Poker hands", pokerhands.PokerHandsTest::run);
+        SUITES.put("Subscription billing", subbilling.SubBillingSuite::run);
+        SUITES.put("Customer revenue", customerrevenue.CustomerRevenueSuite::run);
+        SUITES.put("Task print", taskprint.TaskPrintSuite::run);
         SUITES.put("Biased coin", biasedcoin.BiasedCoinTest::run);
     }
 
