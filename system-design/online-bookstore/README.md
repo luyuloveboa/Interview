@@ -15,7 +15,7 @@ Core requirements ("Design a bookstore." Agreed scope: an online store selling p
 1. Customers search and browse books, and see price and availability
 2. Customers add books to a cart and check out
 3. Customers pay through an external payment provider; a declined card can be retried with another card
-4. The store reserves stock and ships the order from one of its warehouses
+4. The store reserves stock and ships each book from one of its warehouses
 
 Out of scope: marketplace sellers, reviews, recommendations. E-books come as a follow-up (DD3).
 
@@ -49,15 +49,16 @@ Auth: customers sign in; the card itself goes straight to the payment provider a
 **Core**
 
 - **book**: isbn PK, title, authors, price_cents, version, ...
-- **inventory**: (isbn, warehouse_id), on_hand, reserved; available = on_hand − reserved
+- **inventory**: (isbn, warehouse_id, bucket: 0 unless the title is split), on_hand, reserved; available = on_hand − reserved
 - **cart**: (user_id, isbn), qty
 - **orders**: id, user_id, idempotency_key (unique with user_id), status, total_cents, payment_intent_id, expires_at. States: PENDING_PAYMENT → PAID → FULFILLING → SHIPPED, with PENDING_PAYMENT → CANCELLED (hold expired, or replaced by a new checkout, DD2), and CANCELLED → REFUNDED for the rare charge the provider reports after a cancel. A declined card does not cancel: the order stays PENDING_PAYMENT so the customer can try another card
 - **order_line**: (order_id, isbn), qty, price_cents
 
 **Used by the deep dives**
 
-- **reservation** (DD1): id, order_id, isbn, warehouse_id, qty, status: HELD / COMMITTED / RELEASED
+- **reservation** (DD1): id, order_id, isbn, warehouse_id, qty, bucket (only for a split title), status: HELD / COMMITTED / RELEASED
 - **outbox** (DD2): id, topic, key, payload, created_at, sent_at
+- **shipment** (DD2, written by fulfilment): (order_id, warehouse_id) PK, shipped_at
 
 ## Part 2 · Design, step by step
 
@@ -103,7 +104,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 ```sql
 UPDATE inventory SET reserved = reserved + :qty
- WHERE isbn = :isbn AND warehouse_id = :w AND on_hand - reserved >= :qty;
+ WHERE isbn = :isbn AND warehouse_id = :w AND bucket = :b AND on_hand - reserved >= :qty;
 -- 0 rows updated -> roll back, re-pick warehouses, retry once or say it is sold out
 ```
 
@@ -140,7 +141,7 @@ UPDATE inventory SET reserved = reserved + :qty
   2. If not, the sweeper's provider check (DD1) finds it by the payment intent and marks the order PAID
   3. The hold cannot expire under an in-flight payment, because the sweeper cancels the intent first and waits while it is processing. If the provider ever reports a charge on a cancelled order anyway (rare), the webhook handler calls the provider's refund with key refund:{order_id} and answers 2xx only after that call succeeds, so the provider's webhook retries repeat the same key; the order moves to REFUNDED when the refund webhook confirms it. No refund queue or worker is needed
 - "The DB insert succeeds but the SQS publish fails": never publish in a second step. The PAID update and an outbox row commit in one transaction; a relay job in the API instances (several can run with `FOR UPDATE SKIP LOCKED`) reads unsent rows, publishes, and marks them sent
-- Duplicates come from two places: a crash between publish and mark, and SQS itself, which delivers at least once. So consumers dedupe on (order_id, event): fulfilment's shipment table has a unique key on the order id, inserted in the same transaction as its work, so the second copy is a no-op
+- Duplicates come from two places: a crash between publish and mark, and SQS itself, which delivers at least once. So consumers dedupe on (order_id, event): fulfilment's shipment table has a unique key on (order_id, warehouse_id), one row per warehouse, inserted in the same transaction as its work, so the second copy is a no-op
 - The relay sends order events straight to fulfilment's SQS queue; a topic (SNS) in front of it is added only when a second consumer, such as email, appears
 
 **Size:** \~200k orders/day ≈ 2.3/s, \~300/s at a release spike → at most \~300 outbox rows/s (one PAID row per order) and about as many provider webhooks; small for one Postgres primary
@@ -149,7 +150,7 @@ UPDATE inventory SET reserved = reserved + :qty
 
 **When things fail:** our call to the provider times out → the webhook or the sweeper's provider check settles the order; the API crashes after the order commits but before the intent is created → the client's retry with the same key creates it (keyed by order id, so still one intent); if no retry comes, the order has no intent the customer can pay, and the sweeper just releases it at expiry; the relay job crashes after publishing → the row is sent again and consumers drop the copy; a charge lands on a cancelled order → the webhook handler refunds it with key refund:{order_id}
 
-**In the interview:** "I write the order as PENDING_PAYMENT, with its reservations, before calling the provider, and create one payment intent per order with the order id as the idempotency key, so no retry can charge twice. If the payment succeeds but our call times out, the customer sees 'payment processing'; the provider's webhook moves the order to PAID, or the sweeper's provider check finds it by the intent. If a charge ever lands on a cancelled order, a refund goes out keyed refund:order_id. For messages I never publish in a second step: the PAID update and an outbox row commit together, a relay job in the API publishes, and since SQS delivers at least once, consumers dedupe with a unique key on order id. I chose this over a transactional publish because the database is already there. Here I'd do the math: 200k orders a day is 2.3 a second, 300 at a release spike, so one Postgres primary carries orders, reservations and outbox rows easily."
+**In the interview:** "I write the order as PENDING_PAYMENT, with its reservations, before calling the provider, and create one payment intent per order with the order id as the idempotency key, so no retry can charge twice. If the payment succeeds but our call times out, the customer sees 'payment processing'; the provider's webhook moves the order to PAID, or the sweeper's provider check finds it by the intent. If a charge ever lands on a cancelled order, a refund goes out keyed refund:order_id. For messages I never publish in a second step: the PAID update and an outbox row commit together, a relay job in the API publishes, and since SQS delivers at least once, consumers dedupe with a unique key on order and warehouse. I chose this over a transactional publish because the database is already there. Here I'd do the math: 200k orders a day is 2.3 a second, 300 at a release spike, so one Postgres primary carries orders, reservations and outbox rows easily."
 
 ### Step 3 · DD3 Browsing is not buying: CDN, cache and search index
 

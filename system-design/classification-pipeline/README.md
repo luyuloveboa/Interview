@@ -32,8 +32,8 @@ Below the line: human review of flagged rows, fine-tuning the embedding model pe
 
 ### API
 
-- POST /v1/projects {categories [{name, description, examples?}], threshold, llm_budget} → project_id
-- POST /v1/classify {project_id, rows (≤ 100), include_embedding} → per row {category, confidence, source (classifier / llm / fallback), needs_review}
+- POST /v1/projects {categories [{name, description, examples?}], threshold, llm_budget} → project_id · PATCH /v1/projects/{project_id} (same fields; new categories bump their version)
+- POST /v1/classify {project_id, rows (≤ 100), include_embedding} → per row {category, confidence, source (classifier / llm / fallback), needs_review, embedding?}
 - POST /v1/uploads → upload_id + signed upload URL · POST /v1/jobs {project_id, upload_id, idempotency_key} → job_id
 - GET /v1/jobs/{job_id} → state, rows done, LLM spend
 - GET /v1/jobs/{job_id}/results?cursor= → result rows (available while the job runs) · GET /v1/jobs/{job_id}/output → signed download URL
@@ -42,11 +42,11 @@ Below the line: POST /v1/jobs/{job_id}/cancel
 
 ### Entities
 
-- **project** (SQL DB): project_id, customer_id, categories + version, classifier head version + weights (a few KB), prompt version, threshold (or gap cutoff, DD1), llm_budget, llm_spend
+- **project** (SQL DB): project_id, customer_id, categories + version, classifier head version + weights (a few KB), prompt version, threshold, gap cutoff (used until there is a head, DD1), llm_budget, llm_spend
 - **example** (SQL DB): project_id, category, categories version, embedding, source (customer / LLM); trains the classifier head (DD1)
 - **upload** (SQL DB): upload_id, customer_id, uri
-- **job** (SQL DB): job_id, project_id, (customer_id, idempotency_key) unique, input uri, pinned versions, row_count, state (validating / running / done / failed), rows_done, llm_spend, output uri
-- **chunk** (SQL DB): (job_id, chunk_no) PK, byte range, state (pending / leased / done), epoch, lease_until, not_before, attempts, failures, result uri
+- **job** (SQL DB): job_id, project_id, (customer_id, idempotency_key) unique, input uri, pinned versions (with the head weights and categories), row_count, state (validating / running / done / failed), rows_done, llm_spend, output uri
+- **chunk** (SQL DB): (job_id, chunk_no) PK, kind (split / rows / assemble), byte range, state (pending / leased / done), epoch, lease_until, not_before, attempts, failures, result uri
 - **chunk result file** (object store): one row per input row: row_no, category, confidence, source, needs_review, error
 - **llm_answer** (SQL DB): cache key → category, confidence; partitioned by day, kept 7 days (DD2)
 
@@ -90,7 +90,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Real-time pool:** the model server collects requests until it has 64 rows or 5 ms have passed, then runs one batch; a request's rows go in one call. Sized for peak with spare replicas, never shared with jobs
 - **Batch pool:** batch workers (not the API) read rows and send full batches of 256. It scales on the backlog of pending chunks, 2 to 20 GPUs. Both pools serve the same pinned model version, so a row gets the same embedding either way
-- **Classifier head:** until every category has \~20 examples, cosine similarity to each category's description embedding; from then on, a logistic-regression head that the API trains in seconds on CPU when categories change and stores on the project row. Heads are a few KB, cached in API servers and workers by (project, head version). Confidence is the top class's calibrated probability; below the project's threshold (default 0.8, tuned so \~5% of rows fall below) the row goes to the LLM (DD2). Before there is a head there is nothing to calibrate, so a row goes to the LLM when the similarity gap between its top two categories is under a cutoff on the project row (a default at first, then reset by the API servers and batch workers so \~4% of the recent gaps they keep in memory fall under it), plus a random \~1%, so the labels aren't all close calls. Each LLM answer is saved as an example (up to \~200 per category and categories version, used only while the categories stay the same), and once every category has \~20 the API trains the calibrated classifier
+- **Classifier head:** until every category has \~20 examples, cosine similarity to each category's description embedding; from then on, a logistic-regression head that the API trains in seconds on CPU and stores on the project row only if the categories version is unchanged (a PATCH that changes categories drops the head: back to similarity until every category of the new version has \~20 examples). Heads are a few KB, cached in API servers and workers by (project, head version). Confidence is the top class's calibrated probability; below the project's threshold (default 0.8, tuned so \~5% of rows fall below) the row goes to the LLM (DD2). Before there is a head there is nothing to calibrate, so a row goes to the LLM when the similarity gap between its top two categories is under a cutoff on the project row (a default at first, then reset by the API servers and batch workers so \~4% of the recent gaps they keep in memory fall under it), plus a random \~1%, so the labels aren't all close calls. Each LLM answer is saved as an example (up to \~200 per category and categories version, used only while the categories stay the same), and once every category has \~20 the API trains the calibrated classifier
 
 **Size:** real-time: multi-row requests plus the 5 ms window give batches of 16–64, \~500 rows/s per GPU → 2k rows/s needs 4 GPUs; we run 6 (a failure plus a deploy). Batch: full batches of 256 × 200 tokens give \~1,000 rows/s per GPU → 5.8k rows/s average needs 6 GPUs, scaled up to 20 when backlog builds. A 1M-row job is 1,000 GPU-seconds, under 2 min on 10 GPUs. At one row per call the same load would need \~20 real-time and \~58 batch GPUs
 
@@ -132,7 +132,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** jobs are created idempotently, split into 1,000-row chunks that workers lease from the SQL DB (as in Batch Inference); each chunk attempt writes its own result file, and the commit picks exactly one
 
-- **Create and split:** (customer_id, idempotency_key) is unique, so a retried POST returns the same job; the upload_id must belong to the caller's customer. The job pins the model, head, categories and prompt versions. POST /jobs inserts one split chunk, leased like any chunk: one streaming pass checks the header, records every 1,000th row's byte offset, sets the job's row_count and inserts the 1,000-row chunks plus an assemble chunk. A bad row gets an error result; it doesn't fail the job
+- **Create and split:** (customer_id, idempotency_key) is unique, so a retried POST returns the same job; the upload_id must belong to the caller's customer. The job pins the model, head, categories and prompt versions, and copies the head weights and categories, since a retrain overwrites the project row. POST /jobs inserts one split chunk, leased like any chunk: one streaming pass checks the header, records every 1,000th row's byte offset, sets the job's row_count and inserts the 1,000-row chunks plus an assemble chunk. A bad row gets an error result; it doesn't fail the job
 - **Lease and commit:** a worker claims a pending chunk whose not_before has passed (or one whose lease expired) with one UPDATE … SKIP LOCKED: state = leased, epoch + 1, lease_until = now + 2 min, renewed every 30 s. The worker embeds, classifies, calls the LLM for hard rows (cache first) and writes the chunk file to a key that includes the epoch. Commit in one transaction: chunk → done with result uri, only where epoch is still mine and state = leased; job rows_done += this chunk's (and llm_spend += its LLM cost, on job and project) only if that matched. A retried commit that finds the chunk already done with its own result uri counts as success, so rows_done is never added twice. A stale worker's commit matches nothing, so its file is never used; billing reads committed rows_done only
 - **LLM outage:** if both providers are out (DD2), the worker doesn't commit; it releases the chunk with not_before = now + 2 min, doubling per attempt; each release adds 1 to attempts (not failures). Answered rows come from the cache. After 5 attempts (\~30 min–1 h) the chunk commits with classifier answers flagged needs_review
 - **Results:** GET /results pages through committed chunks in order and stops at the first uncommitted one

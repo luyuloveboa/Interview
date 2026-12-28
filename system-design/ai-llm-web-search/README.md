@@ -44,12 +44,12 @@ Auth: internal only (mTLS from the assistant runtime), which passes the org's sa
 
 **Core**
 
-- **page** (cache): normalized URL (source_id = its hash, so the same page keeps the same id across calls) → clean text (zstd), title, published_at, ETag / Last-Modified, fetched_at, TTL class, status (ok / 404 / paywalled / blocked)
+- **page** (cache): normalized URL (source_id = its hash, so the same page keeps the same id across calls) → clean text (zstd), title, published_at, ETag / Last-Modified, fetched_at, TTL class, status (ok / 404 / timeout / paywalled / blocked)
 - **passage**: (source_id, start, end) char offsets into the page text; computed per call, not stored
 
 **Used by the deep dives**
 
-- **search result** (DD2, cache): (normalized query, locale, freshness) → top 10 {url, title, snippet}
+- **search result** (DD2, cache): (normalized query, locale, freshness, safe_level) → top 10 {url, title, snippet}
 - **passage verdict** (DD4, same cache): passage text hash → injection / unsafe verdict
 - **domain state** (DD4, fetcher memory): robots rules, token bucket, backoff_until
 

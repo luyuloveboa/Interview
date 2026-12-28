@@ -7,6 +7,7 @@ SCH[Denoise scheduler: packs 1/4/8 GPU slices] -- "jobs ready to denoise" --> PG
 SCH -- "place on one node" --> DN[Denoise pool: H100 nodes, weights loaded]
 DN -. "heartbeat" .-> SCH
 DN -- "latents" --> S3
+DN -- "advance state" --> PG
 DEC[Decode + check + MP4 encode: one worker] -- "SKIP LOCKED claim, advance" --> PG
 DEC -- "MP4" --> S3
 classDef new stroke:#f60,stroke-width:3px

@@ -47,10 +47,10 @@ Auth: internal SSO; starting a rollout needs a second approver
 
 **Core** (Rollout DB = Postgres inside the controller)
 
-- **model_version**: version_id PK, model, weights_uri, manifest (shards: path, size, sha256), serving_config (engine image, TP degree, max context), eval_report_id, status (registered / staged / serving / retired)
-- **rollout**: rollout_id PK, model, from_version, to_version, plan (steps, region order, gates), current step, state (running / paused / rolled_back / done), lease_until
+- **model_version**: version_id PK, model, weights_uri, manifest (shards: path, size, sha256), serving_config (engine image, TP degree, max context), eval_report_id, status (registered / staged / serving / retired), retire_at (announced; pinned callers lose the version then)
+- **rollout**: rollout_id PK, model, from_version, to_version, plan (steps, region order, gates), current step, state (running / paused / rolled_back / done), lease_until, lease_epoch
 - **traffic_split**: (model, region) → {version: weight in basis points}, config_version (read by routers)
-- **replica**: node_id PK, region, model, version, state (pulling / loading / warming / ready / draining), staged_version (the next version, fully verified on NVMe, DD1)
+- **replica**: node_id PK, region, model, version, state (pulling / loading / warming / ready / draining / bad), staged_version (the next version, fully verified on NVMe, DD1)
 
 The DD1 fan-out plan is computed per rollout and region, and each DD4 canary verdict is a log record, so neither is a core table.
 
@@ -174,7 +174,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** 1% of one region's \~5k/s = 50/s → 90k requests in 30 min; at 0.1% that's \~90 errors, so a doubling (\~180) is z ≈ 9 vs the control rate (Poisson test). The continuous check needs z > 4: a doubling of E expected errors gives z ≈ √E, so E ≥ 16, about 320 s ≈ 5 min at 0.05 errors/s; a crash loop or safety spike doesn't wait for that
 
-**When things fail:** metrics missing → pause, never promote blind; controller crash → another takes the lease (state machine in Postgres); past 50%, shift back as old replicas return
+**When things fail:** metrics missing → pause, never promote blind; controller crash → another takes the lease and bumps lease_epoch (state machine in Postgres); every weight change and drain first commits in a transaction that checks the epoch, so an old controller that wakes up can't raise a weight or drain a batch; past 50%, shift back as old replicas return
 
 **Trade-off:** I chose fixed steps with canary-vs-control tests and hard thresholds because they're explainable, reuse existing metrics, and catch crashes and safety spikes within one step. A longer A/B test on quality (win rate, retention) is better for subtle changes; I'd add it as a gate if regressions slipped past canaries.
 

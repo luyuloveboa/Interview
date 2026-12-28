@@ -52,6 +52,7 @@ Auth: user session; tasks are registered ahead of time by developers
 **Used by the deep dives**
 
 - **execution key** (DD1): PK = hour bucket (DD4: hour#shard), SK = scheduled_time#execution_id; GSIs (user_id#n, scheduled_time), n = hash(execution_id) mod 50, and (job_id, scheduled_time) with status; sparse GSI of unfinished runs keyed (s, scheduled_time), s = hash(execution_id) mod 200 (the same as DD4's shard)
+- **scheduler lease** (DD2, DD4): shard range PK, owner, expires_at, horizon
 
 ## Part 2 · Design, step by step
 

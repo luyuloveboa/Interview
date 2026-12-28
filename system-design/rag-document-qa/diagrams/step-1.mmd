@@ -7,8 +7,9 @@ CN[Connectors: uploads · SharePoint · Drive, webhooks + delta sync] -- "job ro
 IG <-- "claim · flip version" --> DS
 QS -- "live versions" --> DS
 IG -- "fetch to S3" --> S3[(S3: fetched source files)]
+CN -- "save uploads" --> S3
 classDef new stroke:#f60,stroke-width:3px
 class CN,DS,QS,IG,S3 new
-linkStyle 4,5,6,7 stroke:#f60
+linkStyle 4,5,6,7,8 stroke:#f60
 classDef ext fill:#fff,stroke:#8c8c8c
 class U,LLM ext

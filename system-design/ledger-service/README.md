@@ -15,7 +15,7 @@ The payment flow itself is in [Payment](../payment/README.md), one caller of thi
 Core requirements (assumed; confirm with the interviewer):
 
 1. Internal callers (payments, refunds, disputes, fees, payouts) post a transaction: entries across accounts that balance per currency, with an idempotency key; they get a transaction id back
-2. No overdraft where required: an account with a floor (merchant available balance) never goes below it, checked atomically with the posting
+2. No overdraft where required: an account with a floor (merchant available balance) never goes below it, checked atomically with the posting (chargebacks and processor fees excepted, DD2)
 3. Read an account's current balance, its balance as of any past time, its entries, and any transaction
 4. History is immutable: corrections are reversing transactions, and every posting records who posted it and why
 5. Reconcile daily against processor settlement files and bank statements
@@ -24,7 +24,7 @@ Below the line: opening accounts (POST /accounts), the payment flow (see Payment
 
 ### Non-functional requirements
 
-- **Correct:** every transaction balances per currency, is posted once per idempotency key, and never takes a floored account below its floor
+- **Correct:** every transaction balances per currency, is posted once per idempotency key, and never takes a floored account below its floor (same exceptions)
 - **Strongly consistent and durable:** an acknowledged posting survives losing a data center zone; a balance read after a post includes it
 - **Available and fast:** posting 99.99%, p99 < 100 ms; a shard failure affects only that shard's merchants, for \~30 s
 - **Auditable:** history is never updated; rows leave the database after 13 months only once their hour's export and digest verify; 7 years of history, provably unaltered
@@ -51,7 +51,7 @@ Used by the deep dives:
 - **transfer** (home shard): transfer_id (= txn_id), legs with their shards, state (pending / posted / reversed) (DD1)
 - **balance_snapshot** (same shard): (account_id, hour_end) PK, balance (DD3)
 - **directory** (table on shard 0, cached in the API): merchant_id PK, shard (DD1)
-- **recon_item** (table on shard 0): (processor, external_ref) PK, txn_id, ledger amount, file amount, state (open / matched / break) (DD3)
+- **recon_item** (table on shard 0): (processor, external_ref) PK, txn_id, ledger amount, file amount, file id, run id (set when matched), state (open / matched / break) (DD3)
 
 ## Part 2 · Design, step by step
 
@@ -139,11 +139,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Immutable, never backdated:** the ledger's DB role has no UPDATE or DELETE on transactions and entries, and a trigger refuses both; only an archive role deletes rows older than 13 months, once their hour's export and digest have verified. A mistake is fixed with POST /reverse; the unique reverses_txn_id makes a second reversal fail and return the first. posted_at comes from the shard's clock at insert and a business date never sets it, so an as-of balance for a time before the shard's safe_time never changes once read; a more recent time can still gain entries that are committing
 - **Hour close and as-of reads:** the worker closes hour H once safe_time (the start of the shard's oldest open transaction) is past H, so nothing can still commit into it. From the replica it (1) writes a snapshot per account touched: previous snapshot + the hour's sum; (2) exports the hour to the object store; (3) writes SHA-256 of the hour's entries, chained to the previous hour's digest, under object lock (write-once, 7 years). Balance at T = latest snapshot ≤ T + the account's entries in (snapshot, T] from the (account_id, posted_at) index, or from that hour's export once the rows are past 13 months
-- **Reconciliation:** processor-facing transactions carry external_ref and post to processor_receivable; the hour close upserts those entries as open recon_item rows on shard 0. Daily, shard 0's worker bulk-loads the settlement file and matches on (processor, external_ref); matched items get one settlement transaction per shard, processor and currency with key = (file id, shard, currency), and the bank deposit for that file must equal its cash_in_transit total, which one posting per shard, with key = (file id, shard, currency, cash), then moves to cash (payouts post against cash too). Unmatched after 3 days or a different amount → suspense account, flagged for ops; in the file but not ours → the owning caller re-posts with its usual key
+- **Reconciliation:** processor-facing transactions carry external_ref and post to processor_receivable; the hour close upserts those entries as open recon_item rows on shard 0. Daily, shard 0's worker bulk-loads the settlement file and matches on (processor, external_ref); each run stamps its newly matched items with a run id, then posts them as one settlement transaction per shard, processor and currency with key = (file id, run id, shard, currency), and the bank deposit for that file must equal its cash_in_transit total, which one posting per shard, with key = (file id, shard, currency, cash), then moves to cash (payouts post against cash too). Unmatched after 3 days or a different amount → suspense account, flagged for ops; in the file but not ours → the owning caller re-posts with its usual key
 
 **Size:** \~1M accounts active per hour → 24M snapshots/day × \~40 B ≈ 1 GB/day, 7 years ≈ 2.5 TB (\~80 GB per shard). Worst as-of read: a platform copy on the busiest shard at \~220 entries/s has ≤ 800k entries in an hour, an index-only scan of \~200 ms. Recon: 40% of 100M = 40M items/day (\~8 GB file); open items stay \~1 to 3 days → up to \~120M rows × \~100 B ≈ 12 GB on shard 0
 
-**When things fail:** the replica lags → the close waits, posting is unaffected; the close crashes → rerun: upserts of the same values, and a written digest is verified, not rewritten; a failover → the new primary waits until its clock is past the end of the last closed hour (the latest hour_end in balance_snapshot), so no entry lands in a closed hour; a recon rerun → settlement keys repeat, nothing posts twice
+**When things fail:** the replica lags → the close waits, posting is unaffected; the close crashes → rerun: upserts of the same values, and a written digest is verified, not rewritten; a failover → the new primary waits until its clock is past the end of the last closed hour (the latest hour_end in balance_snapshot), so no entry lands in a closed hour; a recon run crashes → the next one first re-posts the stamped items under the same keys, so nothing posts twice
 
 **Trade-off:** I chose hourly snapshots plus a short index scan over a running balance on every entry, because a running balance makes each entry lock its account's last balance, the serialization DD2 removed. A running balance is better when all accounts are cold and statements need per-line balances.
 

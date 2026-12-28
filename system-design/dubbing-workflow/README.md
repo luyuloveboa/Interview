@@ -38,12 +38,12 @@ Below the line: glossaries, the ML models themselves, voice cloning and consent,
 - GET /segments/{seg_id}/versions?lang= → versions (rev, text, author, time), for history and restore
 - POST /segments/{seg_id}/langs/{lang}/takes {upload_uri, base_rev} (voice actor)
 - POST /segments/{seg_id}/langs/{lang}/review {approve | reject, base_rev}
-- POST /projects/{id}/assignments {user_id, lang, role, segment range}
+- POST /projects/{id}/assignments {user_id, lang, role, segment range} · PATCH /projects/{id} {voices?, allow_drafts?}
 - POST /projects/{id}/exports {lang} → track uri · GET or WS /projects/{id}/changes?after_seq=
 
 ### Entities
 
-- **project** (SQL, sharded by project_id; everything below lives on the project's shard): project_id, org_id, video uri, source_lang, target_langs, voice settings per (speaker, lang), last change seq
+- **project** (SQL, sharded by project_id; everything below lives on the project's shard): project_id, org_id, video uri, source_lang, target_langs, voice settings per (speaker, lang), pinned models, allow_drafts (export gate, DD2), last change seq
 - **segment**: segment_id, speaker_id, current source rev, live / deleted
 - **source_version** (append-only): (segment_id, rev), text, start_ms, end_ms, origin (asr / human), author
 - **translation_version** (append-only): (segment_id, lang, rev), text, optional timing override, origin (machine / human), input_hash (source text, target lang, model)

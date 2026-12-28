@@ -34,7 +34,7 @@ Below the line: free-text and map search, ranking and personalization, rate plan
 - GET /search?city=&checkin=&checkout=&rooms=&guests=&filters=&sort=&cursor= → hotels, cheapest fitting room type and total price for each
 - GET /hotels/{id}/availability?checkin=&checkout=&rooms=&guests= → room types, nightly prices, total
 - POST /holds {hotel_id, room_type_id, checkin, checkout, rooms} + Idempotency-Key → {booking_id, total, expires_at} or 409 sold out
-- POST /bookings/{id}/confirm {payment_token} → state (confirmed / confirming / failed) · GET /bookings/{id}
+- POST /bookings/{id}/confirm {payment_token, guest_name} → state (confirmed / confirming / failed) · GET /bookings/{id}
 - From partners: POST /partner/updates [{hotel_id, room_type_id, from, to, available, price, stop_sell, as_of}] → 202
 - To partners: reserve and cancel {booking_id (their idempotency key), room type, nights, rooms, guest} → accepted {partner_ts} / rejected {short nights}
 
@@ -42,7 +42,7 @@ Below the line: free-text and map search, ranking and personalization, rate plan
 
 - **hotel, room_type** (Postgres catalog): hotel_id, city_id, stars, amenities, partner_id, time zone; room_type_id, hotel_id, max_occupancy
 - **inventory** (Postgres, sharded by hotel_id): (hotel_id, room_type_id, night) PK, night in the hotel's local date; partner_avail, partner_as_of, unreflected, held, price, stop_sell. available = partner_avail − unreflected − held (never shown below 0)
-- **booking** (same shard): booking_id PK (prefixed with hotel_id, so confirm and GET route to the shard), user_id, hotel_id, room_type_id, checkin, checkout, rooms, total (locked at hold), status (held / paying / confirmed / failed / expired), expires_at, idempotency_key (unique per user), payment_status, partner_cancel (none / due / done)
+- **booking** (same shard): booking_id PK (prefixed with hotel_id, so confirm and GET route to the shard), user_id, guest_name, hotel_id, room_type_id, checkin, checkout, rooms, total (locked at hold), status (held / paying / confirmed / failed / expired), expires_at, idempotency_key (unique per user), payment_status, partner_cancel (none / due / done)
 - **booking_night** (same shard): (hotel_id, room_type_id, night, booking_id) PK, rooms, ack_ts, reflected; partial index on reflected = false AND ack_ts not null (ack_ts is set at confirm, so held, failed and expired bookings stay out)
 - **availability index** (in memory on every search node): per room type 365 cells {available, price, stop_sell}, plus hotel attributes per city
 

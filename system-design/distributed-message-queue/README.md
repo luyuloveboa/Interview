@@ -33,7 +33,7 @@ Out of scope: exactly-once transactions across partitions, cross-region replicat
 - Produce(topic, partition, record batch, acks, producer_id, epoch, base_seq) → base offset
 - InitProducer() → producer_id, epoch (DD4)
 - Fetch(topic, partition, offset, max_bytes) → record batches up to the high-watermark
-- JoinGroup / Heartbeat (group_id, member_id) → assigned partitions, generation · CommitOffset(group, generation, topic, partition, offset) · FetchOffset
+- JoinGroup (group_id, member_id, topics) / Heartbeat (group_id, member_id) → assigned partitions, generation · CommitOffset(group, generation, topic, partition, offset) · FetchOffset
 - Metadata(topics) → partition → leader broker (any broker answers)
 
 **Below the line**
@@ -51,8 +51,8 @@ Out of scope: exactly-once transactions across partitions, cross-region replicat
 
 **Used by the deep dives**
 
-- **committed offset** (DD3): (group, topic, partition) → offset, plus each group's generation and members, in a compacted internal topic
-- **producer state** (DD4): (producer_id, partition) → epoch, last 5 batches' (base_seq, base offset)
+- **committed offset** (DD3): (group, topic, partition) → offset, plus each group's generation and members (with their topics), in a compacted internal topic
+- **producer state** (DD4): (producer_id, partition) → epoch, last 5 batches' (base_seq, count, base offset)
 
 ## Part 2 · Design, step by step
 

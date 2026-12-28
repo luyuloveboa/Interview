@@ -33,16 +33,16 @@ Out of scope: media (uploaded to object storage, sent as a link), end-to-end enc
 **Core** (WebSocket frames, after wss://chat/ws with an auth token and device_id)
 
 - send {client_msg_id, conversation_id, body} → ack {client_msg_id, seq, ts}
-- server → client: message {conversation_id, seq, sender, body, ts}
+- server → client: message {conversation_id, seq, sender, body, ts} · receipt {conversation_id, user_id, delivered | read, up_to_seq}
 - delivered / read {conversation_id, up_to_seq}
-- sync {cursors: [{conversation_id, seq}]} → newer messages per conversation (paged)
+- sync {cursors: [{conversation_id, seq}]} → newer messages per conversation (paged) and the user's own read_seq
 
 **HTTPS**
 
-- POST /conversations {member_ids} · POST /conversations/{id}/members
+- POST /conversations {member_ids} · POST /conversations/{id}/members · DELETE /conversations/{id}/members/{user_id} (both bump member_version)
 - GET /conversations/{id}/messages?before_seq=&limit=50 (older history)
 - POST /devices {push_token, platform}
-- GET /conversations/{id}/receipts?seq= → {delivered, read} counts (groups > \~32, DD4)
+- GET /conversations/{id}/receipts → each member's delivered_seq and read_seq (chats ≤ \~32), or with ?seq= {delivered, read} counts (bigger groups, DD4)
 
 Auth: token → user_id, device_id
 
@@ -59,7 +59,7 @@ Auth: token → user_id, device_id
 
 - **route** (Redis, DD1): route:{user_id} → {device_id: gateway_id}, plus tok:{device_id} → push_token for every registered device (DD3); gw:{id} liveness key, TTL 10 s
 - **dedup row** (DD2): (conversation_id, client_msg_id) → seq, same partition, TTL 7 days
-- **head cache** (Redis, DD3): head:{conversation_id} → head_seq
+- **head cache** (Redis, DD3): head:{conversation_id} → head_seq; **member list cache** (Redis, DD4): members:{conversation_id}:{member_version} → user_ids
 
 ## Part 2 · Design, step by step
 
@@ -106,7 +106,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** 250M sockets ÷ \~200k per gateway (\~20 KB each ≈ 4 GB) ≈ 1,250 gateways, run \~2,000 for zone loss and deploys; \~6M route reads/s at peak, batched per message, on a \~100-shard Redis cluster
 
-**When things fail:** Chat service dies before the ack → the client resends and the fan-out runs again; a gateway dies → its \~200k devices reconnect with jittered backoff over \~30 s and sync; a Redis shard fails over → lost routes come back on the next heartbeat
+**When things fail:** Chat service dies before the ack → the client resends and the fan-out runs again; a gateway dies → its \~200k devices reconnect with jittered backoff over \~30 s and sync; a Redis shard fails over → each gateway re-registers its own sockets on that shard when it sees the failover
 
 **Trade-off:** I chose a Redis route table plus direct RPC because it's one batched lookup per message and needs no new system. Pub/sub (each gateway subscribes for its users) is better when many services push to users; I'd switch if presence and typing needed the same fan-out.
 
@@ -146,8 +146,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** sync by device cursors against heads cached in Redis; Chat service sends pushes through APNs / FCM
 
 - After each commit, before it reads routes for fan-out and before the ack, Chat service raises head:{conversation_id} in Redis (max-only, also on a dedup resend). No ack until the raise succeeds: a crash or a shard that doesn't answer means an error, and the client's resend raises it on the dedup path. A device that registered its route before the route read gets the message live; one that registers later syncs after the raise. The raise always writes back the max, even when it changes nothing (a resend), so it is replicated; each Redis shard runs two replicas, and the raise waits for one of them to confirm it (Redis WAIT 1, about 1 ms; WAIT covers only this connection's writes); a timeout counts as a failed raise. A missing head key falls back to conversation.head_seq in the store and is refilled with a max-only update
-- On connect the gateway registers the route first, then the device sends its cursors; Chat service reads the user's member rows by user_id (no cursor yet, e.g. a new device or a new group → start at head − 50; older history comes from GET …/messages?before_seq), MGETs the heads and, per conversation with head > cursor, returns seq > cursor oldest-first, 50 per page, plus a "more" flag
-- Every device in route:{user_id} gets each message, the sender's other devices too; read_seq goes to them, so badges clear everywhere
+- On connect the gateway registers the route first, then the device sends its cursors; Chat service reads the user's member rows by user_id (no cursor yet, e.g. a new device or a new group → start at head − 50; older history comes from GET …/messages?before_seq), MGETs the heads, returns every conversation's read_seq and, per conversation with head > cursor, returns seq > cursor oldest-first, 50 per page, plus a "more" flag
+- Every device in route:{user_id} gets each message, the sender's other devices too; read_seq goes to them, live or in the sync answer, so badges clear everywhere
 - Devices with no live socket (a tok field with no route field), or on a gateway that didn't answer in time → Chat service takes their push_token from the same route read and calls APNs / FCM with collapse id = conversation_id, badge = unread. A client treats any push as 'sync now'; for a gateway that timed out the push is silent and always sent, whatever the group size (DD4). Push is a hint: sync on open or reconnect guarantees delivery. POST /devices writes the token to both the device row and route:{user_id}; a missing route key is rebuilt from the device rows
 
 **Size:** \~10 reconnects per user per day ≈ 58k syncs/s avg, \~150k at peak × \~50 conversations ≈ 7.5M pipelined head reads/s (MGET on head:{conversation_id}) + \~1.5M head writes/s, each waiting \~1 ms for one of its shard's two replicas (three copies per shard; cheap, since heads are small keys); ≈ 9M head ops/s at an assumed \~100k ops/s per shard ≈ 90 more shards, so the Redis cluster grows from \~100 to \~200 shards; push tokens add an assumed \~1B registered devices × \~200 B ≈ 200 GB, \~1 GB per shard; \~30% of \~6M deliveries/s to offline devices ≈ 2M APNs / FCM calls/s at peak (the collapse id keeps one notification per conversation on the phone; it doesn't cut our call rate)
@@ -169,9 +169,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** member lists cached; fan-out batched per gateway; receipts are per-member cursors
 
 - Stored once, never copied per member. Member lists are cached keyed by member_version, which the head row read on every send (DD2) carries, so a removed member is never sent to
-- One MGET of members' routes, grouped by gateway → \~250 RPCs in parallel; offline members get a push from Chat service; groups > \~100 show notifications only for mentions and the first unread, but devices on a gateway that timed out always get a silent sync-now push (DD3)
+- One pipelined HGETALL of members' routes, grouped by gateway → \~250 RPCs in parallel; offline members get a push from Chat service; groups > \~100 show notifications only for mentions and the first unread, but devices on a gateway that timed out always get a silent sync-now push (DD3)
 - Receipts: "delivered / read up to N" raises delivered_seq / read_seq in the member row; the Chat service batches them per (group, member) for 2 s; one write covers every older message
-- Groups ≤ \~32 forward receipts live to the sender; bigger groups show read counts on demand (GET …/receipts?seq=), computed from the members' read_seq
+- Groups ≤ \~32 forward receipts live to the sender, and a sender's device that was offline asks GET …/receipts when it opens the chat; bigger groups show read counts on demand (GET …/receipts?seq=), computed from the members' read_seq
 
 **Size:** a busy 500-member group at 1 msg/s → \~250 socket sends/s, ≤ 500 ÷ 2 s ≈ 250 cursor writes/s on its partition; overall at most a delivered and a read cursor write per recipient per message, one when both land in the same 2 s (read implies delivered): \~6M deliveries/s ÷ \~1.25 devices ≈ 4.8M recipients/s, so ≤ \~10M small member-row writes/s at peak before the 2 s batch folds busy groups, several times DD2's 1.5M message writes/s, so the store is sized for receipts too
 
@@ -179,4 +179,4 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose one stored copy plus a route lookup per member because groups cap at 500 and most deliveries go to live sockets. Pub/sub per group (gateways subscribe for their members) is better for channels with tens of thousands of members; I'd switch if the cap rose past a few thousand.
 
-**In the interview:** "A group message is stored once, never copied per member. Member lists are cached by member_version from the head row, so a removed member is never sent to. Chat service does one MGET of members' routes, groups them by gateway and sends the RPCs in parallel. Receipts are per-member cursors batched for 2 seconds, so one write covers every older message. Groups up to 32 forward receipts live; bigger ones fetch read counts on demand, computed from the cursors. A gateway that doesn't answer within 100 ms gets its devices a silent sync-now push, even in big groups that notify only on mentions. A dead instance loses at most 2 seconds of receipts, which the next cumulative cursor covers. I chose one stored copy plus route lookups over pub/sub per group because groups cap at 500; I'd switch past a few thousand members. Here I'd do the math: a busy 500-member group at one message a second is about 250 socket sends and at most 250 cursor writes a second; fleet-wide receipts reach about 10M small writes a second, so they, not messages, size the store."
+**In the interview:** "A group message is stored once, never copied per member. Member lists are cached by member_version from the head row, so a removed member is never sent to. Chat service reads all members' routes in one pipeline, groups them by gateway and sends the RPCs in parallel. Receipts are per-member cursors batched for 2 seconds, so one write covers every older message. Groups up to 32 forward receipts live; bigger ones fetch read counts on demand, computed from the cursors. A gateway that doesn't answer within 100 ms gets its devices a silent sync-now push, even in big groups that notify only on mentions. A dead instance loses at most 2 seconds of receipts, which the next cumulative cursor covers. I chose one stored copy plus route lookups over pub/sub per group because groups cap at 500; I'd switch past a few thousand members. Here I'd do the math: a busy 500-member group at one message a second is about 250 socket sends and at most 250 cursor writes a second; fleet-wide receipts reach about 10M small writes a second, so they, not messages, size the store."

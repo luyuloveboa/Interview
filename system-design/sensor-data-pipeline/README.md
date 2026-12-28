@@ -31,17 +31,17 @@ Below the line: human labeling, blurring faces and plates, training itself, the 
 
 ### API
 
-- POST /logs {log_id, car_id, chunks: [idx, sha256, size], events} → {missing chunk idxs, upload URLs for the next \~1k}
+- POST /logs {log_id, car_id, chunks: [idx, sha256, size], time index, sensor config, events} → {missing chunk idxs, upload URLs for the next \~1k}
 - POST /logs/{log_id}/urls {idxs} → upload URLs for the next batch
-- PUT {upload URL} chunk bytes, with sha256 header · POST /logs/{log_id}/complete → verified, or still missing
+- PUT {upload URL} chunk bytes, with sha256 header · POST /logs/{log_id}/complete {bad_idxs?} → verified, verified with gaps, or still missing
 - POST /reprocess {label_version, filter} → backfill_id
 - POST /search {time range, polygon, tags, attributes, label_version?} → segments and scenarios, paged
-- POST /datasets/{name}/versions {query or segment list, label_version} → {version, state: pending | ready} · GET /datasets/{name}/versions/{v} → state, and the manifest uri and content hash once ready
+- POST /datasets/{name}/versions {query or segment list, label_version} → {version, state: pending | ready} · GET /datasets/{name}/versions/{v} → state, and the manifest uri and content hash once ready · DELETE /datasets/{name}/versions/{v} → retired
 
 ### Entities
 
 - **log** (relational DB): log_id, car_id, start/end time, manifest uri, received bitmap (one bit per chunk), state (uploading / verified / verified with gaps)
-- **segment** (relational DB, a row the control API inserts with the segment's first task): segment_id (log_id + start offset), time range, byte range in the log; the index stage's geo cells and 1 Hz GPS track go into DD3's columnar segment table, the search copy
+- **segment** (relational DB, a row the control API inserts with the segment's first task): segment_id (log_id + start offset), time range, byte range in the log, damaged flag; the index stage's geo cells and 1 Hz GPS track go into DD3's columnar segment table, the search copy
 - **task** (relational DB): (segment_id, stage, version) PK, priority, state (queued / leased / done / failed), attempt, lease_until, failures, output key
 - **label_version**: name → stage versions (e.g. perception v7 + mining v3), state (backfilling / current / retired)
 - **scenario** (columnar table): segment_id, time range, type, attributes, geo cell, label_version
@@ -133,7 +133,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Tables:** one row per segment (car, time range, geo cells, 1 Hz GPS track, weather, road type) and one per scenario (type, attributes such as speed and distance, time range), each tagged with label_version; files partitioned by day and sorted by geo cell, which a CPU-worker task commits from newly published files every few minutes, each file once (each table commit records the publish tasks it added, so a retry or a late-finishing task is neither doubled nor skipped)
 - **Search:** time prunes partitions, a polygon becomes its covering geo cells and then an exact check on the GPS track, tags and attributes are column filters; queries use each segment's newest promoted label version unless one is named.
-- **Dataset version:** saving records at once a dataset_version row with the query, the segment list and the label version; this row is the pin. Segments with no labels at that version get tasks; when each is done or failed, the control API writes the manifest (segments, raw chunk byte ranges, label file keys, and the failed segments it left out) and its content hash, and the version is ready. Versions are immutable. Training pins name and version, and checks the hash
+- **Dataset version:** saving records at once a dataset_version row with the query, the segment list and the label version; this row is the pin. Segments with no labels at that version get tasks; when each is done or failed, the control API writes the manifest (segments, raw chunk byte ranges, label file keys, and the failed segments it left out) and its content hash, and the version moves pending → ready (one retired meanwhile stays retired). Versions are immutable. Training pins name and version, and checks the hash
 - **Retention:** a nightly task on the CPU workers reads the segment lists of all live dataset versions and moves raw data older than 90 days to cold storage, skipping pinned segments. A version with cold clips restores them first; retiring a version releases its pins
 
 **Size:** scenarios \~10 per segment → 7.2M/day × \~500 B ≈ 3.6 GB/day; segments 720k/day × \~2 KB ≈ 1.4 GB/day; together \~5 GB/day ≈ 1.8 TB/year, small. A 30-day scenario search reads 216M rows but only the filtered columns, a few GB → seconds. Raw: 90 days hot = 180 PB; pinned past 90 days, e.g. 5M segments × 2.8 GB = 14 PB

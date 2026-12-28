@@ -4,7 +4,7 @@ CL -- "post" --> PS[Post service: create · read posts]
 CL -- "follow" --> FL[Follow service: follow · unfollow]
 FS -- "posts" --> PS
 FS -- "my list" --> FC[(Feed cache: Redis, ~200 posts per user)]
-FS -- "rebuild only · who I follow" --> FDB[(Follows DB: DynamoDB, follows + GSI · users)]
+FS -- "author names · who I follow (rebuild only)" --> FDB[(Follows DB: DynamoDB, follows + GSI · users)]
 PS <-- "read · write" --> PDB[(Posts DB: DynamoDB, by post · by author)]
 FL -- "write" --> FDB
 PDB -- "change stream" --> Q[Fan-out queue: Kafka · posts]

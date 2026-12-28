@@ -44,8 +44,8 @@ Below the line: negotiating with the counterparty, drafting contracts from scrat
 - **rule**: rule_id, playbook_version, instruction, keywords, standard wording, fallback wordings with variables (e.g. {months} ≤ 12)
 - **review**: review_id, firm_id, contract version, playbook_version, model and prompt version, state
 - **rule_task**: review_id, rule_id, firm_id, state (pending / leased / done / not_reviewed), lease_until, attempts; one row per rule in a review (DD1)
-- **finding**: review_id, rule_id, verdict, explanation, citations [(clause_id, start, end)]
-- **edit**: edit_id, finding_id, clause_id, start, end, old_text hash, new_text, source (fallback id or drafted), state (proposed / accepted / rejected / modified / stale), reason, confirmed_by (second lawyer, for a wrong-verdict reject)
+- **finding**: finding_id, review_id, rule_id, verdict, explanation, citations [(clause_id, start, end)]
+- **edit**: edit_id, finding_id, clause_id, op, start, end, old_text hash, new_text, source (fallback id or drafted), state (proposed / accepted / rejected / modified / stale), reason, confirmed_by (second lawyer, for a wrong-verdict reject)
 - **audit_event** (append-only table in the same DB): who or which model version did what, with input and output hashes
 
 ## Part 2 · Design, step by step
@@ -135,7 +135,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Golden set:** 300 contracts (public and synthetic, a firm's own only with consent, kept in its tenant), each labelled for the 50 rules: the gold clause ids, the verdict, and for violations a gold redline; 15k (contract, rule) labels, \~3k of them violations
 - **Per-stage metrics:** retrieval = recall of the gold clause in the candidates, target ≥ 99%; verdict = recall of "violated or missing" per rule, target ≥ 95%, with precision ≥ 80% so lawyers aren't flooded; citations = the cited clause is the gold one; redlines = mechanical checks, then a judge model with a rubric against the gold redline, itself checked against 200 lawyer-graded redlines (≥ 85% agreement)
-- **Gate:** candidate and production configs run on the same items, so each rule compares paired results; block if overall violation recall drops more than 1 point or any rule's recall drops more than 10 points
+- **Gate:** the candidate runs on the golden set and is compared item by item with production's saved run (items added since are first run on production), so each rule compares paired results; block if overall violation recall drops more than 1 point or any rule's recall drops more than 10 points
 - **Production signals:** accept, modify and reject rates per rule, with a reason on each reject. A reject for a wrong verdict waits on its edit row for a second lawyer and, once confirmed, becomes a golden item if the firm opted in; it stays in that firm's tenant and gates only that firm's playbook, so the set grows where the system is weak
 
 **Size:** a full regression run is 300 contracts × $0.97 ≈ $290 plus \~3k judge calls × 3k tokens = 9M tokens ≈ $27, so \~$320; 15k rule calls at 200 in flight × 12 s ≈ 15 min. Per rule there are \~60 violations, so a recall of 90% is known only to about ±8 points; the overall rate (3k violations) is known to about ±1 point. Labelling: \~900 lawyer-hours once
@@ -144,7 +144,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose a lawyer-labelled golden set with per-stage metrics over production acceptance rates because acceptance can't measure recall: a missed violation never gets rejected, and busy lawyers accept plausible edits. Production rates find weak rules on real contracts, so I use them to grow the set.
 
-**In the interview:** "I measure each stage on a lawyer-labelled golden set of 300 contracts. Retrieval is recall of the gold clause, target 99%. Verdicts are recall first, target 95%, with precision at least 80%. Redlines get mechanical checks, then a judge that must agree with 200 lawyer grades 85% of the time. For every change an eval runner runs candidate and production on the same items, and after a judge change the old judge gates until the new one passes. A wrong-verdict reject in production needs a second lawyer, and once confirmed it becomes a golden item for firms that opted in, kept in their tenant. I chose the golden set over production acceptance rates because a missed violation never gets rejected. Here I'd do the math: a run costs about $320 and 15 minutes; 3k violations give about plus or minus 1 point overall, but 60 per rule only about 8, so I block on a 1 point overall drop or a 10 point drop on any rule."
+**In the interview:** "I measure each stage on a lawyer-labelled golden set of 300 contracts. Retrieval is recall of the gold clause, target 99%. Verdicts are recall first, target 95%, with precision at least 80%. Redlines get mechanical checks, then a judge that must agree with 200 lawyer grades 85% of the time. For every change an eval runner runs the candidate on the golden set against production's saved run, and after a judge change the old judge gates until the new one passes. A wrong-verdict reject in production needs a second lawyer, and once confirmed it becomes a golden item for firms that opted in, kept in their tenant. I chose the golden set over production acceptance rates because a missed violation never gets rejected. Here I'd do the math: a run costs about $320 and 15 minutes; 3k violations give about plus or minus 1 point overall, but 60 per rule only about 8, so I block on a 1 point overall drop or a 10 point drop on any rule."
 
 **If there's time:**
 

@@ -177,7 +177,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** 10M new items/day ≈ 116/s average; item tower on CPU in Flink is trivial. Exploration: 100B impressions × 5% = 5B/day vs 10M new items × 250 impressions = 2.5B, 2× slack for waste. Fresh segment: up to 20M items × (128 B + 128 B links) ≈ 5 GB per version per node
 
-**When things fail:** Flink embedding lags → new items wait, and exploration slots fill from items a little older; a node restarts → it rebuilds the fresh segment by replaying the topic since the last daily build. A monitor tracks the share of new items reaching 250 impressions within 24 h
+**When things fail:** Flink embedding lags → new items wait, and exploration slots fill from items a little older; a node restarts → it reloads the vectors the last daily build seeded and replays the topic from that build's start. A monitor tracks the share of new items reaching 250 impressions within 24 h
 
 **Trade-off:** I chose content-based vectors plus a fixed exploration budget because it is simple, fair to every upload and bounded at 5% of slots. A per-item bandit (Thompson sampling on engagement) spends impressions better when uploads far outnumber slots; I'd switch if most new items never reached 250 impressions.
 

@@ -50,10 +50,10 @@ Auth: SSO for researchers and employees; vendor labelers via their own IdP, scop
 **Core**
 
 - **campaign**: campaign_id, prompt_set@version, models, task_type, rubric@version, requirements, overlap_rate, status
-- **task**: task_id, campaign_id, item_id (prompt hash), response ids, labels_needed, open_slots, language, skill, priority, severity, sensitive category (DD4), gold flag + expert_answer (DD2; gold tasks are their own pool, no open_slots)
+- **task**: task_id, campaign_id + item_id (prompt hash; unique together), response ids, labels_needed, open_slots, language, skill, priority, severity, sensitive category (DD4), gold flag + expert_answer (DD2; gold tasks are their own pool, no open_slots)
 - **response** (DD3): response_id, prompt_id, model checkpoint hash, sampling settings + seed, system prompt version, text
 - **label** (append-only): label_id, task_id, labeler_id, values, display order (the shuffled order this labeler saw), rubric version, time_spent, created_at, excluded_at (nullable; the one field set later, by DD2)
-- **labeler**: labeler_id, languages, skills, clearance + opted-in categories, vendor, region, trust score and paused flag per skill
+- **labeler**: labeler_id, languages, skills, clearance + opted-in categories, vendor, region, trust score and status (probation / active / paused) per skill
 
 **Used by the deep dives**
 
@@ -71,7 +71,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 #### Step 0: works, but has problems
 
-**Core 1 + 2 · generate:** one Labeling service serves researchers and labelers; when a campaign is created, its background generate job samples each prompt from the chosen models (Model endpoints) and inserts one task per prompt into the Labeling DB (Postgres)
+**Core 1 + 2 · generate:** one Labeling service serves researchers and labelers; when a campaign is created, its background generate job samples each prompt from the chosen models (Model endpoints) and inserts one task per prompt into the Labeling DB (Postgres), unique on (campaign_id, item_id); a cron restarts the job of a campaign still generating if its lock is free (the running job holds a Postgres advisory lock), and it skips prompts that already have a task
 
 **Core 2 + 3 · label:** the Labeling service hands a labeler the oldest unlabeled task and stores the submitted label
 
@@ -126,7 +126,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Gold: \~5% of claims return a gold item (expert answer) of the same skill and language, like any task; probation labelers get \~20% gold and only overlap tasks. Gold is its own pool (≥ \~1k per skill + language, topped up by experts), no slots; each labeler sees one once; DD4 filters apply. The claim transaction rolls the dice first; on a gold roll it runs the same query on gold tasks without the open_slots filter, inserts the assignment (its unique key gives the once per labeler) and decrements nothing; if no unseen gold is left, it falls back to a normal task
 - Agreement: on overlap tasks each label is compared with the other two; per campaign we report Krippendorff's alpha, and items where labelers split are sent to expert review as ambiguous, not counted as errors
 - Trust score (cron every \~10 min): a Beta estimate of gold accuracy, recent weeks weighted more, blended with agreement with peers. Flags: median time far below others, or always choosing the same position (responses are shown in random order); skips never count toward trust or flags
-- Below a threshold, or flagged → paused for that skill; their last 2 weeks of labels in it (as long as gold needs to confirm, see Size) are marked excluded (never deleted); the same transaction adds 1 to each such task's open_slots, so it is claimable again until labels_needed valid labels exist
+- Probation ends (status = active) after \~20 gold answers with the score above a threshold; below it, or flagged → paused for that skill; their last 2 weeks of labels in it (as long as gold needs to confirm, see Size) are marked excluded (never deleted); the same transaction adds 1 to each such task's open_slots, so it is claimable again until labels_needed valid labels exist
 
 **Size:** \~200 labels/labeler/week → \~10 gold/week, so gold confirms within \~1–2 weeks; speed and position flags catch spammers within a day (\~40 labels); \~50k gold labels/week
 

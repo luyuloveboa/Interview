@@ -47,7 +47,7 @@ Auth: user session; uploads need a logged-in user; private videos need a signed 
 
 **Core**
 
-- **video**: video_id PK, uploader_id, title, description, visibility (public / unlisted / private), status (uploading / processing / ready / failed), upload_id, raw_key, manifest_key, thumbnail_key
+- **video**: video_id PK, uploader_id, title, description, visibility (public / unlisted / private), status (uploading / processing / ready / failed), status_at, upload_id, raw_key, manifest_key, thumbnail_key
 - **raw file**: the original upload in S3 (multipart, one object per video)
 
 **Used by the deep dives**
@@ -96,13 +96,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - The client cuts the file into 64 MB parts (≤ 10,000 parts ≈ 640 GB) and gets presigned URLs in batches. Parts go straight to S3 with their checksums, several in parallel
 - Resume: upload-status lists the parts S3 already has (ListParts); the client sends only the missing ones, and a part sent twice just overwrites itself
 - Complete: the idempotency comes from our row, not from S3. If the row is ready, return it. Else call CompleteMultipartUpload (joins the parts without copying; NoSuchUpload with the raw object already in S3 means an earlier call finished it), move the row uploading → processing (conditional) and start processing (DD2); a row already processing just starts it again, which the workflow id = video_id makes a no-op. So the client simply retries complete until it gets an answer
-- Cleanup: an S3 lifecycle rule aborts multipart uploads left incomplete after 7 days; a sweeper marks videos still uploading after 7 days as failed
+- Cleanup: an S3 lifecycle rule aborts multipart uploads left incomplete after 7 days; a sweeper marks videos still uploading after 7 days as failed, and starts the workflow again for rows in processing for over 1 h (a no-op if it is running), in case the first start was lost and the client never came back
 
 **When things fail:** the Video service is down → uploaded parts stay in S3, and the client resumes from upload-status when it is back
 
 **Trade-off:** I chose presigned multipart uploads to S3 because S3 takes the bandwidth, durability and retries, and resume is just ListParts. Our own chunk-upload service (as in Dropbox) also works and is better when we need dedup, delta sync or scanning bytes in flight; I'd switch if content had to be inspected before it lands.
 
-**In the interview:** "Instead of one long request through our servers, the client uploads straight to S3 with a multipart upload. The client cuts the file into 64 MB parts and sends them in parallel, each signed with its checksum. To resume, upload-status lists the parts S3 already has and the client sends only the missing ones; a part sent twice just overwrites itself. Complete is made idempotent by our row, not S3, so the client retries until it answers. If the Video service is down, the client resumes later; a lifecycle rule aborts uploads left after 7 days and a sweeper marks them failed. I chose presigned S3 over our own chunk service because S3 takes bandwidth, durability and retries; I'd switch if bytes had to be inspected before they land. Here I'd do the math: 10,000 parts of 64 MB is about 640 GB, above the 256 GB limit, and keeping 1 PB a day off our servers is the point."
+**In the interview:** "Instead of one long request through our servers, the client uploads straight to S3 with a multipart upload. The client cuts the file into 64 MB parts and sends them in parallel, each signed with its checksum. To resume, upload-status lists the parts S3 already has and the client sends only the missing ones; a part sent twice just overwrites itself. Complete is made idempotent by our row, not S3, so the client retries until it answers. If the Video service is down, the client resumes later; a lifecycle rule aborts uploads left after 7 days, and a sweeper marks them failed and restarts any video stuck in processing. I chose presigned S3 over our own chunk service because S3 takes bandwidth, durability and retries; I'd switch if bytes had to be inspected before they land. Here I'd do the math: 10,000 parts of 64 MB is about 640 GB, above the 256 GB limit, and keeping 1 PB a day off our servers is the point."
 
 ### Step 2 · DD2 Fast transcoding into many renditions
 

@@ -34,7 +34,7 @@ Below the line: a human-rating UI, red-teaming campaigns, online A/B tests with 
 - POST /suites {name, dataset, template, sampling {temperature, max_tokens, n samples per prompt}, grader {type, version, config}} → suite_id@version
 - POST /runs {model (checkpoint hash or endpoint), suites: [id@version], seed, release?} → run_id; GET /runs/{id} → progress, per-suite score ± CI, cost
 - GET /runs/{id}/samples?suite=…&grade=fail → each sample's prompt, output, grade, grader explanation
-- POST /compare {run, baseline} → compare_id (async: may launch pairwise judge items); GET /compare/{id} → per-suite paired difference ± CI, flagged regressions
+- POST /compare {run, baseline} → compare_id (async: may launch pairwise judge items); GET /compare/{id} → progress, per-suite paired difference ± CI, flagged regressions
 - POST /gates/{release}/evaluate {run_id} → pass / fail with reasons
 
 **Below the line**
@@ -48,12 +48,13 @@ Auth: SSO for researchers; training jobs use service credentials
 **Core**
 
 - **suite**: suite_id, version, dataset (content hash), template version, sampling settings, grader (exact / regex, code tests in a sandbox, or a judge model pinned to a version; image digest + config)
-- **run**: run_id, model (checkpoint hash or endpoint version), suites@versions, seed, release (only for a release run), created_at, status (expanding / running / done / failed), manifest (all of the above, frozen)
+- **run**: run_id, model (checkpoint hash or endpoint version), suites@versions, seed, release (only for a release run), created_at, status (expanding / running / done), manifest (all of the above, frozen)
 - **sample result** (Postgres row): (run_day, run_id, suite, sample_id, i) PK, run_day = the day the run was created → output ref, grade, grader explanation, tokens
 
 **Used by the deep dives**
 
-- **work item** (DD1, DD3): one (run, suite, sample, i), type generate or grade
+- **work item** (DD1, DD3): one (run, suite, sample, i), type generate or grade; a pairwise grade item also carries its compare_id
+- **compare** (DD3, DD4): compare_id → run, baseline, one pairwise verdict per (suite, sample_id, i)
 - **generation cache** (DD1, a Postgres table partitioned by day): hash(model@version, prompt, sampling, seed, i) → the output's S3 content-hash path; a lookup checks the index of each of the \~30 live days
 - **gate** (DD4): release → required suites, allowed regression and absolute floor per suite, baseline run
 
@@ -95,7 +96,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Expansion: run × suites × samples × n (sample index i, n ≥ k for pass@k) → \~500k items for a release suite; each is keyed (run, suite, sample, i), so a retry overwrites its own row: idempotent
 - Workers render the prompt, call the inference fleet in large batches (reserved replicas for release runs) and write the output to S3 by content hash, pointed to by its row
 - Cache: outputs keyed by hash(model@version, prompt, sampling, seed, i); re-runs, re-grades and shared prompts reuse them; unpinned endpoints and the canary suite (DD2) bypass it; its entries are partitioned by day and dropped after 30 days, like results
-- Results: rows go to Postgres (partitioned by the run's creation day, so \~30 live partitions, not one per run) as items finish; progress is a count query, a crashed run resumes from items with no row; a nightly job exports Parquet to S3, and a day's partition is dropped after 30 days; when a gate pins a run as a baseline, its rows are copied to a small baseline table (older samples are read from the Parquet). Who resumes: a worker extends its lease while a call runs (up to a call timeout), so SQS redelivers only items whose worker died or hung, and a worker that gets one a 4th time (SQS receive count) marks it infra_error, so a run always finishes. A sweep in the Eval API restarts only runs whose expansion never completed (status expanding for over 10 min) and enqueues the keys with no row; a run waiting behind a busy fleet is left alone
+- Results: rows go to Postgres (partitioned by the run's creation day, so \~30 live partitions, not one per run) as items finish; progress is a count query, the sweep marks a run done once every item has a grade or infra_error, a crashed run resumes from items with no row; a nightly job exports Parquet to S3, and a day's partition is dropped after 30 days; when a gate pins a run as a baseline, its rows are copied to a small baseline table (older samples are read from the Parquet). Who resumes: a worker extends its lease while a call runs (up to a call timeout), so SQS redelivers only items whose worker died or hung, and a worker that gets one a 4th time (SQS receive count) marks it infra_error, so a run always finishes. A sweep in the Eval API restarts only runs whose expansion never completed (status expanding for over 10 min) and enqueues the keys with no row; a run waiting behind a busy fleet is left alone
 - Size: release suite ≈ 500k × \~1k tokens = 500M; in < 2 h ≈ 70k tokens/s ≈ \~10 replicas (8-GPU 70B); daily \~50M generations ≈ \~80 replicas; \~1 KB row ≈ 50 GB/day, so 30 days ≈ 1.5 TB in Postgres (cache entries, \~200 B each, add \~0.3 TB); outputs \~4 KB ≈ 200 GB/day in S3
 
 **Trade-off:** I chose the Eval API plus a queue and Postgres rows because it is one service, retries are idempotent upserts and progress is a count. A workflow engine (Temporal, Airflow) also works and is better for multi-stage pipelines with dependencies or approvals; I'd switch if runs grew such chains.

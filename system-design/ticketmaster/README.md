@@ -43,7 +43,7 @@ Out of scope: resale and transfers, refunds, dynamic pricing, recommendations, v
 
 - POST /queue/{event_id} → signed queue ticket · GET /queue/{event_id}/status → opened, admitted_upto (CDN-cached) · GET /queue/{event_id}/rank → my rank (once after opening) · POST /queue/{event_id}/admit → admission token (rank ≤ admitted_upto)
 
-Auth: user session; hold and confirm need a logged-in user (and, for hot events, an admission token)
+Auth: user session; hold and confirm need a logged-in user; for hot events the hold also needs an admission token (DD4)
 
 ### Entities
 
@@ -52,7 +52,7 @@ Auth: user session; hold and confirm need a logged-in user (and, for hot events,
 - **event**: event_id PK, venue_id FK, performer_ids, name, category, start_time, on_sale_at, price_tiers, status, updated_at
 - **venue**: venue_id PK, name, city, geo, seat map (sections, rows, seats)
 - **ticket**: (event_id, seat_id) PK, section, price_tier, status (available / held / sold), booking_id, hold_expires_at
-- **booking**: booking_id PK, event_id, user_id FK, seat_ids, total, status (held / paying / confirmed / failed / expired), expires_at, idempotency_key (UNIQUE per user_id), payment_token (saved at confirm, so the reconciler can resend the charge), payment_id, admitted (true if held with an admission token, DD4)
+- **booking**: booking_id PK, event_id, user_id FK, seat_ids, total, status (held / paying / confirmed / failed / expired), expires_at, idempotency_key (UNIQUE per user_id), payment_token and paying_at (saved at confirm, so the reconciler can find a stuck booking and resend the charge), payment_id, admitted (true if held with an admission token, DD4)
 
 **Used by the deep dives**
 

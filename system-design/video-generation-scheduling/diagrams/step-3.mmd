@@ -7,6 +7,7 @@ SCH[Denoise scheduler: preempt, requeue, fence by attempt] -- "poll ready jobs, 
 SCH -- "place on one node" --> DN[Denoise pool: checkpoint every 10 steps]
 DN -. "heartbeat, 15 s = lost" .-> SCH
 DN -- "latents + step + RNG state" --> S3
+DN -- "advance state, checkpoint uri, check cancel" --> PG
 DEC[Decode + check + MP4 encode: one worker] -- "SKIP LOCKED claim, advance" --> PG
 DEC -- "MP4" --> S3
 classDef new stroke:#f60,stroke-width:3px

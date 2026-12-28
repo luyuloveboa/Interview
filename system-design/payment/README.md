@@ -41,7 +41,7 @@ Keys: the merchant's server uses the secret key (sk_: full access, never in the 
 - **payment_intent**: intent_id PK, merchant_id FK, amount, currency, status, client_secret_hash (confirm checks the browser's client_secret against it), attempt_id, version, created_at
 - **payment_attempt**: attempt_id PK (= PSP idempotency key and merchant reference), intent_id FK, pm_id FK, psp, psp_ref, status, version
 - **idempotency_record**: (merchant_id, key) PK, request_hash, state, attempt_id, response (+ lease_id, see DD1)
-- **payment_method** (vault): pm_id PK, merchant_id FK, intent_id FK, encrypted PAN
+- **payment_method** (vault): pm_id PK, merchant_id FK, intent_id FK, single-use token + expires_at, encrypted PAN
 - **webhook_endpoint**: endpoint_id PK, merchant_id FK, url, signing_secret (encrypted); the merchant registers it in the dashboard (endpoint API below the line)
 
 Ledger entries (DD1) and webhook_delivery rows (DD3) are internal and live in those deep dives.
@@ -127,13 +127,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, pink
 
 **Why:** PCI scope shrinks to the zone; the zone gets its own AWS account + mTLS; the PCI service can only call PSP domains
 
-**Size:** every confirm passes the PCI service once → up to \~1.5k/s at peak; tokens live 15 min, so at most 1.5k × 900 s ≈ 1.35M live tokens
+**Size:** each payment calls the PCI service 3 times (tokenize, token → pm_id, forward to the PSP) → up to \~4.5k/s at peak; tokens live 15 min, so at most 1.5k × 900 s ≈ 1.35M live tokens
 
 **When things fail:** the vault and the PCI service run in multiple AZs and health checks remove bad nodes; an attempt not yet sent to the PSP is safe to retry
 
 **Trade-off:** I chose our own vault and PCI service over the PSP's hosted card fields, because the card stays under our pm_id instead of being locked to one PSP. Hosted fields are better if we will only ever use one PSP and want the smallest PCI scope; then I'd drop the vault and PCI service. One PCI service does both tokenizing and forwarding; a separate egress proxy is better when the zone is big enough to split duties.
 
-**In the interview:** "I keep card data in an isolated PCI zone. The card form is an iframe on the zone's domain that encrypts the card with the zone's public key, so nothing in between can read it. A PCI service checks the pk_ key and returns a single-use token for that merchant, valid 15 minutes. At confirm, Payment swaps it for a payment_method bound to the intent, idempotent, so a retried confirm gets the same pm_id. Our services only pass tokens; the same service swaps in the card for the PSP. I chose our own vault over the PSP's hosted card fields so the card isn't locked to one PSP; if we only ever use one PSP, hosted fields give a smaller PCI scope. The CVC is deleted once authorization is known, or after 15 minutes at most. Here I'd do the math: every confirm passes the PCI service once, so the zone carries up to 1.5k a second at peak, and 15-minute tokens mean at most about 1.35M live."
+**In the interview:** "I keep card data in an isolated PCI zone. The card form is an iframe on the zone's domain that encrypts the card with the zone's public key, so nothing in between can read it. A PCI service checks the pk_ key and returns a single-use token for that merchant, valid 15 minutes. At confirm, Payment swaps it for a payment_method bound to the intent, idempotent, so a retried confirm gets the same pm_id. Our services only pass tokens; the same service swaps in the card for the PSP. I chose our own vault over the PSP's hosted card fields so the card isn't locked to one PSP; if we only ever use one PSP, hosted fields give a smaller PCI scope. The CVC is deleted once authorization is known, or after 15 minutes at most. Here I'd do the math: each payment calls the PCI service three times, to tokenize, swap and forward, so the zone carries up to 4.5k a second at peak, and 15-minute tokens mean at most about 1.35M live."
 
 ### Step 3 · DD3 PSP timeouts and async results: add Payment worker
 

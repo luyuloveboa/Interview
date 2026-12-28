@@ -6,6 +6,7 @@ AS -- "read cached price · set if newer · SPUBLISH" --> R[(Redis: price cache 
 LG -- "subscribe · snapshot" --> R
 AS -- "ended, key = auction_id" --> NS[Notification service: email · push]
 AS -- "checkout, key = auction_id" --> ORD[Orders: checkout · payment]
+LG -- "snapshot on a cache miss" --> AS
 classDef new stroke:#f60,stroke-width:3px
 class AS,DB,ORD new
 classDef ext fill:#fff,stroke:#8c8c8c

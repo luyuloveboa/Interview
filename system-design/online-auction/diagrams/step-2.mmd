@@ -4,6 +4,7 @@ U -- "SSE stream per auction page" --> LG[Live gateway: SSE streams, one subscri
 AS -- "UPDATE … WHERE amount ≥ min_next + bid row" --> DB[(Auction DB: Postgres, high bid on auction row · bids)]
 AS -- "set if newer version · SPUBLISH" --> R[(Redis: price cache · channel per auction)]
 LG -- "subscribe · snapshot" --> R
+LG -- "snapshot on a cache miss" --> AS
 AS -- "winner · seller" --> NS[Notification service: email · push]
 classDef new stroke:#f60,stroke-width:3px
 class AS,LG,R new

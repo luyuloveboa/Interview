@@ -34,7 +34,7 @@ Below the line: billing, firmware updates, forecasting which devices to use, dev
 **Device (MQTT over TLS, one client certificate per device)**
 
 - publish devices/{id}/telemetry {ts, metrics}
-- publish devices/{id}/reported {state, version}
+- publish devices/{id}/reported {state, versions applied}
 - subscribe devices/{id}/desired → {settings + version, override + version}
 
 **Users and operators**
@@ -51,7 +51,7 @@ Below the line: billing, firmware updates, forecasting which devices to use, dev
 **Core**
 
 - **device** (Cassandra): device_id PK, home_id, type, region and feeder (the grid segment it sits on), opted in to grid events
-- **shadow** (Cassandra, key device_id): desired settings {homeowner settings, version, updated_at, opted_out_event_id}, desired override {event_id, override_version, action, expires_at} (duration is computed on send), reported {state, versions applied, at}, sync (pending / applied / not applying) (connected and last_seen come from Redis: the connection registry and latest value)
+- **shadow** (Cassandra, key device_id): desired settings {homeowner settings, version, updated_at, opted_out_event_id}, desired override {event_id, override_version, action, expires_at} (duration is computed on send), reported {state, versions applied, at}, sync (pending / not applying; applied is worked out on read, DD2) (connected and last_seen come from Redis: the connection registry and latest value)
 - **grid_event** (Cassandra, inserted IF NOT EXISTS, so a retry can't reset it): event_id PK, region, target_kw, start, end, state, measured_kw (the planner's latest measured cut); sent and applied counts sit in a counter table keyed event_id (Cassandra counters need their own table)
 - **event_device** (Cassandra, key (event_id, batch)): the chosen device ids of that batch, each with its frozen pre-event 15-min average; the planner updates it on add / release
 
@@ -122,9 +122,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** each device has one desired state with a version and one reported state; we push the whole desired state, never a list of commands; a reconciler loop in the API servers resends until they match; shadows go into Cassandra next to DD1's rollups, and device rows move there from Postgres, so there is one database
 
 - **Shadow:** desired has two parts with their own versions: the homeowner's settings, and an optional grid override (DD3) that only the planner writes; reported = what the device says it is doing, with the versions it applied
-- **Write path:** the API adds the device to the pending set (harmless if the write loses), writes the settings part with version + 1 and sync = pending as a conditional write on the old version, so two homeowner apps can't both win, then looks up the device's broker in the connection registry and publishes the whole desired state on devices/{id}/desired
+- **Write path:** the API adds the device and its new version to the pending set (harmless if the write loses), writes the settings part with version + 1 and sync = pending as a conditional write on the old version, so two homeowner apps can't both win, then looks up the device's broker in the connection registry and publishes the whole desired state on devices/{id}/desired
 - **Device:** applies each part only if its version is higher than the last one it applied, so duplicates and reordering are harmless, and always enforces its own safety limits (battery never below 20%, thermostat only within the comfort band). It runs the override while active and opted in, else the homeowner's settings. A homeowner change during an event sets opted_out_event_id in the same versioned write, so the device ignores that event's override even after a reboot. On reconnect it fetches its current desired state: no backlog to replay
-- **Reconciler (a loop in the API servers):** the pending set is a Redis sorted set by send time; the API servers consume reported messages from Kafka, update the shadow, and once a device's versions have caught up they set sync = applied and remove it from the set. Every 30 s one leader instance (a Redis lease) resends to connected devices pending more than 30 s whose shadow still differs; after 3 tries it marks the device "not applying". No full scan of 10M rows
+- **Reconciler (a loop in the API servers):** the pending set is a Redis sorted set of (device, part, version) by send time; the API servers consume reported messages from Kafka, update the shadow and remove the device's entries up to the versions it reported, so a newer command stays and is resent; once both parts have caught up GET shows applied: it compares the versions, so nothing more is written. Every 30 s one leader instance (a Redis lease) resends to connected devices pending more than 30 s whose shadow still differs; after 3 tries it marks the device "not applying". No full scan of 10M rows
 
 **Size:** a few thousand homeowner changes per second, trivial. Connection registry: 10M entries in Redis. A command round trip: API → broker → device → broker ≈ 200 to 500 ms on a good link
 

@@ -47,12 +47,12 @@ Auth: API key → tenant_id; every collection belongs to one tenant
 
 - **tenant** (Metadata DB, Postgres): tenant_id PK, api_key hash, quotas (queries/s, writes/s, vectors)
 - **collection** (Metadata DB): collection_id PK, tenant_id, dims, metric, indexed metadata fields, nprobe, rerank_depth, recall_checked_at (DD1)
-- **vector** (inside segments): (collection_id, id) key, id unique per collection, values (768–1536 floats), metadata (indexed fields as columns), seq (log offset)
+- **vector** (inside segments): (collection_id, id) key, id unique per collection, values (768–1536 floats), metadata (indexed fields as columns), seq (log epoch, offset; a move to a new log raises the epoch, DD4)
 
 **Used by the deep dives**
 
-- **shard** (DD2, Metadata DB): shard_id → Kafka partition, replica nodes, seal leader (lease); collection → shard(s); during a move (DD4) also new_shards, writes_paused
-- **segment** (DD3, S3): IVF centroids, PQ codebook and codes, full vectors, metadata columns + bitmaps, sorted (collection_id, id) → row map; one (dims, metric) per segment; per-shard **manifest**: live segments, delete bitmaps, log offset
+- **shard** (DD2, Metadata DB): shard_id → Kafka partition + log epoch, replica nodes, seal leader (lease); collection → shard(s); during a move (DD4) also new_shards, writes_paused
+- **segment** (DD3, S3): IVF centroids, PQ codebook and codes, full vectors, metadata columns + bitmaps, sorted (collection_id, id) → row map; one (dims, metric) per segment; per-shard **manifest**: live segments, delete bitmaps, log position (epoch, offset)
 
 ## Part 2 · Design, step by step
 
@@ -168,7 +168,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Each segment keeps an inverted index on indexed fields (value → roaring bitmap of rows); a range is the OR of the bitmaps of the values in it, with high-cardinality numbers bucketed (e.g. by day) and the edge buckets checked per row; a filter becomes one bitmap, ANDed with the delete bitmap
 - Pre-filter in the scan: IVF skips codes whose bit is 0 and probes more lists until it has \~200 candidates
 - Very selective (< \~1%) → skip IVF, scan the matching PQ codes, then re-rank; in the mutable HNSW, brute-force the matching rows (< \~1.5k at < 1%): k results whenever k exist
-- Shared shards: the Router checks that the collection belongs to the API key's tenant (else 404), then adds collection_id = X to every shard request; past \~5M vectors a collection gets its own segments; past 50M it moves to its own shards. The old shard's lease holder (DD3) runs the move; if it dies, the next holder continues from the shard map. The new replicas load its rows from the shared segments and tail the old partition (its writes only) until caught up. Then the shard map marks its writes paused (Routers answer 503, retry). After one cache TTL plus the write timeout (\~6 s) every Router has seen that and no append is in flight, so once the new shards reach the old partition's last offset, the map flips to them. Another TTL later a filter tombstone removes it from the old shard
+- Shared shards: the Router checks that the collection belongs to the API key's tenant (else 404), then adds collection_id = X to every shard request; past \~5M vectors a collection gets its own segments; past 50M it moves to its own shards. The old shard's lease holder (DD3) runs the move; if it dies, the next holder continues from the shard map. The new replicas load its rows from the shared segments and tail the old partition (its writes only) until caught up. Then the shard map marks its writes paused (Routers answer 503, retry). After one cache TTL plus the write timeout (\~6 s) every Router has seen that and no append is in flight, so once the new shards reach the old partition's last offset and have sealed everything up to it, the map flips to them. Their own log has a higher epoch, so every row and tombstone from the old log counts as older than any new write, and after the flip a replica whose manifest still has the old epoch replays the new log from its start. Another TTL later a filter tombstone removes it from the old shard
 - Delete by filter: the Router logs one tombstone (filter AND collection_id = X) per shard; replicas delete matching rows with seq < its offset (bitmaps + mutable rows); re-applied on manifest swap like id tombstones
 - Per-tenant query and write quotas in the Router (429 when exceeded); the largest tenants get dedicated nodes
 

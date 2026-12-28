@@ -53,7 +53,7 @@ Auth: user session for HTTP; the WebSocket uses the short-lived doc_token (never
 
 - **document**: doc_id PK, owner_id FK, title, created_at, home_region
 - **doc_acl**: (doc_id, user_id) PK, role (owner / editor / viewer)
-- **operation** (op log): (doc_id, rev) PK (a hot doc's item holds a short rev range from rev); author_id, client_id, client_seq, ops, created_at (a new owner's takeover record is a row with its epoch and no ops)
+- **operation** (op log): (doc_id, rev) PK (a hot doc's item holds a short rev range from rev, with these fields per rev); author_id, client_id, client_seq, ops, created_at (a new owner's takeover record is a row with its epoch and no ops)
 - **snapshot**: (doc_id, rev) PK → S3 key of the full document at that rev (written by the doc's owner), with the client_id → last seq map; the newest row is the one a doc opens from
 
 **Used by the deep dives**

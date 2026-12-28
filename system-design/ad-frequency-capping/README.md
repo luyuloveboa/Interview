@@ -36,9 +36,9 @@ Below the line: targeting, auction and pacing, budgets, billing and reporting (s
 
 ### Entities
 
-- **Ad order** (SQL DB): advertiser (category_id) → campaign → line item (targeting, flight dates) → creative (video, duration)
-- **cap_rule** (SQL DB): rule_id, level (line_item / campaign / advertiser / category), entity_id, max, window (calendar day, or rolling N days)
-- **Impression event:** impression_id, viewer_id, line_item_id, campaign_id, advertiser_id, category_id, local_day
+- **Ad order** (SQL DB): advertiser (category_id) → campaign → line item (targeting, flight dates, status) → creative (video, duration)
+- **cap_rule** (SQL DB): rule_id, level (line_item / campaign / advertiser / category), entity_id, max, window (calendar day, or rolling N days), removed (a flag, not a delete), updated_at (on ad order rows too; the snapshot builder selects by it, with a 1 min overlap for late commits)
+- **Impression event:** impression_id (64-bit, time in the high bits, so the 24 h and 48 h limits can be read from it), viewer_id, line_item_id, campaign_id, advertiser_id, category_id, local_day
 - **Viewer record** (counter store): viewer_id → for each key (level, entity_id), counts per local day for the last 30 days; the impression_ids of the last 48 h (dedup); version (compare-and-set)
 
 ## Part 2 · Design, step by step

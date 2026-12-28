@@ -42,7 +42,7 @@ Below the line: editing and filters, albums, comments and likes, video, search, 
 - **blob_ref** (same shard as its blob): (blob_id, image_id)
 - **share_link** (owner's shard): token (128-bit random plus the owner's shard) → image_id
 - **upload** (owner's shard): upload_id PK, owner_id, size, multipart id, expires_at
-- **outbox** (image shards): job_id PK, kind (process / unref / purge), upload_id or (blob_id, image_id), run_after, lease_until, created_at
+- **outbox** (image shards): job_id PK, kind (process / unref / purge), upload_id, (blob_id, image_id) or image_id, run_after, lease_until, created_at
 - **Object store:** staging/{upload_id}, blobs/{blob_id}, renditions/{blob_id}/{size}
 
 ## Part 2 · Design, step by step

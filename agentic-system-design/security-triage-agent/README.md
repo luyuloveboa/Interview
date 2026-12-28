@@ -35,7 +35,7 @@ Below the line: writing the detection rules themselves, long-term anomaly baseli
 - POST /v1/ingest (tenant collector key; source type; compressed batch) → 202 | 429 Retry-After
 - GET /v1/cases?state=&severity= · GET /v1/cases/{case_id} → signals, verdict, summary, evidence, agent trajectory
 - POST /v1/cases/{case_id}:verdict {disposition, severity, note} (analyst label)
-- POST /v1/cases/{case_id}/actions {action, target} → pending · POST /v1/actions/{action_id}:approve | :reject
+- POST /v1/cases/{case_id}/actions {action, target} → action_id, state proposed · POST /v1/actions/{action_id}:approve | :reject
 
 ### Entities
 
@@ -45,7 +45,7 @@ Below the line: writing the detection rules themselves, long-term anomaly baseli
 - **agent step** (cases DB): (case_id, run_epoch, seq) → tool, args, result (inline ≤ 8 KB, else object store handle), tokens
 - **action** (cases DB): action_id, case_id, type, target, state (proposed / approved / done / failed / rejected), approver; action_id doubles as the idempotency key
 
-DD2 adds grouping_open (for the one open case per entity) and the agent tier (small / big) to case. DD4 adds auto_close (on / off) per rule_id in the cases DB.
+DD2 adds grouping_open (for the one open case per entity), queued_at, last_signal_at and the agent tier (small / big) to case. DD4 adds the analyst's verdict, model version and an audit flag to case, and auto_close (on / off) per rule_id in the cases DB.
 
 ## Part 2 · Design, step by step
 
@@ -139,7 +139,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** \~240k tool calls/day, each with one cached case-row lookup and a role switch; the scan adds \~5 ms per result
 
-**When things fail:** an injection gets a wrong benign verdict → the severity floor and auto-close limits keep any case above low severity in front of an analyst; a low one can be auto-closed, and the 2% audit samples it. The tenant's cloud is unreachable → the action retries with the same key, shown as pending. A query lacks a tenant filter → the row policy on the database role still applies
+**When things fail:** an injection gets a wrong benign verdict → the severity floor and auto-close limits keep any case above low severity in front of an analyst; a low one can be auto-closed, and the 2% audit samples it. The tenant's cloud is unreachable → the action retries with the same key, shown as approved, not done yet. A query lacks a tenant filter → the row policy on the database role still applies
 
 **Trade-off:** I chose scope in code plus a per-tenant database role, because a prompt can't be made immune to injection, so the model must hold nothing worth stealing and no power worth hijacking. A separate store per tenant is stronger; it is better for a few large regulated tenants, but 2k small ones would mean 2k clusters.
 

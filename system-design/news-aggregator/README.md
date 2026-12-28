@@ -39,7 +39,7 @@ Below the line: training the ranking model, full-text search, breaking-news push
 
 ### Entities
 
-- **source** (Postgres): source_id, publisher_id, kind (feed / api / page), url, host, interval, next_poll_at, lease_seq, etag, last_modified, status
+- **source** (Postgres): source_id, publisher_id, kind (feed / api / page), url, host, interval, next_poll_at, lease_seq, etag, last_modified, failing_since, status
 - **publisher** (Postgres): publisher_id, country, authority (0–1), opt_out
 - **article** (key-value store): article_id = first 16 bytes of SHA-256(normalized URL), url, publisher_id, title, summary, image_url, published_at, language, topics, entities, simhash, embedding (256 × fp16), dup_of, story_id; text in object storage
 - **story** (same store): story_id = article_id of its first article, language, regions (from publisher countries and place entities), lead_article_id, topics, updated_at; **story_member** rows: (story_id, article_id) PK, publisher authority (the story page sorts by it)
@@ -90,7 +90,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Adaptive interval:** after each poll, n = new items: n = 0 → interval × 1.5, n ≥ 2 → ÷ 2, n = 1 → keep; clamped to [2 min, 6 h] with ±10% jitter. The \~10k top feeds that don't push stay pinned at 2 min for the 5-min target; polls are conditional GETs (ETag / If-Modified-Since), mostly cheap 304s. Push sources are still polled every 6 h as a safety net. Errors double the interval; after 30 days of errors, status = dead and the lease loop skips the source until the publisher console re-enables it
 - **Politeness:** the host's fetcher spaces requests at least 1 s apart (or the robots.txt crawl-delay), at most 2 in flight; Retry-After is honored, opt_out stops a publisher at once
 - **Push and pages:** POST /publisher/articles (or a feed hub ping) checks the API key and opt_out, then produces a fetch task keyed by host, so the host's owner handles it on the New articles path below (same normalized URL and article_id, so a push and a later poll dedupe). A kind = page source is polled like a feed, and an adapter extracts item links from the section page; everything after is the same
-- **New articles:** normalize the item URL (drop fragments and tracking parameters); article_id is its hash. If no row with that id has its url set (only the fetcher writes url), fetch the page and extract text, language, topics, entities, SimHash and an embedding; then produce to Kafka keyed by language, upsert its own columns of the article row (never dup_of or story_id), and only then write the source result. A crash leaves the old etag, so the source is re-polled and the article fetched again, even if the clusterer already wrote its story_id, and the clusterer skips an article_id it has already placed. A URL variant is caught as an exact copy in DD2
+- **New articles:** normalize the item URL (drop fragments and tracking parameters); article_id is its hash. If no row with that id has its url set (only the fetcher writes url), fetch the page and extract text, language, topics, entities, SimHash and an embedding; then produce to Kafka keyed by language, with the publisher's authority and country, upsert its own columns of the article row (never dup_of or story_id), and only then write the source result. A crash leaves the old etag, so the source is re-polled and the article fetched again, even if the clusterer already wrote its story_id, and the clusterer skips an article_id it has already placed. A URL variant is caught as an exact copy in DD2
 
 **Size:** 10k sources at 2 min (7.2M polls/day) + 40k at \~15 min (3.8M) + 150k at \~3 h (1.2M) ≈ 12.2M polls/day ≈ 140/s, below the fixed 19.2M; \~80% are 304s. Hot-source freshness: ≤ 2.2 min wait + \~20 s fetch and enrich + ≤ 1.1 min clustering and ranking tick + ≤ 1 min of caches ≈ 4.6 min, inside 5 min. Stores: 10 GB/day of metadata, \~11 TB/year with 3 replicas; text 1.5 TB (30 days) in object storage
 
@@ -140,7 +140,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** 60k feed pages/s, \~1/3 page 1 → 20k snapshot builds/s × \~3 ms ≈ 60 cores. Hydration: \~1.3M cards/s, \~95% from local cache → \~65k Redis reads/s. Redis: snapshots 36M live × 3.2 KB ≈ 115 GB, cards 4 GB, lists \~8.4 GB (35 versions × 240 MB) ≈ 127 GB on 16 shards. Topic pages: 30k/s, \~90% CDN hits
 
-**When things fail:** a Redis shard is lost → the next page is a fresh page 1 with a "feed updated" flag, and lists return on the next minute; user_state is down → serve the region's top stories; a clusterer is down → its lists stay as last written until the new owner catches up (DD2)
+**When things fail:** a Redis shard is lost → the next page is a fresh page 1 with a "feed updated" flag, lists return on the next minute, and a missing card is rebuilt from the story, its members and its lead article; user_state is down → serve the region's top stories; a clusterer is down → its lists stay as last written until the new owner catches up (DD2)
 
 **Trade-off:** I chose shared topic lists plus a per-user blend at read time over a precomputed feed per user, because 20k lists are cheap to refresh every minute while 100M feeds would be rewritten for users not reading. A per-user model ranks better; I'd add it as a re-ranker on the 200 candidates.
 

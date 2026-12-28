@@ -46,7 +46,7 @@ Auth: internal service credentials; reviewers by SSO with role-based access to s
 
 **Core**
 
-- **item**: item_id, author, type, text, media (+ perceptual hashes), surface, visibility (held / visible / age-gated / warning / limited / removed), reach so far, reports so far (deduplicated by reporter), latest scores + scored_at, human_decided (per policy: the version + content hash a reviewer has ruled on; an edit changes the hash, so automation applies again) (all on the Post service's item row; scores arrive on the Decision engine's events)
+- **item**: item_id, author, type, text, media (+ perceptual hashes), surface, visibility (held, or one entry per policy, plus a lag limit: visible / age-gated / warning / limited / removed; all apply together), reach so far, reports so far (deduplicated by reporter), latest scores + scored_at, human_decided (per policy: the version + content hash a reviewer has ruled on; an edit changes the hash, so automation applies again) (all on the Post service's item row; scores arrive on the Decision engine's events)
 - **policy**: policy_id, version, severity, thresholds per region and surface
 - **decision**: decision_id, item_id, policy@version, source (hash, model@version + score, reviewer), action, time
 
@@ -116,7 +116,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Added:** a Decision engine with per-policy thresholds, and a human review queue ordered by expected harm
 
 - Thresholds per policy, region and surface: above a high-precision threshold → act automatically (remove, limit reach, age-gate, warning screen); middle band → human review; below → no action. Set from labelled samples to a precision target (e.g. 95–99%), plus a recall target for severe policies; recalibrated per model change
-- Enforcement: each action carries the item's visibility (visible / age-gated / warning / limited / removed), and every scoring result, action or none, carries the latest scores with their scored_at; the Post service stores both on the item row, the scores only if scored_at is newer than the stored one, so a late older event can't overwrite newer scores; feed and ranking read it (limited = followers only, never recommended); items created limited during lag get a visible action unless the scores auto-act
+- Enforcement: each action carries its policy and the item's visibility under it (visible / age-gated / warning / limited / removed), and every scoring result, action or none, carries the latest scores with their scored_at; the Post service stores both on the item row, the scores only if scored_at is newer than the stored one, so a late older event can't overwrite newer scores; feed and ranking read it (limited = followers only, never recommended); the limit set on items created during lag is its own entry, not tied to a policy, and the first scoring result clears it
 - Priority: expected harm = P(violation) × severity × predicted reach, so a violent post going viral outranks a mild one with three views
 - Routing by language, policy and clearance; graphic media blurred until clicked; exposure caps per shift; reviewer labels feed retraining
 - Size: \~2M reviews/day × \~30 s ≈ 17k reviewer-hours/day; at an assumed \~6 productive hours a shift that is \~2.8k shifts a day, and with 5-day weeks (× 7/5) about 4k reviewers, which is why thresholds must keep the middle band to \~2M of 1B items a day

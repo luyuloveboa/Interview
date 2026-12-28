@@ -54,7 +54,7 @@ Auth: search and view are public; writing a review needs a logged-in user
 
 - **business** + rating_sum, review_count, updated_at (indexed, read by the re-index cron); **review** + UNIQUE (business_id, user_id) (DD2); **reindex state** (one row: last run's timestamp) (DD1)
 - **search doc** (Elasticsearch): name, category, geo_point, avg rating, review_count, place_ids
-- **place** (Elasticsearch): place_id, name, type (city / neighborhood), boundary polygon
+- **place** (Elasticsearch): place_id, name, parent (e.g. the neighborhood's city), type (city / neighborhood), boundary polygon
 
 ## Part 2 · Design, step by step
 

@@ -30,7 +30,7 @@ Below the line: GPUs, GUI or browser sandboxes, persistent workspaces beyond a d
 **Core**
 
 - POST /sessions {image: "python-3.12", size: small | medium | large, egress?: false} → session_id
-- POST /sessions/{id}/exec {exec_id, code | command, timeout_s} → {stdout, stderr, exit_code, duration} (streamed for long runs); a repeated exec_id returns the first result or its status, never runs twice ("session lost" if its VM died)
+- POST /sessions/{id}/exec {exec_id, code | command, timeout_s} → {stdout, stderr, output_url (S3, when over 64 KB), exit_code, duration} (streamed for long runs); a repeated exec_id returns the first result or its status, never runs twice ("session lost" if its VM died)
 - PUT / GET /sessions/{id}/files/{path} (upload inputs, fetch outputs) · DELETE /sessions/{id}
 
 **Below the line**
@@ -48,7 +48,7 @@ Auth: API key or the agent platform's service token; each session belongs to one
 **Used by the deep dives**
 
 - **execution** (DD3): (session_id, exec_id) (exec_id from the client), status (running / done / failed), exit_code, stdout / stderr (capped, large output to S3); kept by the guest agent inside the session's VM for the session's life, not in a database
-- **host** (DD3): host_id, free vCPU and memory, warm VMs per image, last heartbeat (each heartbeat also lists the host's live session_ids)
+- **host** (DD3): host_id, free vCPU and memory, warm VMs per (image, size class, egress), last heartbeat (each heartbeat also lists the host's live session_ids)
 - **tenant quota** (DD3): max concurrent sessions, active sessions, CPU-seconds used today, egress allowed
 
 ## Part 2 · Design, step by step
@@ -138,7 +138,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Placement and quotas:** on create, the API takes a slot with one conditional update on the tenant row (active + 1 only if active < max, else 429) and inserts the session as starting in the same transaction, so two parallel creates can't both pass; marking a session gone (a conditional state change, so it happens once) gives the slot back in the same transaction, and so does a create whose placement fails. Then it picks two random hosts with a warm VM of that key (from heartbeats) and takes the less loaded; the agent claims a VM atomically (fails → another pair). Host agents report CPU-seconds to the API with each \~10 s heartbeat, and the API adds them to the tenant's row against a daily limit; new or free tenants get small limits and no egress
 - **Routing:** session_id → (host, vm) never changes, so API servers cache it
 - **Idempotent exec:** the guest agent in the session's VM keeps exec_id → status and result for the session's life. A repeated exec_id returns the first result, or the status while it still runs, and never runs again, so after a dropped connection the client just re-sends the same exec_id. The session's state lives only in that VM anyway, so if the VM or host is lost, the session and its exec records go together and the client gets "session lost": no second copy to keep in sync and no database write per exec
-- **Lifetime:** one exec at a time per session (next queued, or 409); idle \~10 min → destroyed and marked gone; 24 h cap; the host agent enforces all three locally. Hosts never touch Postgres: the agent sends its heartbeat to the API with a token good only for its own host_id, so an escaped VM finds no database credentials (DD1). Each \~10 s heartbeat lists the host's live session_ids, and the API marks gone any ready session missing from two heartbeats in a row, and any starting session older than 60 s (the ready mark is conditional on starting, so a create that finishes after that just leaves its VM to idle out), so a lost mark-gone call or a create that died can't leak a quota slot and a session placed between heartbeats isn't caught; a retried create's extra session just idles out in 10 min
+- **Lifetime:** one exec at a time per session (next queued, or 409); idle \~10 min → destroyed and marked gone; 24 h cap; the host agent enforces all three locally. Hosts never touch Postgres: the agent sends its heartbeat to the API with a token good only for its own host_id, so an escaped VM finds no database credentials (DD1). Each \~10 s heartbeat lists the host's live session_ids, and the API marks gone any ready session missing from two heartbeats in a row and any starting session older than 60 s (the ready mark is conditional on starting, so a create that finishes after that fails), and answers with any listed session that is already gone (a late create, or a host cut off for a while), which the host destroys. So a lost mark-gone call or a create that died can't leak a quota slot, and waiting for two heartbeats spares a session placed between them; a retried create's extra session just idles out in 10 min
 
 **Size:** CPU 5k execs/s × \~2 s ≈ 10k vCPUs ≈ \~100 hosts of 96 cores; memory 100k sessions × \~0.5–1 GB ≈ 50–100 TB; at \~80% fill (room for warm pools, the host OS and losing a host) a 512 GB host holds \~410 GB, so 100 TB needs \~250 hosts. Postgres sees only session creates (\~300/s), state changes and heartbeats with quota updates (250 hosts every 10 s = 25/s): one primary + sync standby
 

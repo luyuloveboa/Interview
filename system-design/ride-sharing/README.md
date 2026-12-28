@@ -33,7 +33,7 @@ Out of scope: vehicle classes (XL, Black), ratings, scheduled rides, pooling, dr
 - POST /fare-estimates {pickup, destination} → {quote_token, price, surge, eta, expires_at}
 - POST /rides {quote_token} + Idempotency-Key → ride_id, status
 - GET /rides/{id} → status, driver, vehicle, ETA · GET /rides/{id}/driver-location → lat, lng, heading, ts (polled every \~2 s once matched)
-- Driver WebSocket: ↑ {lat, lng, heading, ts} every 4 s · ↓ offer {ride_id, pickup, expires_at} · ↑ accept / decline · ↑ arrived / start / end {ride_id, client_event_id}
+- Driver WebSocket: ↑ {lat, lng, heading, ts} every 4 s · ↓ offer {ride_id, pickup, expires_at} · ↑ accept / decline / arrived / start / end {ride_id, client_event_id}
 
 **Below the line**
 
@@ -47,12 +47,12 @@ Auth: OAuth tokens for riders and drivers; a driver's socket is authenticated wh
 
 - **ride** (Ride DB): ride_id PK, city, rider_id, idempotency_key (unique with city, rider_id), driver_id, status, pickup, destination, quote (price, surge), lease_until, fare, created_at
 - **driver** (Ride DB): driver_id PK, city, vehicle, current_ride_id (NULL when free), offered_ride_id, offer_until
-- **driver location**: driver_id → lat, lng, heading, status, ts (a Postgres row at first; Redis in DD1)
+- **driver location**: driver_id → lat, lng, heading, status, ts (a Postgres row at first; Redis in DD1, plus cell, host, rider_id)
 
 **Used by the deep dives**
 
 - **cell** (DD1, Redis): cell:{H3 id} sorted set, driver_id → last-seen ts
-- **surge** (DD3, Redis): surge:{cell} → multiplier (2 min TTL)
+- **surge** (DD3, Redis): surge:{cell} → multiplier (2 min TTL); demand:{cell}:{minute} → request count
 - **ride_event, payment outbox** (DD4, Ride DB): (ride_id, seq) → from/to status, client_event_id; ride_id → op (charge / release), amount, status, attempts
 
 ## Part 2 · Design, step by step
@@ -118,7 +118,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** Dispatch offers one driver at a time; Ride service makes every offer and accept a conditional UPDATE in Ride DB. Dispatch stays its own service so the matching and surge loops scale and deploy apart from trip state
 
 - Offer (same-city drivers only): UPDATE driver SET offered_ride_id = r, offer_until = now() + 10 s WHERE id = d AND current_ride_id IS NULL AND (offer_until IS NULL OR offer_until < now()); 0 rows → next driver. The offer lives only on the driver row
-- Accept, in one transaction: UPDATE ride SET status = accepted, driver_id = d WHERE id = r AND status = matching, and UPDATE driver SET current_ride_id = r WHERE id = d AND offered_ride_id = r AND offer_until > now(): both match → confirmed, either 0 rows → roll back, "offer expired"
+- Accept, in one transaction: UPDATE ride SET status = accepted, driver_id = d WHERE id = r AND status = matching, and UPDATE driver SET current_ride_id = r WHERE id = d AND offered_ride_id = r AND offer_until > now(): both match → confirmed, either 0 rows → roll back, "offer expired" (if the ride's driver_id is already d, it is a repeat whose reply was lost: return the ride's current status)
 - Offers and answers ride the driver's socket: Dispatch asks Location service, which reads host from drv:{id} and forwards the offer to that host to push; accept or decline comes back the same way to Dispatch, which has Ride service run the UPDATEs
 - Decline sets offer_until = now() (WHERE offered_ride_id = r), so the driver can get the next offer at once; decline or 10 s timeout → next of the \~5 candidates; then re-query and continue; no accept in 2 min → no_driver, rider told
 - Rider cancel is the same kind of conditional UPDATE, so cancel and accept can't both win
@@ -129,7 +129,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose one offer at a time with conditional UPDATEs because the database picks the single winner, it's durable, and drivers aren't spammed. Offering 2–3 drivers at once with the same accept UPDATE is better when acceptance is low; I'd switch if median time to accept passed \~30 s.
 
-**In the interview:** "I offer one driver at a time, for 10 seconds, so drivers aren't spammed, and the database picks the winner. The offer is a conditional UPDATE on the driver row, only if they have no ride and no live offer; zero rows, next driver. Location service pushes it through the socket host stored in the driver hash. Accept, in one transaction, sets the ride to accepted only if it's still matching, and sets the driver's current ride only if that driver's offer is for this ride and not expired: zero rows means 'offer expired'. A decline ends the offer at once. Rider cancel is the same kind of update, so cancel and accept can't both win. A dead Dispatch instance's rides are claimed when their 15-second lease expires. I'd offer two or three drivers at once if median time to accept passed 30 seconds. Here I'd do the math: 1k requests a second at peak, two offers and one accept each, is 3k transactions a second plus 3k lease renewals."
+**In the interview:** "I offer one driver at a time, for 10 seconds, so drivers aren't spammed, and the database picks the winner. The offer is a conditional UPDATE on the driver row, only if they have no ride and no live offer; zero rows, next driver. Location service pushes it through the socket host stored in the driver hash. Accept, in one transaction, sets the ride to accepted only if it's still matching, and sets the driver's current ride only if that driver's offer is for this ride and not expired: zero rows means 'offer expired', unless this driver already has the ride. A decline ends the offer at once. Rider cancel is the same kind of update, so cancel and accept can't both win. A dead Dispatch instance's rides are claimed when their 15-second lease expires. I'd offer two or three drivers at once if median time to accept passed 30 seconds. Here I'd do the math: 1k requests a second at peak, two offers and one accept each, is 3k transactions a second plus 3k lease renewals."
 
 ### Step 3 · DD3 Peaks: surge per cell, batches
 
@@ -165,13 +165,13 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** the ride row is the state machine; Ride DB is sharded by city with standbys; payment goes out through an outbox
 
 - requested → matching → accepted → arrived → in_trip → completed (or canceled / no_driver); each step is UPDATE … WHERE status = <expected>, plus a ride_event row in the same transaction; completed or canceled also sets the driver's current_ride_id = NULL in that transaction, and Ride service has Location service mark drv:{id} free and clear rider_id (retried until acked; a reconnect also reloads it from Ride DB, DD1), so the next GPS update re-adds the driver to their cell (DD1)
-- Phones send each step with a client_event_id; a retry returns the current state; an offline app queues and replays steps
+- Phones send each step with a client_event_id; a retry, accept included, returns the current state and rewrites drv:{id} from the driver row (as on connect, DD1), in case the first try died before that write; an offline app queues and replays steps
 - The rider pays the quoted price
 - Request once: POST /rides inserts the ride ON CONFLICT (city, rider_id, idempotency_key) DO NOTHING; a retry gets the existing ride back, so it never starts a second match. The card hold uses ride_id:hold as its key, so it is placed once
 - At request, Payments places a card hold for the quoted price (from the signed token). completed and a payment outbox row commit together; a loop in Ride service sends the charge with idempotency key ride_id:charge until Payments confirms (a release uses ride_id:release). A ride that ends as no_driver or canceled writes a release row instead, so the hold doesn't sit on the rider's card for days
 - Shard by city (city in ride_id, so GET /rides/{id} finds it); a driver row moves to the new city only when free (current_ride_id IS NULL), so trip steps never commit across shards; one sync standby each
 
-**Size:** \~6k step (1k rides/s peak × \~6 steps) + \~3k offer + \~3k lease writes ≈ 12k writes/s peak; \~2 KB/ride → \~40 GB/day; monthly partitions, old ones archived
+**Size:** \~6k step (1k rides/s peak × \~6 steps) + \~3k offer + \~3k lease writes ≈ 12k writes/s peak; \~2 KB/ride → \~40 GB/day; finished rides move to S3 after 30 days, so \~1.2 TB live (no monthly partitions: a Postgres unique index can't span them, and the idempotency key needs one)
 
 **When things fail:** a shard primary dies → standby promoted in \~30 s, no committed step lost; phones replay. Payments down → outbox rows wait and retry. A 1 min sweep flags in_trip rides whose drv hash is gone (driver offline) for 10 min
 

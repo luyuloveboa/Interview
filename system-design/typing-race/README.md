@@ -115,7 +115,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** clock sync is 5 pings per race join; checks are a few comparisons per key, negligible
 
-**When things fail:** a late or early batch (retransmit, jitter) → its stamps are moved to the window's edge, nothing else changes. A client whose clock really jumps (sleep, laptop lid) → stamps go backwards, or 3 batches in a row land more than 1 s outside the window → the server switches that player to arrival time for the rest of the race and marks it
+**When things fail:** a late or early batch (retransmit, jitter) → its stamps are moved to the window's edge, nothing else changes. A client whose clock really jumps (sleep, laptop lid) → stamps go backwards, or 3 batches in a row, arriving at the normal 100 ms pace, land more than 1 s outside the window (a burst after a stall doesn't count) → the server switches that player to arrival time for the rest of the race and marks it
 
 **Trade-off:** I chose client stamps checked against arrival time because they remove latency from the ranking while bounding how much a client can lie (at most \~300 ms faster). Pure server arrival time is simpler and can't be gamed, but punishes far-away players; I'd use it for a casual mode only.
 

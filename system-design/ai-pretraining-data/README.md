@@ -44,7 +44,7 @@ Auth: internal; only the data team can write the manifests prefix
 
 **Core**
 
-- **document** (Parquet rows): doc_id (hash of source + url/path + snapshot), source, url, text, lang, scores
+- **document** (Parquet rows): doc_id (hash of source + url/path + snapshot), source, url, snapshot, text, lang, scores
 - **token shard** (S3): fixed-length sequences (4,096 uint32 token ids each) + a footer of per-sequence CRC32s; sha256
 
 **Used by the deep dives**

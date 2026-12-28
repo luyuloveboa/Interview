@@ -48,7 +48,7 @@ Auth: API key (only its hash is stored); the usage API uses the console login
 
 **Used by the deep dives**
 
-- **bucket** (Redis, DD2): (key_hash, rpm | tpm) → tokens, last refill; mtd_spend:{key_hash}; region_share:{key_hash} (this region's split, no TTL)
+- **bucket** (Redis, DD2): (key_hash, rpm | tpm) → tokens, last refill; mtd_spend:{key_hash}; region_share:{key_hash} (this region's split, no TTL); streams:{backend} (DD4): Gateway → open streams, reported_at
 - **model route** (DD4): model alias → ordered backends (our pools, provider regions), concurrency cap; per-org allowed backends
 - **change log** (DD1): seq → (kind: key | route, id), committed_at
 
@@ -161,7 +161,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Each alias (e.g. "large-latest") maps to ordered backends with weights; config lives in Postgres and reaches Gateways through the same change log as keys (DD1). Failover only picks a backend the org allows (data residency, zero retention)
 - Per backend, the Gateway tracks error rate, time to first token and open streams; over a threshold → circuit open \~30 s, traffic shifts to the next backend
 - Retries only before the first token is sent: after that the stream ends with an error event and the client decides
-- Concurrency caps protect our GPU pools: every \~2 s each Gateway reports its open streams per backend to the Rate limit store in that backend's region (hash, TTL \~10 s; one cross-region call per backend, off the request path), so the total it reads covers all 3 Gateway regions, and sets share = own + (cap − total) ÷ Gateways, min 1 (cap 10,000, 300 Gateways → \~33 each). Full → next allowed backend, else 429 (overloaded), never queueing. That Redis down or unreachable → keep the last shares. Size: 300 Gateways every 2 s = 150 writes/s per backend region
+- Concurrency caps protect our GPU pools: every \~2 s each Gateway reports its open streams per backend to the Rate limit store in that backend's region (one hash per backend, entries older than \~10 s are ignored, so a dead Gateway drops out; one cross-region call per backend, off the request path), so the total it reads covers all 3 Gateway regions, and sets share = own + (cap − total) ÷ Gateways, min 1 (cap 10,000, 300 Gateways → \~33 each). Full → next allowed backend, else 429 (overloaded), never queueing. That Redis down or unreachable → keep the last shares. Size: 300 Gateways every 2 s = 150 writes/s per backend region
 
 **When things fail:** all allowed backends for a model down → fast 503 with Retry-After; other models are unaffected
 

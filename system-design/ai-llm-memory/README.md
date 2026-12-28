@@ -33,7 +33,7 @@ Below the line: sharing memories across a team, export, enterprise admin control
 
 - POST /conversations/{id}/messages {text, project_id?} → streamed reply (SSE); shows "Memory updated" when "remember X" saves one (extracted ones: DD4)
 - GET /memories?project_id= · PATCH /memories/{id} {text} · DELETE /memories/{id} · DELETE /memories (all) · DELETE /conversations/{id} (DD3)
-- GET /search?q=&project_id= → past-conversation snippets with links
+- GET /search?q=&project_id= → past-conversation snippets with links · GET /conversations/{id} → its messages and notes (DD4)
 - PUT /settings {memory_enabled}; temporary chats skip memory entirely
 
 **Below the line**
@@ -148,7 +148,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Copies: memory row + its embedding (one item), the rendered block in host memory and the prefix cache (both short-lived), backups; the conversation row holds only ids. The source turns stay in chat history and the index until that chat is deleted
 - Edit (re-embed) or delete a memory: change the row, bump edit_version and set edited_at = now in one transaction; extraction takes facts only from turns newer than edited_at, so a chat not yet extracted can't bring the memory back (the cost: facts said just before a delete and not yet extracted are skipped). Each turn reads edit_version (\~2 ms, strongly consistent, like the memory rows); if it moved, rebuild the block only if one of its (memory_id, version) pairs changed or is gone. An in-flight extraction fails its condition and re-reads
-- Delete a chat: in one transaction, set its conversation row to status = deleting, due now, and bump edit_version (in-flight extractions fail and skip a deleting chat). The worker that claims it (DD1) deletes its messages, index chunks and memories whose only source it was, bumps again so open blocks drop them, and deletes the row last, so a crash is just retried; after indexing, a job re-checks that the conversation is still active and removes its chunks if not
+- Delete a chat: in one transaction, set its conversation row to status = deleting, due now, and bump edit_version (in-flight extractions fail and skip a deleting chat, and a turn saves only while the chat is still active). The worker that claims it (DD1) deletes its messages and index chunks, takes the chat out of every memory's sources (one atomic update each) and deletes the memories still left with none (a conditional delete), bumps again so open blocks drop them, and deletes the row last, so a crash is just retried; after indexing, a job re-checks that the conversation is still active and removes its chunks if not
 - Delete all: bump edit_version and set edited_at first (in-flight extractions fail, waiting ones skip the older turns), page-delete the rows, then bump again so open blocks rebuild empty. Account deletion sets status = deleting to hide everything, and a job on the Extractor workers deletes the partition and index namespace. Backups are PITR kept ≤ 30 days
 - Projects: scope (global or project_id) on every row and chunk, set from the conversation; reads and searches filter scope = current
 

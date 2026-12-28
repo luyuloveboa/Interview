@@ -46,7 +46,7 @@ Auth: OAuth tokens; a live viewer must be on the viewer list or hold the share t
 
 **Core**
 
-- **recording** (on the phone, SQLite): activity (client_activity_id, type, state), point (seq, ts, lat, lng, alt, accuracy), event (pause / resume, ts), upload_queue (client_activity_id, step, attempts)
+- **recording** (on the phone, SQLite): activity (client_activity_id, type, state; if shared live: viewer_ids, share_token, last acknowledged seq), point (seq, ts, lat, lng, alt, accuracy), event (pause / resume, ts), upload_queue (client_activity_id, step, attempts)
 - **activity** (Activity DB): activity_id PK, athlete_id, client_activity_id (unique per athlete), type, start_time, elapsed, moving_time, distance, elev_gain, splits, polyline, athlete_name and avatar (copied at complete; a rename isn't back-filled), status, fanout_status, created_at
 - **athlete** (Activity DB): athlete_id, name, avatar, follower_count
 - **follow** (Activity DB): (follower_id, followee_id), stored twice: once on each athlete's shard
@@ -145,7 +145,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** a shared activity sends a small batch every 15 s; Activity service keeps the trail in Redis with a TTL; viewers poll with since_seq
 
-- **Start:** POST /live {client_activity_id, viewer_ids} writes live_meta:{client_activity_id} (owner = the athlete from the token, viewers, a random share_token; the app keeps the token), only if it is absent or already this athlete's, else 403; the app sends the link by the phone's own SMS to contacts outside the app. Started with no signal → the start goes with the first batch
+- **Start:** POST /live {client_activity_id, viewer_ids} writes live_meta:{client_activity_id} (owner = the athlete from the token, viewers, a random share_token; the app keeps the token), only if it is absent or already this athlete's, else 403; the athlete sends the link from the phone's share sheet (SMS or any chat): it opens the app for friends on the viewer list and carries the token for contacts who are not on the list. Started with no signal → the start goes with the first batch
 - **Send:** every 15 s the app posts the points since the last acknowledged seq, one per 5 s. Activity service checks the owner in live_meta, then runs ZADD live:{client_activity_id} seq point (the whole trail is kept: a 4 h ride is \~2,900 points, \~58 KB), sets last_ts and EXPIRE 30 min on both keys, pipelined (\~5 commands). A send that finds no live_meta (expired during a long gap, or lost in a failover) gets 404; the app re-posts /live with the same viewer_ids and its share_token, then resends the whole trail from its first point, so the share and the route survive. The member is the encoded point, so a retried batch changes nothing
 - **Offline gaps:** batches wait on the phone; when signal returns the app sends the whole backlog in one post, in seq order; viewers see "last seen 6 min ago" from last_ts meanwhile
 - **Watch:** GET /live/{client_activity_id}?since_seq=n checks the caller is in viewers or holds the token, then ZRANGEBYSCORE (n, +inf); the first call (n = 0) returns the whole trail. Polling every 15 s matches the send rate
@@ -153,7 +153,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** 10% of 10M at peak = 1M sharing; 1M / 15 s ≈ 67k batches/s × \~5 commands ≈ 335k; \~1 viewer each polling every 15 s ≈ 67k reads/s plus 67k viewer checks → \~470k commands/s at \~100k per shard → \~6 primaries; 1M × \~360 points on average (half of a \~1 h activity) × \~20 B ≈ 7 GB
 
-**When things fail:** a Redis primary dies → its replica is promoted; the next batches (the phone resends from its last acknowledged seq) rebuild the newest points, and a lost live_meta is re-created by the 404 → re-post /live path; older trail may show a gap until upload. Activity service down → the phone keeps batching, nothing is lost for the final activity
+**When things fail:** a Redis primary dies → its replica is promoted; the next batches (the phone resends from its last acknowledged seq) rebuild the newest points, and a lost live_meta is re-created by the 404 → re-post /live path; only points acknowledged in the last second before the failover may be missing until upload. Activity service down → the phone keeps batching, nothing is lost for the final activity
 
 **Trade-off:** I chose 15 s batches and polling because batching lets the radio sleep and polling is stateless, so any Activity service host answers. WebSocket push is better when updates must arrive in under 2 s; for a race with thousands of watchers I'd put the GET behind a CDN with a 5 s TTL instead.
 

@@ -36,9 +36,9 @@ Below the line: self-hosted runners, concurrency groups, the YAML language itsel
 - Code host → event log: push and pull_request events (event_id, repo, ref, sha, from_fork)
 - GET /runs/{run_id} → jobs and their states · POST /runs/{run_id}:cancel · POST /runs/{run_id}:rerun (reruns the jobs that didn't succeed)
 - GET /jobs/{job_id}/logs?follow=true → server-sent events, resumable from a sequence number
-- Host agent (internal): to the dispatcher, ask for work, start {job_id, attempt} → ok or stale, and renew {held jobs}; to the job service with the job token, POST /job/secrets, POST /job/logs {step, seq, lines}, POST /job/files {kind: artifact | cache, key} → signed URL; to the trigger service, done {job_id, attempt, result}
+- Host agent (internal): to the dispatcher, ask for work, start {job_id, attempt} → ok or stale, and renew {held jobs}; to the job service with the job token, POST /job/secrets, POST /job/logs {step, seq, lines}, POST /job/files {kind: artifact | cache, key, op: read | write} → signed URL; to the trigger service, done {job_id, attempt, result}
 
-Below the line: GET /repos/{repo}/runs?ref= (list runs)
+Below the line: GET /repos/{repo}/runs?ref= (list runs) · PUT /repos/{repo}/secrets/{name} {value, environment?} (write-only, DD3)
 
 ### Entities
 
@@ -46,7 +46,7 @@ Below the line: GET /repos/{repo}/runs?ref= (list runs)
 - **event** (Postgres): event_id PK (from the code host), repo_id, kind, ref, sha, from_fork, state (new / planned)
 - **outbox** (Postgres, DD1): run_id, run attempt, status, posted_at
 - **run** (Postgres): run_id, repo_id, event_id, workflow_path, sha, state (running / completed), conclusion, attempt (a rerun adds 1 and, in one transaction, resets each job that didn't succeed, recounting needs_remaining); unique (repo_id, event_id, workflow_path)
-- **job** (Postgres): job_id, run_id, tenant_id, pool (e.g. linux-2cpu), needs, needs_remaining, state (blocked / queued / assigned / running / succeeded / failed / skipped / cancelled), attempt (fencing token), host_id
+- **job** (Postgres): job_id, run_id, tenant_id, pool (e.g. linux-2cpu), needs, needs_remaining, state (blocked / queued / assigned / running / succeeded / failed / skipped / cancelled), attempt (fencing token), host_id, updated_at (indexed)
 
 Secrets and hosts come up in DD3 and DD2. Artifacts and caches need no table: the object path is tenant/repo/scope/key (for caches, scope = ref, DD3).
 
@@ -90,14 +90,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Record:** the code host already logs every ref update and pull request event durably (kept 7 days). The trigger service inserts each event with event_id as primary key (ON CONFLICT DO NOTHING), then commits its offset, so a redelivery is a no-op
 - **Plan:** it reads the YAML at the event's sha and, in one transaction, inserts each run under unique (repo_id, event_id, workflow_path) with all its jobs (queued if they have no needs, else blocked) and marks the event planned. A crash before commit replans the same immutable sha
-- **Move the DAG:** a host reports done with (job_id, attempt). Under a lock on the run row, the job changes only if still assigned or running with that attempt (else a stale report, ignored); each dependent's needs_remaining drops by 1 and at 0 it is queued (skipped if a need failed), so no dependent is missed
+- **Move the DAG:** a host reports done with (job_id, attempt); a job failed as runner lost (DD2) moves the DAG the same way. Under a lock on the run row, the job changes only if still assigned or running with that attempt (else a stale report, ignored); each dependent's needs_remaining drops by 1 and at 0 it is queued (skipped if a need failed or was skipped; a skip moves its own dependents the same way), so no dependent is missed
 - **Report:** when all jobs are terminal, the same transaction sets the run's conclusion and writes an outbox row, posted as the commit status
 
 **Size:** 70 runs/s at peak (2M ÷ 86,400 ≈ 23/s × 3, as for events). Writes: 700 event inserts + 420 run and job inserts (70 × 6) + 1,400 job state changes (350 starts × \~4) + 350 lease renewals (DD2) ≈ 2.9k/s: one Postgres primary with a synchronous standby
 
 **When things fail:** a crash before the offset commit → the event is redelivered and ignored; Postgres fails over → writes pause \~30 s while the log holds the events
 
-**Trade-off:** a unique key plus one transaction per run, because the DAG is small (\~5 jobs) and fits in the database we already have; a durable workflow engine is better when runs wait days on approvals and timers.
+**Trade-off:** I chose a unique key plus one transaction per run because the DAG is small (\~5 jobs) and fits in the database we already have; a durable workflow engine is better when runs wait days on approvals and timers.
 
 **If asked:**
 
@@ -126,7 +126,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a host is lost → its VMs are dead by 90 s, its lease expires at 120 s; unstarted jobs go to the front of their queue, started ones fail as runner lost for the user to rerun, so a deploy never runs twice unseen. The dispatcher dies → the standby takes over in \~15 s. A burst past the headroom → up to one boot (\~3 min) of waiting; at the fleet's maximum, backlogged tenants share in proportion to quota
 
-**Trade-off:** one in-memory dispatcher per pool with fair share at pick time, because 350 decisions/s is small and one process sees every tenant; a broker or cluster scheduler is better past \~10k dispatches/s or for many resource types.
+**Trade-off:** I chose one in-memory dispatcher per pool with fair share at pick time because 350 decisions/s is small and one process sees every tenant; a broker or cluster scheduler is better past \~10k dispatches/s or for many resource types.
 
 **If asked:**
 
@@ -155,7 +155,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a job service node dies → the agent resends unacked lines to the new owner (deduped by seq) and viewers resume from their last seq; secrets can't be fetched for \~2 min → the job fails before any step runs
 
-**Trade-off:** a throwaway microVM per job, because jobs need root and run strangers' code and a container shares the host kernel; hardened containers start faster and pack denser, so they fit one company's trusted repos, never fork pull requests.
+**Trade-off:** I chose a throwaway microVM per job because jobs need root and run strangers' code and a container shares the host kernel; hardened containers start faster and pack denser, so they fit one company's trusted repos, never fork pull requests.
 
 **If asked:**
 

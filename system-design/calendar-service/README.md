@@ -33,7 +33,7 @@ Below the line: calendar sharing and delegation, rooms, working hours, search, a
 
 ### API
 
-- POST /calendars/{id}/events {title, start, end, time_zone, location?, rrule?, attendees, reminders?} → {event_id, version}
+- POST /calendars/{id}/events {event_id (UUID from the client, so a retry returns the same event), title, start, end, time_zone, location?, rrule?, attendees, reminders?} → {event_id, version}
 - PATCH /events/{id} {changes, version, scope: this / following / all, original_start?} → {version} or 409 · DELETE /events/{id}?scope=&original_start=
 - PUT /events/{id}/rsvp {response, time_version, original_start?, seen_start?, token? (non-users, DD3)} → 200 or 409 (the time changed, look again)
 - GET /users/me/events?from=&to= → instances in the window with my RSVP
@@ -53,7 +53,7 @@ All on Postgres; the key columns and indexes are in DD1.
 Used by the deep dives:
 
 - **directory** (DD1): org → shard; **worker cursor** (DD3, DD4): per shard, the notifier's saved page and the scanner's last minute handed off
-- **outbox** (DD3): (event_id, version, kind, original_start?) rows written in the edit's transaction
+- **outbox** (DD3): (event_id, version, kind, original_start?, removed attendees, created_at) rows written in the edit's transaction
 - **event mirror columns** (DD3): origin_event_id and origin_version on a mirror of another org's event
 
 ## Part 2 · Design, step by step

@@ -33,17 +33,17 @@ Below the line: the helpdesk UI human agents use, outbound campaigns, languages 
 
 - POST /tenants/{t}/conversations {channel, customer_token?} → conversation_id (customer identity comes from the tenant's signed token, from phone verification on voice, or for email from a one-time link sent to the address on the account, after which replies go only to that address and only its mail counts; until then the agent answers only from the help center)
 - POST /conversations/{id}/messages {text, idempotency_key} → streamed reply (SSE); voice comes in over SIP or WebRTC to the channel gateway · POST /verify {link_token} (from the page the emailed link opens) sets the conversation's customer_id
-- PUT /tenants/{t}/tools/{name} {json_schema, endpoint, kind: read | write, policy_id, supports_idempotency_key}; PUT /tenants/{t}/policies/{id} {caps, eligibility rules}
+- PUT /tenants/{t}/tools/{name} {json_schema, endpoint, kind: read | write, policy_id, supports_idempotency_key}; PUT /tenants/{t}/policies/{id} {caps, eligibility rules}; PUT /tenants/{t}/sources/{id} {url, webhook | poll}; GET /tenants/{t}/quality?from=&to= → resolution, reopen and escalation rates
 - POST /tenants/{t}/kb-events {source, doc_id} (help center webhook); helpdesk webhook in: ticket resolved, with outcome
 
 ### Entities
 
-- **conversation** (Postgres): conversation_id, tenant_id, channel, customer_id (verified), state (bot / pending_human / human / closed), summary, handoff reason and helpdesk ticket id, human outcome (from the helpdesk, a label for evaluation), turn and tool budgets used, lease as in Durable Answer Agent
-- **event** (Postgres, partitioned by day): (conversation_id, seq) → role, text, cited (doc_id, version), tool call and result (large results by handle), handoff (the code-filled facts); the log a worker replays
+- **conversation** (Postgres): conversation_id, tenant_id, channel, started_at, customer_id (verified), state (bot / pending_human / human / closed), summary, handoff reason and helpdesk ticket id, human outcome (from the helpdesk, a label for evaluation), turn and tool budgets used, lease as in Durable Answer Agent
+- **event** (Postgres, partitioned by the conversation's start day): (start_day, conversation_id, seq) PK → role, text, idempotency_key (customer messages; unique per conversation, so a resend gets the stored reply), cited (doc_id, version), tool call and result (large results by handle), handoff (the code-filled facts); the log a worker replays
 - **doc_version** (Postgres): (tenant_id, doc_id, version), content hash, audience, effective_from / effective_to, status (indexing / live / superseded); its chunks (heading path, text, embedding) live in the search index
-- **tool**, **policy** (Postgres): per-tenant catalog and declarative limits (refund cap, days since charge, refunds per customer per 90 days)
+- **tool**, **policy**, **source** (Postgres): per-tenant tool catalog, knowledge sources (url, webhook or poll) and declarative limits (refund cap, days since charge, refunds per customer per 90 days)
 - **reindex_job** (Postgres, DD1): (tenant_id, doc_id, version), status (queued / claimed / done / failed), attempts, claimed_at; index workers claim rows with SKIP LOCKED
-- **action** (Postgres): (conversation_id, action_id), tool, charge_id (for a refund), args hash, idempotency key, status (proposed / denied / handed_off / executing / succeeded / failed / unknown), result
+- **action** (Postgres): (conversation_id, action_id), created_at, tool, charge_id (for a refund), args hash, idempotency key, status (proposed / denied / handed_off / executing / succeeded / failed / unknown), result
 
 ## Part 2 · Design, step by step
 
@@ -107,7 +107,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** tool calls go through action checks, plain code in the agent worker. Reads run directly; a write becomes an action row that code checks, the customer confirms, and the worker runs once
 
 - **Identity bound in code:** customer_id comes from the signed session token, voice verification or the emailed one-time link, never the model; it is injected into every call, and code checks an order_id or charge_id belongs to that customer, so the model can't be talked into reading a stranger's account
-- **Policy in code:** the tenant's declarative rules (refund ≤ $50 per charge, charge within 30 days, ≤ 1 refund per 90 days) run against the charge record the code reads, not amounts the model passes. Over a limit → action status denied with a reason, or a handoff: the human does the over-limit action in the tenant's own tools, and our action row stays handed_off until the helpdesk's resolved webhook sets it to succeeded or denied
+- **Policy in code:** the tenant's declarative rules (refund ≤ $50 per charge, charge within 30 days, ≤ 1 refund per 90 days) run against the charge record the code reads, not amounts the model passes. Over a limit → action status denied with a reason, or a handoff: the human does the over-limit action in the tenant's own tools, and our action row stays handed_off until the helpdesk's resolved webhook (or a nightly check of tickets still open, in case one was lost) sets it to succeeded or denied
 - **Confirm under a lock:** the customer confirms the exact args ("I'll refund $23.99 to the Visa ending 4242, OK?"); a changed amount is a new proposal. On the yes, code rechecks the policy in a Postgres transaction holding a per-(tenant, customer) advisory lock and counting that customer's handed_off, executing, unknown and succeeded refunds, plus refunds on the account it reads whose charge_id is on none of those rows (a human agent's); if it passes, the same transaction moves this row to executing, so two parallel chats can't both take the one refund
 - **Run once:** the idempotency key is hash(conversation_id, action_id); for an API without keys, a retry first reads status; still unclear → status unknown and a handoff, never a blind retry. After a worker crash, an action left executing is retried with its key or settled by the status read. A two-step request ("cancel and refund") runs in order and is never rolled back automatically; the customer hears exactly what happened
 
@@ -115,9 +115,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a write times out → retry up to 3× with the same key; still unknown → the customer hears a person will confirm, and it is handed off. A tenant API is down → a per-tenant breaker opens and the agent offers a human or a follow-up email
 
-**Trade-off:** I chose limits checked in code on facts the code reads, because a refund is money and a model can be argued with. Goodwill credits with no fixed rule go to a human, with a suggested amount in the case.
+**Trade-off:** I chose limits checked in code on facts the code reads, because a refund is money and a model can be argued with. Letting the model decide is simpler and fits only actions that cost nothing to undo, like resending a receipt; goodwill credits with no fixed rule go to a human, with a suggested amount in the case.
 
-**In the interview:** "The model only proposes write actions; code decides. Customer_id comes from the signed session token, or a one-time link for email, and is injected into every call, and code checks an order belongs to that customer, so it can't read a stranger's account. A write is checked against the tenant's declarative rules, like at most 50 dollars on a charge from the last 30 days, using the charge record the code reads itself, not amounts the model passes. The customer confirms the exact amount; on the yes, one transaction takes a per-customer lock, rechecks the policy and marks the row executing, so two parallel chats can't both take the one refund. It runs once with an idempotency key; without keys, a retry reads status first; if still unclear it's marked unknown and handed off. I chose limits in code because a refund is money; goodwill credits with no fixed rule go to a human with a suggested amount. Here I'd do the math: 1M writes a day is about 12 a second, 35 at peak, so about 100 action-row updates a second."
+**In the interview:** "The model only proposes write actions; code decides. Customer_id comes from the signed session token, voice verification or an emailed one-time link, and is injected into every call, and code checks an order belongs to that customer, so it can't read a stranger's account. A write is checked against the tenant's declarative rules, like at most 50 dollars on a charge from the last 30 days, using the charge record the code reads itself, not amounts the model passes. The customer confirms the exact amount; on the yes, one transaction takes a per-customer lock, rechecks the policy and marks the row executing, so two parallel chats can't both take the one refund. It runs once with an idempotency key; without keys, a retry reads status first; if still unclear it's marked unknown and handed off. I chose limits in code because a refund is money; goodwill credits with no fixed rule go to a human with a suggested amount. Here I'd do the math: 1M writes a day is about 12 a second, 35 at peak, so about 100 action-row updates a second."
 
 ### Step 3 · DD3 Know when to hand off, and measure every change
 
@@ -136,7 +136,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** 1.25M handoffs/day, one LLM call each. A global change: 500 tenants × 300 cases × 3 runs = 450k conversations × \~15 LLM calls ≈ 7M calls, run off-peak in \~2 h
 
-**When things fail:** helpdesk API down → the handoff waits in Postgres (no ticket id yet) and is retried; the customer gets an email follow-up. Escalation rate up > 5 points for a tenant in a day → alert, usually a broken tool
+**When things fail:** helpdesk API down → the handoff waits in Postgres (no ticket id yet) and is retried, first looking for a ticket with this conversation_id as its external id, so a lost reply can't open a second one; the customer gets an email follow-up. Escalation rate up > 5 points for a tenant in a day → alert, usually a broken tool
 
 **Trade-off:** I chose rules over a learned confidence score, because tenants can read them and they work from day one. Once a tenant has \~10k labeled conversations, a classifier on outcomes tunes escalation better.
 

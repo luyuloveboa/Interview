@@ -32,7 +32,7 @@ Below the line: inference serving, the data pipeline, experiment tracking UI, sc
 **Core**
 
 - POST /jobs {image, command, gpus, priority, team, max_runtime?, checkpoint_dir} → job_id
-- GET /jobs/{id} → status (queued / starting / running / restarting / preempted / done / failed), placement, restarts, last checkpoint step
+- GET /jobs/{id} → status (queued / starting / running / restarting / preempted / done / failed / cancelled), placement, restarts, last checkpoint step
 - POST /jobs/{id}/cancel
 - In the job: a signal (SIGTERM + a per-job grace period sized to its checkpoint upload) before preemption or drain, so the job can checkpoint; env vars give the rank layout and the last checkpoint to load; the training loop writes its step number to a node-local file, which the health agent reports
 
@@ -47,12 +47,13 @@ Auth: SSO; team membership decides which quota a job draws on
 
 **Core**
 
-- **job**: job_id, team, gpus, priority, image, status, placement (node list), max_runtime (capped at its queue's limit, DD4), borrowed (DD4), checkpoint_dir, restarts, last good checkpoint
-- **node**: node_id, scalable unit (\~32 nodes sharing 8 rail leaf switches), spine group, health state (healthy / suspect / cordoned / spare), current job
+- **job**: job_id, team, gpus, priority, image, command, status, placement (node list), max_runtime (capped at its queue's limit, DD4), borrowed (DD4), checkpoint_dir, restarts, last good checkpoint
+- **node**: node_id, scalable unit (\~32 nodes sharing 8 rail leaf switches), spine group, health state (healthy / suspect / cordoned / spare), current jobs (small jobs can share a node, DD1)
 - **team quota** (Job DB table): guaranteed GPUs, borrowing limit, usage, priority class
 
 **Used by the deep dives**
 
+- **scheduler lease** (DD1, Job DB): holder, epoch (every placement write checks it), expires_at
 - **checkpoint** (DD3): job, step, one shard per rank, location (local NVMe, object store), complete flag
 
 ## Part 2 · Design, step by step
@@ -101,9 +102,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose an off-the-shelf gang scheduler with a greedy topology score because it is proven and fast. A custom placement optimizer (an ILP over the fabric) is better when collectives dominate step time; I'd switch if placement-caused all-reduce time exceeds \~5% of a step.
 
-**When things fail:** the scheduler is replicated with leader election; a new leader rebuilds state from the Job DB and the nodes' reported allocations; running jobs are untouched
+**When things fail:** the scheduler is replicated with leader election; a new leader rebuilds state from the Job DB and the nodes' reported allocations; running jobs are untouched. Every placement and restart carries the leader's epoch, and the Job DB and the node agents refuse an older one, so an old leader that wakes up changes nothing
 
-**In the interview:** "I replace pod-by-pod placement with a gang scheduler like Kueue or Volcano: a job is admitted only when all its pods fit, so there are no half-started jobs and two big jobs can't deadlock. Placement follows topology: the scorer fills whole nodes, then the fewest scalable units, then the fewest spine groups, so mostly data-parallel traffic crosses the spine. Small jobs pack into partly used nodes to keep whole units free; a big job next in line reserves blocks, and small jobs backfill only if their max_runtime ends before the reservation. I chose an off-the-shelf scheduler with a greedy score because it's proven and fast; I'd switch to an ILP optimizer if placement-caused all-reduce time passed about 5% of a step. If the leader dies, a new one rebuilds state from the Job DB and node reports; running jobs are untouched. Here I'd do the math: a 16k-GPU job is 2,000 of our 2,500 nodes, about 63 scalable units, so keeping whole units free is what lets it start."
+**In the interview:** "I replace pod-by-pod placement with a gang scheduler like Kueue or Volcano: a job is admitted only when all its pods fit, so there are no half-started jobs and two big jobs can't deadlock. Placement follows topology: the scorer fills whole nodes, then the fewest scalable units, then the fewest spine groups, so mostly data-parallel traffic crosses the spine. Small jobs pack into partly used nodes to keep whole units free; a big job next in line reserves blocks, and small jobs backfill only if their max_runtime ends before the reservation. I chose an off-the-shelf scheduler with a greedy score because it's proven and fast; I'd switch to an ILP optimizer if placement-caused all-reduce time passed about 5% of a step. If the leader dies, a new one rebuilds state from the Job DB and node reports, and nodes refuse the old leader's epoch; running jobs are untouched. Here I'd do the math: a 16k-GPU job is 2,000 of our 2,500 nodes, about 63 scalable units, so keeping whole units free is what lets it start."
 
 ### Step 2 · DD2 Detect failures, restart automatically
 
@@ -138,7 +139,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** sharded, asynchronous checkpoints written to local NVMe first, object storage in the background
 
 - Sharded: each rank saves only its own shard, all in parallel. With fully sharded state (FSDP / ZeRO-3), a 405B model with Adam: bf16 weights \~0.8 TB + fp32 master \~1.6 TB + two fp32 moments \~3.2 TB ≈ 5.6 TB, \~2.8 GB per node over 2,000 nodes (\~350 MB per rank)
-- Async: training pauses only to copy GPU state to pinned host memory (\~5–10 s); a background thread writes it to local NVMe (seconds) and uploads to object storage (\~50 GB/s aggregate, \~2 min, overlapping training)
+- Async: training pauses only to stop all ranks at one step, plan the save and copy GPU state to pinned host memory (\~5–10 s, mostly coordination; the 350 MB per rank copies in well under 1 s); a background thread writes it to local NVMe (seconds) and uploads to object storage (\~50 GB/s aggregate, \~2 min, overlapping training)
 - Restore: surviving nodes load their shard from local NVMe; the replacement node reads only its own \~2.8 GB shard from object storage (seconds); if the newest upload isn't complete, everyone uses the previous checkpoint
 - Complete flag: a checkpoint counts only when every rank's shard has landed; old ones are pruned, keeping the last few plus every \~1k steps
 - Interval: Young and Daly's rule, √(2 × pause × time between failures) = √(2 × 10 s × 3 h) ≈ 8 min, so roughly every \~10 min; an upload is skipped if the previous one is still running
@@ -147,7 +148,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a checkpoint write fails partway → it never gets its complete flag, and restarts use the previous one
 
-**In the interview:** "I make checkpoints sharded and async: each rank saves only its own shard, all in parallel; training pauses only 5 to 10 seconds to copy GPU state to pinned host memory, then a background thread writes to local NVMe and uploads it to object storage. On restart, survivors read local NVMe and only the replacement pulls its shard from object storage. A checkpoint counts only when every shard has landed, so a partial write is skipped and we use the previous one. I chose NVMe plus object storage over peer RAM copies because the common failure loses one node and the newcomer fetches one small shard; I'd switch if restore took over a minute. Here I'd do the math: a 405B model with Adam is about 5.6 TB, about 2.8 GB per node over 2,000 nodes, so the upload takes about 2 minutes at 50 GB a second; Young and Daly's rule with a 10-second pause and a failure every 3 hours gives about 8 minutes, so roughly every 10."
+**In the interview:** "I make checkpoints sharded and async: each rank saves only its own shard, all in parallel; training pauses only 5 to 10 seconds, mostly to line up all ranks, while GPU state is copied to pinned host memory, then a background thread writes to local NVMe and uploads it to object storage. On restart, survivors read local NVMe and only the replacement pulls its shard from object storage. A checkpoint counts only when every shard has landed, so a partial write is skipped and we use the previous one. I chose NVMe plus object storage over peer RAM copies because the common failure loses one node and the newcomer fetches one small shard; I'd switch if restore took over a minute. Here I'd do the math: a 405B model with Adam is about 5.6 TB, about 2.8 GB per node over 2,000 nodes, so the upload takes about 2 minutes at 50 GB a second; Young and Daly's rule with a 10-second pause and a failure every 3 hours gives about 8 minutes, so roughly every 10."
 
 ### Step 4 · DD4 Quotas, priorities and preemption
 

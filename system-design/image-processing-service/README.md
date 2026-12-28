@@ -39,7 +39,7 @@ Below the line: AI transforms on GPUs (upscaling, background removal), fetching 
 ### Entities
 
 - **tenant settings** (config, not a table): tenant_id, weight, quotas (queued tasks, single-image rate)
-- **batch** (Postgres, sharded by batch_id): batch_id = hash(tenant_id, idempotency_key), tenant_id, pipelines (validated and normalized), manifest uri, split offset, lease_until (for the split), total, webhook_pending (next retry time; null once sent or given up), state (splitting / running / done / partially_failed / failed / cancelled), lane (fast / batch)
+- **batch** (Postgres, sharded by batch_id): batch_id = hash(tenant_id, idempotency_key), tenant_id, pipelines (validated and normalized), manifest uri, split offset, lease_until (for the split), total, webhook url, finished_at, webhook_pending (next retry time; null once sent or given up), state (splitting / running / done / partially_failed / failed / cancelled), lane (fast / batch)
 - **task** (sharded by hash(batch_id, item_index / 10k), so a big batch spreads over every shard): (batch_id, item_index, pipeline_index) PK, input key, state (queued / leased / done / failed / cancelled), attempt, lease_until, crash_count, mem_estimate (set only when the cgroup kills a task, so the retry doubles it), error code, output key
 - **batch_progress** (on the same shard as the chunk's tasks): (batch_id, chunk = item_index / 10k, slot = item_index mod 16) → done, failed counters
 - **output** (object store): out/{tenant_id}/{sha256 of input}/{pipeline_hash}.{ext}, pipeline_hash = hash(normalized pipeline, engine version), kept 30 days
@@ -90,7 +90,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** peak 5k finishes/s; 4 row writes per task (insert, lease, finish, progress) ≈ 20k/s, \~5k/s per shard. 100M rows/day kept 7 days × 200 B ≈ 140 GB. Object store at peak: 5k × 2 MB ≈ 10 GB/s read, \~2.5 GB/s written; outputs 50 TB/day × 30 days ≈ 1.5 PB. A 1M batch on the full fleet: 400k core-s / 2,560 cores ≈ 2.6 min, 6.4k tasks/s; tasks run roughly in chunk order, so only \~4 chunks (one per shard) are active at once, \~1.6k finishes/s each, too hot for one row; over 16 rows that is \~100 updates/s each
 
-**When things fail:** a worker dies → its leases expire in 60 s and the tasks rerun elsewhere, writing the same keys; a shard is down → only its tasks pause; the sweeper's server dies → another takes the lock, and finalizing is only delayed
+**When things fail:** a worker dies → its leases expire in 60 s and the tasks rerun elsewhere, writing the same keys; a shard is down → only its tasks pause (shard 0 also holds the sweeper's lock, so requeues and finalizing wait for it); the sweeper's server dies → another takes the lock, and finalizing is only delayed
 
 **Trade-off:** I chose task rows in Postgres with SKIP LOCKED over a message queue because state, progress, cancel and leases live in one store we need anyway. A queue carries more throughput, but status would still need a database; I'd move dispatch to a queue past \~50k tasks/s.
 

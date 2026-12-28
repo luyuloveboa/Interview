@@ -34,7 +34,7 @@ Below the line: chat after a match, undo, super likes and boosts, ranking models
 - PUT /profile {name, birthdate, gender, bio, photos, prefs {age_min, age_max, interested_in, max_km}} · POST /location {lat, lng} (on app open)
 - GET /deck?exclude= (ids still in the app's hand) → [{user_id, name, age, distance_km, first_photo}] (50; other photos load when a card is opened)
 - POST /swipes {target_id, direction} → {matched, match_id} (idempotent per (me, target))
-- GET /matches → [{match_id, user, created_at, seen}] · push to the app {type: match, match_id, user}
+- GET /matches → [{match_id, user, created_at, seen}] · POST /matches/seen {match_ids} (after the app has shown them) · push to the app {type: match, match_id, user}
 
 **Below the line**
 
@@ -170,9 +170,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** the Swipe DB's stream of new match rows drives pushes; a stream reader in Swipe service sends each user one push with collapse id = match_id; the app shows a match once per match_id
 
 - **Trigger:** the match transaction (DD1) writes one row per user; the stream emits each insert (the reader skips updates such as seen_at), and the reader pushes to that row's user_id about other_id. No commit, no record; a committed match stays in the stream 24 h until handled
-- **Duplicates:** the reader checkpoints after sending, so a crash re-sends a few; APNs apns-collapse-id and FCM collapse_key = match_id make a device show one; the app keeps shown match_ids and ignores repeats
+- **Duplicates:** the reader checkpoints after sending, so a crash re-sends a few; APNs apns-collapse-id and, on Android, the FCM notification tag = match_id make a device show one; the app keeps shown match_ids and ignores repeats
 - **Swiper sees it at once:** the swipe that completes a match returns matched = true and the app shows "It's a match"; the push that follows for the same match_id is ignored
-- **Offline, many devices:** the reader asks Profile service in one call for the user's tokens and the other user's name and first photo; the push goes to every token; APNs keeps the last push per collapse id while offline; on open, GET /matches shows matches with seen_at empty, so a lost push is still seen once, then marked seen
+- **Offline, many devices:** the reader asks Profile service in one call for the user's tokens and the other user's name and first photo; the push goes to every token; APNs keeps only the app's last push while offline; on open, GET /matches shows matches with seen_at empty, so a lost push is still seen once, then marked seen
 
 **Size:** 700 matches/s at peak × 2 users = 1.4k stream records and pushes/s; one reader per stream shard
 

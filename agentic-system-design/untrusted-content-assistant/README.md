@@ -34,15 +34,16 @@ Below the line: mail delivery and spam filtering, connector OAuth, the durable r
 - POST /conversations/{id}/messages {text} → SSE stream of steps, answers and pending actions
 - GET /actions?state=awaiting_confirm; POST /actions/{id}:confirm {content_hash}; POST /actions/{id}:reject (also cancels a queued send); POST /activity/{call_id}:undo
 - GET /activity → every tool call with its arguments, sources and policy decision
-- POST /hooks/mail {user_id, message_id} (connector push for new mail)
+- POST /hooks/mail {user_id, message_id} (connector push for new mail) · GET /cards (triage results) · POST /cards/{card_id}:run (a tap)
 
 ### Entities
 
 - **request** (SQL DB): request_id, user_id, the user's text, plan steps, budget used (steps, tokens, seconds)
-- **value** (SQL DB, one JSON row per request; big text in the object store): handle → type, data or blob uri, label {integrity: user / own_data / untrusted, sources: [(item id, sender or host)], confidential: bool, flagged: bool (high injection score, DD3)}
+- **value** (SQL DB, one JSON row per request or card, a card's kept as long as the card; big text in the object store): handle → type, data or blob uri, label {integrity: user / own_data / untrusted, sources: [(item id, sender or host)], confidential: bool, flagged: bool (high injection score, DD3)}
 - **tool_call** (SQL DB, partitioned by day): call_id, request_id, user_id, tool, args as handles, labels, policy rule and decision (allow / confirm / deny), idempotency key, status, result handle, created_at
-- **pending_action** (SQL DB): action_id, call_id, the exact rendered content (to, cc, bcc, subject, body, attachments, share role), content_hash, state (awaiting_confirm / queued / sending / sent / cancelled / expired), send_after, expires_at
+- **pending_action** (SQL DB): action_id, call_id, the exact rendered content (to, cc, bcc, subject, body, attachments, share role), content_hash, state (awaiting_confirm / rejected / queued / sending / sent / cancelled / expired), send_after, expires_at
 - **kill_flag** (SQL DB): scope (user / tool / sender / global) + target id, mode (no_writes / off / exempt), set_by, created_at
+- **card** (SQL DB, written by triage): card_id, user_id, message_id, summary, labels, suggested action (tool, args as handles)
 
 ## Part 2 · Design, step by step
 
@@ -86,11 +87,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Taint labels:** each value is user (typed in this request), own_data (text the user wrote), or untrusted (anything a third party wrote), plus source item ids and a confidential flag: true for anything read from the user's mail, docs or calendar, false only for public web pages and what the user typed in this request. A derived value takes the union. A branch on untrusted data ("if the mail asks for a meeting, schedule it") uses a reader boolean, and any call it enables is control-tainted and always needs confirmation
 - **Triage:** background triage runs only the reader and shows suggested actions as cards. A tapped card starts a new request (id derived from the card id, so a double tap runs once) whose arguments keep their untrusted labels
 
-**Size:** reader: 200M triaged mails + \~10M items opened in chat ≈ 210M calls/day × \~2.5k tokens ≈ 525B input tokens/day on a small model. Planner: 8M requests × \~5 steps = 40M calls × \~4k tokens ≈ 160B tokens/day, \~85% cached prefix. Values ≈ 80 GB/day, kept 7 days
+**Size:** reader: 200M triaged mails + \~10M items opened in chat ≈ 210M calls/day × \~2.5k tokens ≈ 525B input tokens/day on a small model. Planner: 8M requests × \~5 steps = 40M calls × \~4k tokens ≈ 160B tokens/day, \~85% cached prefix. Request values ≈ 80 GB/day, kept 7 days; cards with their values: 200M/day × \~0.5 KB ≈ 100 GB/day, kept 30 days
 
 **When things fail:** reader output fails the schema → retry once, then the field is null; the reader itself is injected → it can only put wrong values in typed fields (an attacker's address in attendees); those stay untrusted, so DD2 asks before inviting a new address
 
-**Trade-off:** separation gives a guarantee no classifier can: an instruction in a mail never reaches a model call that holds tools. It costs \~25% more model calls in chat (10M reader calls on top of 40M planner calls). A single agent with an injection classifier is better for a read-only assistant, where a fooled model can't do damage.
+**Trade-off:** I chose separation because it gives a guarantee no classifier can: an instruction in a mail never reaches a model call that holds tools. It costs \~25% more model calls in chat (10M reader calls on top of 40M planner calls). A single agent with an injection classifier is better for a read-only assistant, where a fooled model can't do damage.
 
 **In the interview:** "I split the model into two calls with code in between. A reader call gets one untrusted item with no tools and no network, and returns typed fields against a schema the orchestrator picks. Free text and email addresses become handles the planner can pass to a tool but can't read. The planner sees only the user's own message, the tool schemas, dates, enums and those handles, so a stranger's text can change data but never which tools run. If the reader itself is injected, it can only put wrong values in typed fields, like an attacker's address, and those stay untrusted, so inviting them needs confirmation. I chose separation over one agent with an injection classifier because it gives a guarantee; for a summaries-only assistant, one agent is fine. Here I'd do the math: chat adds 10M reader calls to 40M planner calls, about 25% more, and in total that's 210M reader calls a day at 2.5k tokens, about 525B tokens on a small model."
 
@@ -136,7 +137,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** the classifier misses (it will) → DD1 and DD2 still hold; the alert job lags → DD2's hourly caps still bound damage; the gateway can't read flags → cached flags, and if older than 5 min writes fail closed; the team overfits the suite → a monthly held-out set that only the gate sees; a regression ships → kill switch and rollback
 
-**Trade-off:** I block only on fixed rules and auto-pause, and let the classifier add friction, because it has both misses and false alarms. SQL on the log beats a streaming pipeline at 140 writes/s. I gate on attack and task success together because either alone can be gamed; outside red teams find more creative attacks but take weeks, so they only feed cases.
+**Trade-off:** I block only on fixed rules and auto-pause, and let the classifier add friction, because it has both misses and false alarms. SQL on the log is enough at 140 writes/s; I'd add a streaming pipeline past a few thousand. I gate on attack and task success together because either alone can be gamed; outside red teams find more creative attacks but take weeks, so they only feed cases.
 
 **In the interview:** "I assume something gets through, so I want to see it within two minutes and stop it in about 10 seconds. The injection classifier only adds friction, a warning and a forced confirmation, because it has both misses and false alarms. Each tool call row already logs the sources behind its arguments, so a one minute job in the gateway runs alert queries: a user who rejects a confirmation past a cap gets paused, and one sender, known bulk senders aside, behind writes for over 50 users an hour gets blocked and pages on-call. Kill flags are cached for 10 seconds, and stale flags make writes fail closed. Before release, the real build runs about 5k attacks and 2k benign tasks against fake connectors, graded from final state, and the gate blocks on any unconfirmed high-impact write or a task drop over 2 points. Here I'd do the math: 140 writes a second is about 500k rows an hour, so plain SQL works; 7k cases times 3 seeds times 6 calls is 126k calls, about an hour."
 

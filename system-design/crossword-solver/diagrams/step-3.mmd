@@ -7,7 +7,8 @@ PG -- "lease: SKIP LOCKED, oldest first" --> W[Solver workers: candidates, bitse
 W -- "exact clue match counts" --> PG
 W -- "one clue batch per job" --> GPU[Clue model on GPUs: top 200 per clue]
 W -- "latest fill, solution: compare-and-set" --> RC
-W -- "final solution" --> OBJ[(Object store: word list, solutions)]
+W -- "complete solution" --> OBJ[(Object store: word list, solutions)]
+API -- "solution on a Redis miss" --> OBJ
 OBJ -- "load word list" --> W
 classDef new stroke:#f60,stroke-width:3px
 class API,RC,PG,W,OBJ new

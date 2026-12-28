@@ -89,7 +89,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Added:** Connectors, a job table in the Document store (Postgres), Ingestion workers, S3
 
-- Uploads and connectors (webhooks + delta sync every few minutes) insert a job row (doc_id, version, op, priority); workers claim with SKIP LOCKED and a \~10 min lease
+- Uploads (the file is saved to S3 first) and connectors (webhooks + delta sync every few minutes) insert a job row (doc_id, version, op, priority); workers claim with SKIP LOCKED and a \~10 min lease
 - Versions = source modified time + our sequence; a job older than the live version is dropped
 - Worker: fetch to S3, parse, \~500-token chunks, embed in GPU batches, upsert. Big files run as page-range jobs: a part decrements the parent's remaining-parts counter in the same transaction that moves it to done (once, so a retry can't double-count); flip at 0
 - Idempotent by (doc_id, version): chunk ids are doc_id#version#n, so a retry rewrites the same rows. Once the index acks the write (every in-rotation replica has it, DD4), flip with a compare (WHERE live_version < v); then the old chunks are deleted; queries drop non-live versions

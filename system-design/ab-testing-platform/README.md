@@ -48,7 +48,7 @@ Auth: company SSO for the console; services read the snapshot with their service
 
 **Core**
 
-- **experiment** (Config DB): exp_id PK, layer_id, salt, status, version, variants (name, weight, params), allocation_pct, targeting rule, primary metric, mde, users_per_arm (computed), guardrails, start_at, end_at (computed)
+- **experiment** (Config DB): exp_id PK, name (unique among running experiments), layer_id, salt, status, version, variants (name, weight, params), allocation_pct, targeting rule, primary metric, mde, users_per_arm (computed), guardrails, start_at, end_at (computed)
 - **exposure** (log): user_id, exp_id, variant, config_version, ts
 - **product event** (log, already exists): user_id, event name, value, ts
 
@@ -57,7 +57,7 @@ Auth: company SSO for the console; services read the snapshot with their service
 - **layer** (DD1, Config DB): layer_id PK, salt, bucket map (10,000 buckets → exp_id, or free with the date it was freed; the only record of who owns which buckets)
 - **config snapshot** (DD1, S3): every running experiment and layer, one JSON per environment, with config_version
 - **assignment, user-day metric** (DD2, warehouse): (exp_id, user_id) → variant, first_ts, running x and pre-period y per metric (y: DD3); (date, user_id, metric_id) → value
-- **result** (DD2–DD4, Config DB): (exp_id, metric_id, variant, date, source: batch / stream) → n, Σx, Σx², Σy, Σy², Σxy (y = pre-period value, DD3)
+- **result** (DD2–DD4, Config DB): (exp_id, metric_id, variant, date, source: batch / stream) → n, Σx, Σx², Σy, Σy², Σxy (y = pre-period value, DD3), delta, CI, SRM flag
 
 ## Part 2 · Design, step by step
 
@@ -100,7 +100,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Hash:** bucket = hash(layer_salt, user_id) mod 10,000 picks the experiment that owns that bucket in the layer; then hash(exp_salt, user_id) mod 10,000 against the variant weights picks the variant. Same 64-bit hash (xxHash) in every SDK language, with shared test vectors, so Java and Python agree. No per-user storage: assignment is a pure function of user_id and the config
 - **Layers:** experiments that change the same page or parameter share a layer and get disjoint bucket ranges, so a user is in at most one of them. Different layers use different salts, so they are independent, and a user is in one experiment per layer across many layers. Each parameter belongs to one layer, so two experiments never set it for the same user
-- **Ramp:** an experiment owns the buckets the layer's map gives it; ramping 5% → 20% adds free buckets. The variant hash doesn't change, so users already in stay in their variant and both arms grow equally. Changing weights mid-run would move users, so it means a new version with a new exp_salt and fresh results. Freed buckets wait 2 weeks before reuse, so the last experiment's effect doesn't carry over
+- **Ramp:** an experiment owns the buckets the layer's map gives it; ramping 5% → 20% adds free buckets. The variant hash doesn't change, so users already in stay in their variant and both arms grow equally. Changing weights mid-run would move users, so it means a new experiment (new exp_id and exp_salt) with fresh results. Freed buckets wait 2 weeks before reuse, so the last experiment's effect doesn't carry over
 - **Allocation race:** the Experiment service locks the layer row (SELECT … FOR UPDATE), checks the buckets are free, writes the experiment and bumps config_version in one transaction, so two experiments can't claim the same buckets
 - **Snapshot:** a publisher loop in the Experiment service, at most every 30 s, rebuilds the whole snapshot from the Config DB and writes it to S3 with its config_version, only if that is higher than the object's (PUT with If-Match on the ETag it read), so a slow second instance can't overwrite a newer snapshot. The SDK polls every 30 s with If-None-Match (ETag), validates the JSON, swaps it in atomically, keeps a copy on local disk for restarts, and ignores a version older than the one it has
 - **Targeting:** rules on attributes the caller passes (country, platform, app version) run in the SDK; a user who doesn't match gets the default and no exposure

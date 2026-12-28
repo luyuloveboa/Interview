@@ -23,7 +23,7 @@ Below the line: ranking quality, loyalty programs, split payments, visa rules, f
 
 ### Non-functional requirements
 
-- **Correct money:** a user is charged only for an itinerary and total they approved, and never twice for one booking, including after crashes, retries and double taps; checked by a daily reconciliation with zero tolerance
+- **Correct money:** a user is charged only for an itinerary and total they approved, and never twice for one booking, including after crashes, retries and double taps; checked by an hourly reconciliation with zero tolerance
 - **Safe:** the model can't book, cancel or pay; text from partners (hotel descriptions, reviews) can't trigger a write; passport and card data never enter a prompt
 - **Responsive:** first reply token < 2 s; a turn with searches < 10 s p95; a booking confirmed < 60 s p95
 - **Resilient:** a slow or failing partner shrinks the options, it doesn't fail the chat; a failed leg never leaves the user charged for half a trip without being told
@@ -32,7 +32,7 @@ Below the line: ranking quality, loyalty programs, split payments, visa rules, f
 ### API
 
 - POST /chats → chat_id; POST /chats/{id}/messages {text} → streamed reply (SSE) with itinerary cards that carry a quote_id
-- POST /quotes/{quote_id}:approve {quote_hash, traveler_ids, payment_method_id} + Idempotency-Key → booking_id
+- POST /quotes/{quote_id}:approve {quote_hash, traveler_ids, payment_method_id} → booking_id (a repeat returns the same one)
 - GET /bookings/{id} → state, steps, confirmations; POST /bookings/{id}/changes {change_quote_id, quote_hash} (cancel or rebook)
 - POST /partner-webhooks/{partner} (schedule changes, cancellations)
 

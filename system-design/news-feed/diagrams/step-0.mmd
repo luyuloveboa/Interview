@@ -3,7 +3,7 @@ CL[Clients: web · mobile apps] <-- "feed page" --> FS[Feed service: pulls follo
 CL -- "post" --> PS[Post service: create · read posts]
 CL -- "follow" --> FL[Follow service: follow · unfollow]
 FS -- "posts" --> PS
-FS -- "who I follow" --> FDB[(Follows DB: DynamoDB, follows + GSI · users)]
+FS -- "who I follow · author names" --> FDB[(Follows DB: DynamoDB, follows + GSI · users)]
 PS <-- "read · write" --> PDB[(Posts DB: DynamoDB, by post · by author)]
 FL -- "write" --> FDB
 classDef ext fill:#fff,stroke:#8c8c8c
