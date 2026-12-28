@@ -37,6 +37,8 @@ Below the line: negotiating with the counterparty, drafting contracts from scrat
 - POST /edits/{edit_id}:decide {accept | reject | modify | confirm (second lawyer, DD3), new_text?, reason?}
 - GET /reviews/{review_id}/export → document with accepted edits as tracked changes and comments
 
+Auth: the firm's SSO → user_id, firm_id; another firm's id returns 404 (DD2)
+
 ### Entities
 
 - **clause** (relational DB): contract_id, version, clause_id, section number, heading, text, start/end offsets in the extracted text, embedding

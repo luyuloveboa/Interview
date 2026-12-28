@@ -40,6 +40,8 @@ Below the line: real-time co-editing, evaluation datasets and batch runs, execut
 - POST /prompts/{id}/shares {version_id?} → link · GET /shares/{token} → prompt_id, version_id, manifest · DELETE /shares/{id} (revoke)
 - Blob upload and part reads (POST /blobs:check, GET /prompts/{id}/parts/{hash}) are added in DD2
 
+Auth: user session → user_id and the current workspace_id, which new prompts, forks and /blobs:check use; every other call checks that the prompt is in it, except reads with a share token
+
 ### Entities
 
 IDs (prompt_id, version_id, group_id) are ULIDs with the workspace's shard as a prefix, and run_id = group_id + column number (DD3), so a route keyed by any of them goes straight to its shard

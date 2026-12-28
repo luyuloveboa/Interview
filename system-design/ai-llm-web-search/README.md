@@ -123,6 +123,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** \~60% page hits → \~160k fetches/s; \~200M hot pages × \~10 KB compressed ≈ 2 TB → \~40 shards × 64 GB, plus replicas; \~25% search hits → \~37k provider calls/s
 
+**Cost:** \~0.75 provider searches per call at an assumed $5 per 1,000 ≈ $0.004, plus ≈ $0.009 for the model to read our 3k tokens at $3 per 1M: ≈ $0.013 a call, so search-cache hits and a tight token budget are what save money
+
 **When things fail:** a cache shard down → its keys miss and go to fetchers (more load, still correct); a fetcher down → its domains move to its ring neighbor
 
 **Trade-off:** I chose Redis keyed by URL with per-type TTLs because a pipelined lookup is \~2 ms and domain routing gives coalescing for free. A disk-backed store (S3 or Cassandra) is cheaper per TB and better for a long tail kept for days; I'd add it if the hit rate kept climbing as the cache grew past \~2 TB (a long tail worth keeping).

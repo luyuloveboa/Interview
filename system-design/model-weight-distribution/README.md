@@ -46,6 +46,8 @@ Below the line: loading weights into GPUs and shifting traffic (that is a rollou
 - Tracker → coordinator, every \~10 s: {dist_id, dc, pieces held (summed from announce bitmaps), download rate, node_ids heard from since the last summary} (DD3)
 - GET /pieces/{artifact_id}/{index} → 256 MB piece (served by every agent from page cache or local disk, range requests allowed)
 
+Auth: operators by SSO; agents, tracker and coordinator talk over mTLS, and a node_id must match the machine's certificate
+
 ### Entities
 
 **Core** (Distribution DB = Postgres in the coordinator)

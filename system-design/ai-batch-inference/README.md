@@ -46,7 +46,7 @@ Auth: tenant API keys; files and batches belong to one tenant
 
 **Core**
 
-- **batch**: batch_id, tenant_id, input file, model, deadline (created_at + 24 h), status, updated_at, request total, counts (pending, succeeded, failed, expired, cancelled; while in progress GET sums the shards' succeeded / failed counters and pending = total minus both; the finalizer writes the final counts), output and error file ids
+- **batch**: batch_id, tenant_id, input file, model version (pinned when the file, which names one model, is validated; a rollout keeps the old version serving until its batches end, ≤ 24 h), deadline (created_at + 24 h), status, updated_at, request total, counts (pending, succeeded, failed, expired, cancelled; while in progress GET sums the shards' succeeded / failed counters and pending = total minus both; the finalizer writes the final counts), output and error file ids
 - **request**: (batch_id, custom_id) → shard, status (pending → succeeded / failed / expired / cancelled; the in-flight state is the shard's lease), attempts, result chunk, tokens billed (set once, in the commit that moves it to succeeded, DD4)
 
 **Used by the deep dives**
@@ -111,6 +111,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Changed:** batch requests run on the same inference fleet at low priority; each worker adapts its own concurrency
 
 - Two classes in the engine: each replica's continuous-batching scheduler admits online requests first and fills spare slots with batch requests, capped at \~50% of the KV cache and by a per-step batch token budget that keeps online time per output token and time to first token at their SLO (batch prefill is chunked). When online load rises, batch sequences are preempted at once (KV evicted, recomputed later); when batch slots are full the replica answers 429
+- Same safety checks: workers enter the fleet through its normal front door, so prompts are moderated before a GPU sees them and outputs before they are stored, as in [LLM Inference Serving](../llm-inference-serving/README.md); a filtered request ends as failed, with no retry and no charge, and shows content_filtered in the errors file
 - AIMD per worker: +1 in-flight batch request every few seconds of success, halve on a 429 or rising queue depth (as in TCP), so batch traffic grows at night and shrinks at peak with no central controller
 - Size: \~115k output + \~460k prefill tokens/s on average. A 70B-class 8-GPU replica at large batch does \~10k output and \~25k prefill tokens/s, so \~30 replicas (prefill + decode share replicas), fewer with prefix reuse: a small slice of the idle half of an online fleet of a few hundred replicas
 
@@ -118,7 +119,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose engine priority + per-worker AIMD: the engine already knows its spare capacity, and backoff needs no extra service. A central Capacity controller handing out a batch budget is better when many batch products must split capacity by policy; I'd add one if workers' backoff oscillates or starves one product.
 
-**In the interview:** "Batch runs on the online fleet at low priority. Each replica's scheduler admits online requests first and fills spare slots with batch work, capped at about 50% of the KV cache and by a per-step batch token budget, so online token latency stays at its SLO; when online load rises, batch sequences are preempted at once, and a full replica answers 429. Workers run AIMD: add one in-flight request every few seconds of success, halve on a 429 or rising queue depth, so batch grows at night and shrinks at peak. A misbehaving worker can only fill that budget. I chose engine priority plus AIMD over a central capacity controller because the engine already knows its spare capacity; I'd add one if many batch products must split capacity by policy. Here I'd do the math: about 115k output and 460k prefill tokens a second, at about 10k and 25k per 8 GPU replica, is about 30 replicas, a small slice of the idle half of a few hundred."
+**In the interview:** "Batch runs on the online fleet at low priority. Each replica's scheduler admits online requests first and fills spare slots with batch work, capped at about 50% of the KV cache and by a per-step batch token budget, so online token latency stays at its SLO; when online load rises, batch sequences are preempted at once, and a full replica answers 429. Workers run AIMD: add one in-flight request every few seconds of success, halve on a 429 or rising queue depth, so batch grows at night and shrinks at peak. A misbehaving worker can only fill that budget. Batch goes through the same moderation as online, and a filtered request lands in the errors file. I chose engine priority plus AIMD over a central capacity controller because the engine already knows its spare capacity; I'd add one if many batch products must split capacity by policy. Here I'd do the math: about 115k output and 460k prefill tokens a second, at about 10k and 25k per 8 GPU replica, is about 30 replicas, a small slice of the idle half of a few hundred."
 
 ### Step 3 · DD3 Meet every 24 h deadline
 
@@ -132,7 +133,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Order: the claim Query returns open shards sorted by deadline (with equal 24 h windows, oldest batch first); a worker picks at random among the first \~20 to avoid racing. A batch is at most 50k requests (≤ \~50 shards), so one batch can't take every worker, and older batches always go first
 - Backlog due: a metric of estimated tokens due in the next \~6 h (deadline minus a \~30 min finalization margin) vs recent batch throughput; when it projects a miss, an autoscale rule adds reserved batch replicas and an alert pages
-- Prefix grouping: requests sharing a long prefix are in the same shard; workers route by prefix hash to one replica, so its KV cache is computed once and reused
+- Prefix grouping: requests sharing a long prefix are in the same shard; workers pass the prefix hash to the front door, which routes them to one replica, so its KV cache is computed once and reused
 - Expiry: the \~5 min sweep (DD4) finds batches past their 24 h deadline and runs the expiry path: unfinished requests become expired, not charged
 
 **When things fail:** the fleet is short for hours → the alert fires and replicas are added; if still short, the oldest deadlines are met first and the rest expire uncharged

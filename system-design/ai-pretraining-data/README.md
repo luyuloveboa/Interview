@@ -118,7 +118,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - Exact first: URL dedup across snapshots, then a hash of normalized text
 - Per doc: 5-word shingles → 112 MinHash values; P(two values match) = the docs' Jaccard similarity
-- LSH: 14 bands × 8 rows; docs sharing a whole band are candidates. Jaccard 0.8 → caught 92%, 0.5 → 5%
+- LSH: 14 bands × 8 rows; docs sharing a whole band count as duplicates, with no second check. Jaccard 0.8 → caught 92%, 0.5 → 5%
 - Shuffle by (band, band hash); in each bucket emit an edge from every doc to the bucket's smallest doc id (a star, so a 1M-doc bucket is 1M edges, not 10¹²)
 - Union-find over the edges with dense integer ids, set in the signature pass: the part file's start offset (a prefix sum of the input parts' row counts, read from their file footers at job start, since a listing gives only sizes) + row number, so numbering needs no shuffle; keep one doc per component (newest snapshot; ties → smallest doc_id) and write a versioned drop list, mapped back to doc_ids; later stages anti-join it, nothing is rewritten
 
@@ -126,9 +126,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** union-find machine dies → rerun from the edge files; a huge boilerplate bucket → star edges keep it linear
 
-**Trade-off:** I chose MinHash LSH with single-machine union-find because it's one Spark shuffle and 10B ids fit in 80 GB. Exact-substring dedup (suffix arrays) also removes repeated paragraphs inside docs, better when boilerplate within pages matters; past \~50B docs, or if \~4 h no longer fits, I'd partition union-find by hash(doc_id) and merge component ids in a second pass.
+**Trade-off:** I chose MinHash LSH with single-machine union-find because it's one Spark shuffle and 10B ids fit in 80 GB. Exact-substring dedup (suffix arrays) also removes repeated paragraphs inside docs, better when boilerplate within pages matters. Band matches aren't checked again, as in FineWeb, so some pairs near 0.5 merge too; comparing real similarity before linking, as Olmo 3 does, is better when good data is scarce, at the cost of a much bigger shuffle. Past \~50B docs, or if \~4 h no longer fits, I'd partition union-find by hash(doc_id) and merge component ids in a second pass.
 
-**In the interview:** "After exact dedup by URL and text hash, about 10B docs remain. For each doc I take 5-word shingles and 112 MinHash values, then band them 14 by 8: docs sharing a whole band are candidates, which catches 92% of pairs at 0.8 similarity and only 5% at 0.5. I shuffle by band hash and in each bucket emit edges from every doc to the bucket's smallest id, a star, so a million-doc bucket is a million edges, not a trillion. Union-find on one big-memory machine keeps one doc per component and writes a versioned drop list. I chose MinHash over suffix-array dedup because it's one shuffle; suffix arrays win when repeated paragraphs inside pages matter. If the union-find machine dies, I rerun from the edge files. Here I'd do the math: 10B ids at 8 bytes is 80 GB of RAM, and up to 140B edges at 10M a second is about 4 hours; past about 50B docs I'd partition union-find."
+**In the interview:** "After exact dedup by URL and text hash, about 10B docs remain. For each doc I take 5-word shingles and 112 MinHash values, then band them 14 by 8: docs sharing a whole band count as duplicates, which catches 92% of pairs at 0.8 similarity and only 5% at 0.5. I shuffle by band hash and in each bucket emit edges from every doc to the bucket's smallest id, a star, so a million-doc bucket is a million edges, not a trillion. Union-find on one big-memory machine keeps one doc per component and writes a versioned drop list. I chose MinHash over suffix-array dedup because it's one shuffle; suffix arrays win when repeated paragraphs inside pages matter. If the union-find machine dies, I rerun from the edge files. Here I'd do the math: 10B ids at 8 bytes is 80 GB of RAM, and up to 140B edges at 10M a second is about 4 hours; past about 50B docs I'd partition union-find."
 
 ### Step 3 · DD3 Filters, mixture, versioned manifests
 

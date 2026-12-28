@@ -51,6 +51,7 @@ Auth: SSO (SAML / OIDC) → user_id, org_id; the user's groups come from the org
 **Used by the deep dives**
 
 - **ingest job** (DD1, Document store): (doc_id, version, op) → priority (ACL changes first), status, lease_until, attempts, error; large files split into page-range jobs (remaining-parts counter on the parent row)
+- **answer log** (DD3, Document store): answer_id, user_id, question, chunk ids and versions, ACL sets, model and prompt version, created_at
 
 ## Part 2 · Design, step by step
 
@@ -117,7 +118,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - Two searches in parallel: approximate nearest neighbors (HNSW) on embeddings, and BM25 keyword search; \~50 candidates each, merged with reciprocal rank fusion
 - A cross-encoder reranker scores the \~100 candidates against the question (\~50 ms on GPU) and keeps the top \~8, dropping near-duplicates (same doc, overlapping text)
 - The prompt lists the passages numbered [1]…[8] with titles; the model answers only from them, cites by number, treats their text as data (not instructions), and says so when they don't contain the answer
-- After generation, every [n] must point at a passage that was given and a quoted span must actually appear in it; failures are flagged in the UI. Checking each sentence with an entailment model is an optional extension
+- Before a sentence is streamed, code checks that every [n] in it points at a passage that was given and that the quoted span really appears there; a sentence that fails is dropped, and if nothing is left the answer says the documents don't cover it. Checking each sentence with an entailment model is an optional extension
+- Quality bar: \~500 real questions labelled with the passages that answer them, some with no answer in the documents. Every change to chunking, model or prompt must keep recall@8 ≥ 90% and right refusals ≥ 95%; one passage shown to a user without access blocks the release
 
 **Size:** rerank input = 1k q/s × \~100 candidates × \~500 tokens ≈ 50M tokens/s, 100× the ingest embedding load; a small cross-encoder at \~1M tokens/s per GPU (assumed) ≈ 50 GPUs, the biggest GPU line we run, and one question's 50k tokens take the \~50 ms in the latency budget; reranking the top \~50 instead halves it
 
@@ -125,7 +127,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Trade-off:** I chose hybrid search, a reranker and a mechanical citation check because they're standard parts and keep retrieval \~210 ms. An entailment model per sentence catches claims a real citation doesn't support, better when wrong answers are costly; I'd add it if audits found such citations.
 
-**In the interview:** "I run two searches in parallel: HNSW on embeddings and BM25 for exact terms, about 50 candidates each, merged with reciprocal rank fusion. A cross-encoder reranker scores the 100 and keeps the top 8, dropping near-duplicates. The prompt numbers those passages and tells the model to answer only from them, cite by number, treat their text as data, and say when the answer isn't there. After generation, every citation must point at a passage we gave, and a quoted span must appear in it; failures are flagged. If the reranker is slow or down, I use the top 8 of the fused list. I chose these standard parts over a per-sentence entailment model because they keep retrieval fast; I'd add entailment if audits found citations that don't support their claims. Here I'd do the math: rerank reads 1k questions times 100 candidates times 500 tokens, about 50M tokens a second, so roughly 50 GPUs at an assumed 1M tokens each, and about 50 ms of a 210 ms retrieval."
+**In the interview:** "I run two searches in parallel: HNSW on embeddings and BM25 for exact terms, about 50 candidates each, merged with reciprocal rank fusion. A cross-encoder reranker scores the 100 and keeps the top 8, dropping near-duplicates. The prompt numbers those passages and tells the model to answer only from them, cite by number, treat their text as data, and say when the answer isn't there. Before a sentence is streamed, its citation must point at a passage we gave and the quoted span must appear in it, or the sentence is dropped. A set of 500 labelled questions guards recall on every change. If the reranker is slow or down, I use the top 8 of the fused list. I chose these standard parts over a per-sentence entailment model because they keep retrieval fast; I'd add entailment if audits found citations that don't support their claims. Here I'd do the math: rerank reads 1k questions times 100 candidates times 500 tokens, about 50M tokens a second, so roughly 50 GPUs at an assumed 1M tokens each, and about 50 ms of a 210 ms retrieval."
 
 ### Step 3 · DD3 Permissions: filter in the index, check again
 
@@ -167,7 +169,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Size:** per chunk ≈ 1,024 B (8-bit) + \~128 B HNSW links + \~100 B ids/ACL ≈ 1.3 KB → \~1.3 TB (BM25 postings live on disk, in page cache). At \~80 GB per shard (128 GB nodes) → \~16 shards × \~62M chunks, 2 replicas → 32 index nodes; full vectors on disk ≈ 250 GB/shard, and chunk text (\~2 KB each) ≈ 125 GB/shard beside them, read only for the \~100 candidates; 1k q/s → \~60 q/s per shard
 
-**Latency:** retrieval ≈ embed \~30 ms + search \~100 ms + readable sets \~10 ms + store check \~20 ms + rerank \~50 ms ≈ 210 ms; LLM first token \~1–2 s for a \~5k-token prompt → ≈ 1.7 s typical, inside 3 s p95; \~5M prompt tokens/s at peak
+**Latency:** retrieval ≈ embed \~30 ms + search \~100 ms + readable sets \~10 ms + store check \~20 ms + rerank \~50 ms ≈ 210 ms; LLM first token \~1–2 s for a \~5k-token prompt + \~0.3 s to finish and check the first sentence → ≈ 2 s typical, inside 3 s p95; \~5M prompt tokens/s at peak
+
+**Cost:** \~5k prompt + \~400 output tokens at an assumed $3 and $15 per 1M ≈ $0.02 a question; our own GPUs and index nodes add well under a cent
 
 **When things fail:** a whole shard down → its orgs' questions fail with a clear error; other orgs are unaffected
 
