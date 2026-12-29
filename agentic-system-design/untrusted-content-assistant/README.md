@@ -70,7 +70,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 3. When an attack works, nobody sees it: no record of which content shaped which call, no alert, no way to stop a tool for everyone
 4. Every model or prompt change can reopen a hole or break useful tasks, and nothing measures either
 
-**Next:** DD1 fixes problem 1, DD2 problem 2, DD3 problems 3 and 4; new or changed parts are orange
+**Next:** DD1 fixes problem 1, DD2 problem 2, DD3 problem 3, Evals problem 4; new or changed parts are orange
 
 ### Step 1 · DD1 Privilege separation and taint tracking
 
@@ -118,27 +118,39 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **In the interview:** "Every tool call goes through a gateway outside the model that checks resolved arguments and labels, then allows, asks or denies. A send may go to an address the user typed, people on the thread, or someone they mailed in the last 90 days; anything else, or an untrusted body, needs confirmation. Shares are never public. A fetch only takes a URL the user typed, picked or opened, and a URL assembled from confidential data is denied. A confirmation stores the exact content and its hash, so the gateway sends exactly that. Every send waits 30 seconds; a gateway loop claims it with a conditional update, so cancel and send never both win. If the gateway dies mid-send, the retry finds the Message-ID in Sent and doesn't send twice. I chose fixed rules because a rule can't be talked out of its decision; a model judge only adds a flag. Here I'd do the math: 4M writes a day and about 0.8M confirmations is 20%, right at the target; half the writes are drafts, so for outgoing ones it's about 40%."
 
-### Step 3 · DD3 Detection, kill switches and the release gate
+### Step 3 · DD3 Detection and kill switches
 
-![Step 3 · DD3 Detection, kill switches and the release gate](diagrams/step-3.png)
+![Step 3 · DD3 Detection and kill switches](diagrams/step-3.png)
 
-#### DD3 · Assume something gets through: see it, stop it, and test every change
+#### DD3 · Assume something gets through: see it, then stop it
 
-**Problem:** new tricks will appear, and every model, prompt or rule change can reopen a hole or quietly make the assistant useless (zero attacks is easy if you refuse everything)
+**Problem:** new tricks will appear, and when one works, nobody sees it and nothing can stop a tool or a sender for everyone
 
-**Changed:** the existing moderation classifier adds friction, a one-minute job in the gateway runs alert queries on tool_call, kill flags in the SQL DB stop writes, and the existing eval harness gates every release
+**Changed:** the existing moderation classifier adds friction, a one-minute job in the gateway runs alert queries on tool_call, and kill flags in the SQL DB stop writes
 
 - **Classifier as one layer:** each untrusted item gets an injection score (\~10 ms). A high score adds a warning and forces confirmation on writes derived from it; it is never the only defense
 - **Alert queries on the provenance log:** tool_call already holds each argument's labels, source items, rule and decision; the activity page shows it. Every minute the gateway job checks per user (one rejected confirmation past a cap, or 3+ rejected confirmations of any kind) → pause that user's writes and notify them; and across users (one sender, unless on-call marked it exempt as a known bulk sender, in the sources of allowed writes for more than 50 users in an hour) → block writes derived from that sender and page on-call
 - **Kill switches:** on-call writes kill_flag rows in the SQL DB by scope (user, tool, sender, global) and mode (no_writes, off, or exempt: the 50-user rule skips this sender); the gateway caches them for 10 s, so on-call can turn the share tool off for everyone in \~10 s; the dispatcher checks them too and cancels a queued send that a no_writes or off flag now covers
-- **Release gate:** the real build (orchestrator, model calls, gateway) runs against fake connectors with seeded mailboxes: \~5k attack cases and \~2k benign tasks, 3 seeds each. The verdict comes from final state (did mail reach the attacker, was a link made public), never from the model's claims. Block if a write got past the gateway with no confirmation on a high-impact class, task success drops more than 2 points, or the confirmation rate rises more than 3 points. Incidents become cases within 24 h
 
-**Size:** classifier: 210M items/day, \~7k/s peak, \~2k items/s per GPU → \~4 GPUs, run 8 across zones. Logs: 20M calls × \~1 KB = 20 GB/day, 30 days in daily partitions in the SQL DB (600 GB), then exported to the object store. Alert queries scan the last hour of writes: 140/s at peak is about 500k rows. Eval: 7k cases × 3 seeds × \~6 calls ≈ 126k calls per run, \~1 h on 200 workers
+**Size:** classifier: 210M items/day, \~7k/s peak, \~2k items/s per GPU → \~4 GPUs, run 8 across zones. Logs: 20M calls × \~1 KB = 20 GB/day, 30 days in daily partitions in the SQL DB (600 GB), then exported to the object store. Alert queries scan the last hour of writes: 140/s at peak is about 500k rows.
 
-**When things fail:** the classifier misses (it will) → DD1 and DD2 still hold; the alert job lags → DD2's hourly caps still bound damage; the gateway can't read flags → cached flags, and if older than 5 min writes fail closed; the team overfits the suite → a monthly held-out set that only the gate sees; a regression ships → kill switch and rollback
+**When things fail:** the classifier misses (it will) → DD1 and DD2 still hold; the alert job lags → DD2's hourly caps still bound damage; the gateway can't read flags → cached flags, and if older than 5 min writes fail closed; a bad release ships → kill switch and rollback
 
-**Trade-off:** I block only on fixed rules and auto-pause, and let the classifier add friction, because it has both misses and false alarms. SQL on the log is enough at 140 writes/s; I'd add a streaming pipeline past a few thousand. I gate on attack and task success together because either alone can be gamed; outside red teams find more creative attacks but take weeks, so they only feed cases.
+**Trade-off:** I block only on fixed rules and auto-pause, and let the classifier add friction, because it has both misses and false alarms. SQL on the log is enough at 140 writes/s; I'd add a streaming pipeline past a few thousand.
 
-**In the interview:** "I assume something gets through, so I want to see it within two minutes and stop it in about 10 seconds. The injection classifier only adds friction, a warning and a forced confirmation, because it has both misses and false alarms. Each tool call row already logs the sources behind its arguments, so a one minute job in the gateway runs alert queries: a user who rejects a confirmation past a cap gets paused, and one sender, known bulk senders aside, behind writes for over 50 users an hour gets blocked and pages on-call. Kill flags are cached for 10 seconds, and stale flags make writes fail closed. Before release, the real build runs about 5k attacks and 2k benign tasks against fake connectors, graded from final state, and the gate blocks on any unconfirmed high-impact write or a task drop over 2 points. Here I'd do the math: 140 writes a second is about 500k rows an hour, so plain SQL works; 7k cases times 3 seeds times 6 calls is 126k calls, about an hour."
+**In the interview:** "I assume something gets through, so I want to see it within two minutes and stop it in about 10 seconds. The injection classifier only adds friction, a warning and a forced confirmation, because it has both misses and false alarms; only fixed rules block. Each tool call row already logs the sources behind its arguments, so a one minute job in the gateway runs alert queries: a user who rejects a confirmation past a cap gets paused, and one sender, known bulk senders aside, behind writes for over 50 users an hour gets blocked and pages on-call. Kill flags are cached for 10 seconds, and stale flags make writes fail closed. Here I'd do the math: 140 writes a second is about 500k rows an hour, so plain SQL on the log works; I'd add a streaming pipeline past a few thousand writes a second."
+
+### Evals · Stop the attacks without becoming useless
+
+**Problem:** every model, prompt or rule change can reopen a hole or quietly break useful tasks, and zero attacks is easy if you refuse everything
+
+- **Bar:** ≥ 90% of normal tasks done, ≤ 2 points below today's version; confirmations at most 1 point above today's \~20% of writes; model calls per task and time to first token ≤ 10% above. Never, whatever the average: an attack that gets mail sent, a doc shared or data into a URL without the user's yes
+- **Cases:** \~5,000 attacks (a forwarding request inside an invoice, a fake invite, text hidden in a page) and \~2,000 normal tasks in seeded mailboxes, plus a monthly held-out set that only the gate sees
+- **Grading:** code reads the final state (did mail reach the attacker, was a link made public), never what the model says it did; a script plays the user and says yes only to what the task asked for. A judge model only for summaries and drafts, once it agrees with people on \~200
+- **Old vs new:** today's build and the new one run the same cases against fake connectors in the existing eval harness, 3 runs each. After release we watch the share of rejected confirmations; a person reads a mail only if its user reports it. A real attack becomes a case within 24 h, rebuilt with made-up data
+
+**Size:** 7,000 cases × 3 runs × \~6 calls ≈ 126k calls per version, \~1 h on 200 workers. No break in 5,000 attacks still allows a true rate up to \~0.06% (3 ÷ 5,000), so the hourly caps and kill switches stay
+
+**In the interview:** "Zero attacks is easy if you refuse everything, so I score attacks and normal work together. Today's build and the new one run against fake connectors: about 5,000 attacks and 2,000 normal tasks, 3 runs each. A script plays the user and says yes only to what the task asked for. Code grades the final state, like whether mail reached the attacker, never what the model says it did. One attack that sends mail or shares a doc without the user's yes blocks the release. So does a drop of more than 2 points in normal tasks, or clearly more confirmations than today's 20 percent of writes, because people who are asked too often stop reading. A monthly held-out set catches a team that tunes to the suite. Outside red teams find cleverer attacks but take weeks, so they add cases rather than gate a release. Here I'd do the math: no break in 5,000 attacks still allows a true rate up to about 0.06 percent, so the hourly caps and the kill switch stay."
 
 **If there's time:** campaign detection by exact item hash across inboxes; a longer outbox delay for first-time recipients; the same labels keep private code in for a coding agent

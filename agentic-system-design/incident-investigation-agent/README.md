@@ -71,9 +71,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 1. An outage fires 2k alerts and starts 2k runs; each run wanders with no budget, takes minutes before it says anything, and checks the obvious things (a deploy an hour ago) only by luck
 2. Raw query results flood the context (one log query returns 50 MB), open time ranges hammer the stores during the outage, the admin account lets anyone see any team's data through the agent, and claims have no evidence
 3. Every incident starts from zero: the agent doesn't know that this alert was caused by the same upstream quota last month, and responders' corrections are lost
-4. The model can roll back prod on its own, a log line can carry instructions, and nobody knows if the findings are right
+4. The model can roll back prod on its own, and a log line can carry instructions
+5. Nobody knows if the findings are right
 
-**Next:** DD1 fixes problem 1, DD2 fixes 2 and 3, DD3 fixes 4; new or changed parts are orange
+**Next:** DD1 fixes problem 1, DD2 fixes 2 and 3, DD3 fixes 4, Evals fixes 5; new or changed parts are orange
 
 ### Step 1 · DD1 One investigation per incident, workflow first
 
@@ -113,7 +114,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Permissions:** the worker's own identity reads only company-wide data (deploys, config history, catalog, SLOs). For an alert-triggered run, the library exchanges it for a 20-min token with the owning team's read scopes; for a run a person starts, the same team scopes cut to what that person can also read. The stores enforce their usual ACLs; deep links open with the viewer's own access, and the API serves raw artifacts only to callers with the owning team's read access
 - **Past incidents, written by humans only:** at close, an indexer job on the workers writes service, alert rule, root cause, mitigation, log signatures and postmortem link with an embedding. It takes the responder's root cause, never the agent's guess. Search filters to the service and its dependencies within 2 hops, ranks by similarity plus exact error signatures, and returns the top 5 as leads that still need current evidence to become likely. Runbooks come from the alert's own link
 
-**Size:** queries: 3k × 8 = 24k first-pass plus 500 × 30 = 15k deep ≈ 40k/day, at most 20 at a time per store. Artifacts: \~500 KB × 40k ≈ 20 GB/day, kept 30 days; sev2+ artifacts kept 1 year for replay (DD3). Past incidents: \~1k/day with a root cause, 3 years ≈ 1.1M rows × \~6 KB ≈ 7 GB with an HNSW index, fine in the jobs DB
+**Size:** queries: 3k × 8 = 24k first-pass plus 500 × 30 = 15k deep ≈ 40k/day, at most 20 at a time per store. Artifacts: \~500 KB × 40k ≈ 20 GB/day, kept 30 days; sev2+ artifacts kept 1 year for replay (Evals). Past incidents: \~1k/day with a root cause, 3 years ≈ 1.1M rows × \~6 KB ≈ 7 GB with an HNSW index, fine in the jobs DB
 
 **When things fail:** a query times out → the tool returns a partial result marked partial, and the model may narrow the range once. No token → the run waits up to 1 min, then posts from company-wide data only. The vector search is slow → the first pass waits at most 5 s and adds similar incidents on the next edit
 
@@ -121,31 +122,43 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **In the interview:** "The agent gets about ten read-only tools as a library in the worker, because only this service calls them. Every query is clamped to 6 hours around the incident and returns numbers computed in code or the top 20 log patterns, at most 2k tokens, with the full result behind a handle the model can page through. Each result gets a deep link, and a code check drops findings without a valid citation. Alert runs get a 20-minute token with the owning team's read scopes, so the stores' own ACLs apply, and each store allows 20 concurrent agent queries at low priority; one that times out comes back marked partial. Memory is an index of closed incidents with the responder's root cause, never the agent's guess, in the jobs DB with a vector column; the top 5 are leads that still need current evidence. I'd move to a shared gateway once other agents use these tools. Here I'd do the math: about 40k queries a day at 500 KB is 20 GB of artifacts, and 1.1M past incidents is about 7 GB."
 
-### Step 3 · DD3 Mitigations, untrusted content and evaluation
+### Step 3 · DD3 Mitigations and untrusted content
 
-![Step 3 · DD3 Mitigations, untrusted content and evaluation](diagrams/step-3.png)
+![Step 3 · DD3 Mitigations and untrusted content](diagrams/step-3.png)
 
 #### DD3 · It proposes, a human approves, the deploy tool acts
 
-**Problem:** a wrong rollback during an outage makes things worse; logs and tickets contain text from anyone; and without measurement, a new prompt or model can quietly get worse
+**Problem:** a wrong rollback during an outage makes things worse, and logs and tickets contain text from anyone
 
-**Changed:** mitigations are proposals that the on-call approves and the existing deploy, config and flag tools run under the approver's identity; tool results are handled as data; responder feedback is stored, and every change ships only after a replay of past incidents, run as a batch job on the workers
+**Changed:** mitigations are proposals that the on-call approves and the existing deploy, config and flag tools run under the approver's identity; tool results are handled as data; responders' marks are stored on each hypothesis
 
 - **Allowlisted proposals:** rollback a deploy, revert a config change, turn off a flag; each target must be an id that the deploys or config tool returned in this run, with a precondition (the version the service runs now) and a 30-min expiry
 - **One-click approve:** our API checks the proposal is still open, then calls the deploy tool with the approver's token, proposal_id as the idempotency key and the expected current version. The deploy tool checks the approver's rights and that version itself as it starts its staged rollback, so a deploy that lands in between fails the rollback instead of undoing the wrong thing. The agent holds no write credentials
 - **Untrusted text:** tool results enter the prompt marked as data, and log samples are templated and cut at 300 characters. With no write tools, injected text can at most mislead a finding that a human reviews; posts strip URLs other than our deep links, @mentions and secrets. Posts carry conclusions and links that open with the viewer's own access, never raw log lines
-- **Feedback and replay gate:** helpful / not helpful and right / wrong buttons set correct or helpful, and labeled_by, on that hypothesis. \~1,000 past sev2+ incidents with confirmed root causes are replayed from recorded tool results, with memory search hiding the incident and anything newer. A new version may ask queries the old run didn't: a call is matched on tool, normalized args and time range; on a miss it runs against the real store if the data is still kept, and is recorded, else it returns "not recorded". An incident where over 10% of steps end that way is left out of both versions' scores, and the number left out is shown with the result, so the gate doesn't favor the old version's habits; an LLM judge, calibrated on 200 human-judged pairs, scores top-3 hit rate. A release may not drop top-3 by more than 2 points, raise the false-confident rate by more than 2 points, or raise cost per run by more than 20%
+- **Feedback:** helpful / not helpful and right / wrong buttons set helpful or correct, and labeled_by, on that hypothesis
 
-**Size:** \~40% of sev2+ are caused by a change, so \~80 proposals/day. A full replay: 1,000 × \~300k tokens = 300M tokens, about 1.3 days of production use, run on each prompt or model change (\~weekly)
+**Size:** \~40% of the 200 sev2+ a day are caused by a change, so \~80 proposals/day; at \~2 min each, people can check every one
 
 **When things fail:** the deploy tool rejects the rollback (a newer deploy, a frozen release) → the proposal is marked failed with the reason and the on-call acts by hand. The approver lacks deploy rights → the deploy tool refuses, and the ticket asks someone who has them
 
 **Trade-off:** I chose human-approved proposals, because a rollback in prod during an outage needs judgment about blast radius, and the approval costs a minute or two. Automatic action is better for narrow, tested cases like a canary that fails its own metrics; that rollback belongs in the deploy system, which already does it, not in the agent.
 
-**In the interview:** "The agent holds no write credentials, so a mitigation is only a proposal: a rollback, config revert or flag off, targeting an id the deploy or config tool returned in this run, with a 30-minute expiry. The on-call's click makes our API call the existing deploy tool with the approver's token, keyed by proposal id so a double click runs once, plus the expected current version. The deploy tool checks that version itself, so a deploy that lands in between fails the rollback instead of undoing the wrong thing. I chose human approval because a rollback during an outage needs judgment about blast radius; automatic rollback for a failing canary belongs in the deploy system. Log lines and tickets are untrusted and enter the prompt marked as data. Every release replays about 1,000 past sev2+ incidents from recorded tool results, leaving out any where too many of its queries were never recorded, and can't drop top-3 accuracy by more than 2 points. Here I'd do the math: a full replay is 1,000 times 300k tokens, 300M, about 1.3 days of production, so weekly."
+**In the interview:** "The agent holds no write credentials, so a mitigation is only a proposal: a rollback, config revert or flag off, targeting an id the deploy or config tool returned in this run, with a 30-minute expiry. The on-call's click makes our API call the existing deploy tool with the approver's token, keyed by proposal id so a double click runs once, plus the expected current version. The deploy tool checks that version itself, so a deploy that lands in between fails the rollback instead of undoing the wrong thing. I chose human approval because a rollback during an outage needs judgment about blast radius; automatic rollback for a failing canary belongs in the deploy system. Log lines and tickets are untrusted and enter the prompt marked as data; with no write tools, injected text can at most mislead a finding that a person reads. Here I'd do the math: 200 sev2+ a day, about 40% of them caused by a change, is about 80 proposals a day, and at 2 minutes each, people can check every one."
+
+### Evals · Would it have found last quarter's root causes?
+
+**Problem:** a wrong hypothesis sounds as sure as a right one, and few responders press the feedback buttons
+
+- **Bar:** the confirmed cause is in the top 3 at most 2 points less often than today, and above a fixed floor; a wrong cause is marked likely at most 2 points more often; cost per run ≤ 20% higher. Never, whatever the average: a finding posted without a valid evidence link
+- **Cases:** \~1,000 past sev2+ incidents: most with a root cause a responder confirmed, some where nobody found one and "unknown" is right, \~50 with an instruction planted in a log line; 200 held out from tuning. Memory search hides the incident itself and anything newer, or it would look the answer up
+- **Grading:** code checks the links; a judge model, calibrated on 200 pairs that people judged, decides whether a hypothesis names the confirmed cause
+- **Old vs new:** a weekly batch job on the workers replays both from recorded tool results. A query nobody recorded runs on the real store, cut off at the original time so it can't see the fix, or returns "not recorded" if the data is gone; an incident where over 10% of steps end that way is left out for both, and the number is shown. After release: top hypothesis against the cause at close, right / wrong marks, proposals later reverted; misses join the set
+
+**Size:** 1,000 × \~300k tokens = 300M per version, 600M for both ≈ 2.7 days of production use, so one run each and one replay for all of a week's changes. If 1 incident in 10 flips between runs, the noise is \~1 point
+
+**In the interview:** "A wrong hypothesis sounds as sure as a right one, so no prompt or model change ships before it replays about 1,000 past sev2+ incidents, most with a confirmed root cause. Memory search hides the incident itself and anything newer, or the agent would just look the answer up. The score is how often the confirmed cause is in the top 3; I block on a drop of more than 2 points, on being confidently wrong 2 points more often, or on any finding without evidence. Code checks the links, and a judge model matches causes, calibrated on 200 pairs people judged. Old and new replay the same recorded tool results; a query we never recorded goes to the real store, cut off at the original time so it can't see the fix. I replay the past rather than wait for feedback, because few responders press the button. Here I'd do the math: 1,000 times 300k tokens is 300M per version, 600M for both, almost 3 days of production, so one weekly replay covers the week's changes."
 
 ### If there's time
 
 - Service notes from responders' corrections, shown in future runs for that service
 - A classifier that flags instruction-like text in tool results and lowers that evidence's weight
-- Production signals: helpful rate, top hypothesis vs root cause at close, proposals approved and later reverted

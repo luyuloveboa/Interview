@@ -4,11 +4,11 @@ IS -- "opened; closed with root cause" --> API[Investigation API: feedback, appr
 API -- "insert, feedback, proposals" --> DB[(Jobs DB: runs, past incidents, proposals, hypothesis feedback)]
 API -- "dependency graph" --> OB[Observability stores: metrics, logs, deploys, catalog]
 API -- "raw artifacts, team readers only" --> OS
-W[Workers x3: no write creds, results as data, replay gate job] -- "claim sev2+ first, evidence, past-incident rows" --> DB
+W[Workers x3: no write creds, results as data] -- "claim sev2+ first, evidence, past-incident rows" --> DB
 W -- "LLM calls" --> LLM[LLM gateway]
 W -- "team read-scope token" --> ID[Identity service: token exchange]
 W -- "bounded, low-priority queries" --> OB
-W -- "full and recorded results" --> OS[(Object store: artifacts)]
+W -- "full results by handle" --> OS[(Object store: artifacts)]
 W -- "runbook from alert link" --> RB[Runbook wiki: page linked from the alert]
 W -- "findings, proposal" --> TK[Incident ticket and channel: responders]
 TK -- "on-call approves, feedback" --> API

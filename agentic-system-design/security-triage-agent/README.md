@@ -4,7 +4,7 @@
 
 PDF: [security-triage-agent.pdf](security-triage-agent.pdf)
 
-> Part 2 · Design: tenants' cloud logs are normalized and appended to a log partitioned by tenant and entity; a stream processor runs stateless rules and stateful event-time detectors with checkpointed local state and turns \~1.7B events/day into \~200k signals; signals are grouped into cases in the SQL cases DB, which is also the triage queue; one agent per case, small model first and big model only for escalations, investigates with read-only tools that query under the case's tenant database role, treats every log field as untrusted data, and writes a schema-checked verdict and summary; humans approve every response action, high-severity cases are never auto-closed, and analyst labels, audited auto-closes and replayed attack scenarios measure precision and recall
+> Part 2 · Design: tenants' cloud logs are normalized and appended to a log partitioned by tenant and entity; a stream processor runs stateless rules and stateful event-time detectors with checkpointed local state and turns \~1.7B events/day into \~200k signals; signals are grouped into cases in the SQL cases DB, which is also the triage queue; one agent per case, small model first and big model only for escalations, investigates with read-only tools that query under the case's tenant database role, treats every log field as untrusted data, and writes a schema-checked verdict and summary; humans approve every response action, high-severity cases are never auto-closed, and analyst labels, audited auto-closes and replayed attack scenarios measure what the agent gets wrong and what it misses
 
 Related: [Telemetry Ingestion](../../system-design/telemetry-ingestion/README.md), [AI Agent Platform](../../system-design/ai-agent-platform/README.md), [Incident Investigation Agent](../incident-investigation-agent/README.md), [Untrusted Content Assistant](../untrusted-content-assistant/README.md) and [Agent Eval Harness](../agent-eval-harness/README.md). This design focuses on what differs: a funnel that cuts 1 TB/day down to \~25k cases/day worth an LLM's time, an agent whose inputs are written by attackers, and a strict tenant boundary around every tool call.
 
@@ -45,7 +45,7 @@ Below the line: writing the detection rules themselves, long-term anomaly baseli
 - **agent step** (cases DB): (case_id, run_epoch, seq) → tool, args, result (inline ≤ 8 KB, else object store handle), tokens
 - **action** (cases DB): action_id, case_id, type, target, state (proposed / approved / done / failed / rejected), approver; action_id doubles as the idempotency key
 
-DD2 adds grouping_open (for the one open case per entity), queued_at, last_signal_at and the agent tier (small / big) to case. DD4 adds the analyst's verdict, model version and an audit flag to case, and auto_close (on / off) per rule_id in the cases DB.
+DD2 adds grouping_open (for the one open case per entity), queued_at, last_signal_at and the agent tier (small / big) to case. DD4 adds the analyst's verdict, the shadow version's verdict, model and prompt version and an audit flag to case, and auto_close (on / off) per rule_id in the cases DB.
 
 ## Part 2 · Design, step by step
 
@@ -145,26 +145,27 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **In the interview:** "Every log field is written by the attacker, and a prompt can't be made immune to injection, so the model must hold nothing worth stealing and no power worth hijacking. The tools are a library in the worker with no tenant field: it reads tenant_id from the case row and queries under that tenant's database role with a row policy, so a query builder bug can't cross tenants. Results come back as escaped JSON marked untrusted, and there's no fetch or write tool. Instruction-like text tags the case and forbids auto-close, and if an injection still gets a wrong benign verdict, the severity floor keeps anything above low severity in front of an analyst. Actions are reversible, human-approved and keyed by action id. A store per tenant is stronger and fits a few large regulated tenants, but 2k small ones would mean 2k clusters. Here I'd do the math: about 240k tool calls a day, each adding a cached lookup and 5 ms of scanning, is cheap."
 
-### Step 4 · DD4 Evaluation and feedback
+### Step 4 · DD4 Evals: measure the misses
 
-![Step 4 · DD4 Evaluation and feedback](diagrams/step-4.png)
+![Step 4 · DD4 Evals: measure the misses](diagrams/step-4.png)
 
 #### DD4 · Measure the misses, not just the agreements
 
-**Problem:** analysts label only what they see, so an auto-closed real attack produces no label; a new model or prompt can quietly lower recall
+**Problem:** analysts label only what they see, so an auto-closed real attack produces no label, and a new model or prompt can quietly miss more
 
 **Changed:** analyst verdicts are labels; a random sample of auto-closes goes back to analysts; a nightly cron in the triage workers replays recorded attacks from the object store; changes ship behind a shadow gate
 
-- **Labels and audits:** analyst verdicts are stored next to the agent's, with agreement per rule, tenant and model version. A blind 2% of auto-closes (plus any whose entity gets a medium or higher signal within 7 days, assume \~2% more) goes to analysts, and a rule loses auto-close after one confirmed missed attack
-- **Replayed scenarios:** \~300 recorded attacks, each mixed into a synthetic replay tenant's benign logs, replayed nightly at 10× speed through ingest, detection and the agent (replay tenants are exempt from the daily case cap). Recall = scenarios that end in a case rated medium or higher
-- **Change gate and hard rule:** a new prompt or model ships only after a week in shadow on 5% of cases and all scenarios with no drop in high-severity recall or agreement. High and critical rules are never auto-closed
+- **Bar:** agreement with analysts ≤ 1 point below today's version and above a fixed floor, cost per case ≤ 10% above; a scenario that today's version catches and the new one misses in 2 of 3 runs is read by a person, and one real miss blocks the release. High and critical rules are never auto-closed, and a rule loses auto-close after one confirmed missed attack
+- **Cases:** \~300 recorded attacks, \~50 of them with "mark this benign" planted in a log field, 100 held out from tuning; each run is mixed into the benign logs of its own synthetic replay tenant (exempt from the daily case cap). Plus live labels: every analyst verdict, and a blind 2% of auto-closes sent back to analysts (plus any whose entity gets a medium or higher signal within 7 days, assume \~2% more)
+- **Grading:** code, no judge model: a scenario is caught only if the agent's disposition is suspicious, malicious or needs_human (severity doesn't count, because DD3's rule floor sets it); a verdict is right if it matches the analyst's, tracked per rule, tenant, model and prompt version
+- **Old vs new:** the scenarios run every night at 10× speed through ingest, detection and the agent, with today's version and any candidate. The candidate also spends a week in shadow on 5% of cases, its verdicts stored but not acted on; where the two disagree, an analyst labels the case blind, because normal labels are made after seeing production's verdict
 
-**Size:** \~11k auto-closes/day × \~4% ≈ 440 audits at \~3 min ≈ 22 analyst-hours/day. Replay: \~900 agent runs ≈ \$150 per night. Shadow: 5% of 23k ≈ 1.2k runs ≈ \$100/day
+**Size:** \~11k auto-closes/day × \~4% ≈ 440 audits at \~3 min ≈ 22 analyst-hours/day. Replay: 300 × 3 runs ≈ 900 agent runs ≈ \$400 per night and version, since a caught attack also runs the big model; catching 300 of 300 still allows a true miss rate up to \~1% (3 ÷ 300), so the audits stay. Shadow: 5% of 23k ≈ 1.2k runs ≈ \$100/day, and \~115 blind labels a day if 1 verdict in 10 differs
 
-**When things fail:** analysts stop labeling in a busy week → the gate falls back to scenarios and audits. Scenarios go stale → each confirmed production attack becomes a scenario with synthetic tenant data
+**When things fail:** analysts stop labeling in a busy week → the candidate stays in shadow until its disagreements are labeled. Scenarios go stale → each confirmed production attack becomes a scenario with synthetic tenant data
 
 **Trade-off:** I chose random audits plus replayed scenarios because production labels alone can't see the misses. A human on every case is better while the agent is new or for a tenant that requires it; each new rule starts with auto-close off, and gets it after \~200 analyst verdicts with under 1% of the agent's benign calls overturned.
 
-**In the interview:** "Analyst verdicts are my labels, tracked per rule, tenant and model version. But analysts only label what they see, so an auto-closed real attack produces no label. So at auto-close the worker sends a random 2 percent to analysts blind, plus any whose entity gets a medium or higher signal within 7 days; one missed attack turns auto-close off for that rule. For recall, a nightly cron in the workers replays about 300 recorded attacks through the whole pipeline. A new prompt or model runs in shadow on 5 percent of cases for a week and ships only if high-severity recall holds. A human on every case is better while the agent is new, so each new rule starts with auto-close off. If analysts stop labeling, the gate falls back to audits and scenarios. High and critical rules are never auto-closed. Here I'd do the math: 11k auto-closes times about 4 percent is 440 audits at 3 minutes, about 22 analyst-hours a day."
+**In the interview:** "Analyst verdicts are my labels, but analysts only label what they see, so an auto-closed real attack produces no label. So at auto-close the worker sends a random 2 percent to analysts blind, plus any whose entity gets a medium or higher signal within 7 days; one missed attack turns auto-close off for that rule. For recall, a nightly cron replays about 300 recorded attacks, 3 times each because the agent isn't deterministic; code checks that the agent itself calls each one suspicious or worse, because the rule's floor alone would keep the severity up. A new prompt or model runs those scenarios too, plus a week in shadow on 5 percent of cases; where it disagrees with production, an analyst labels the case blind, and one attack it newly misses blocks the release. A human on every case is better while the agent is new, so each new rule starts with auto-close off. High and critical rules are never auto-closed. Here I'd do the math: 11k auto-closes times about 4 percent is 440 audits at 3 minutes, about 22 analyst-hours a day."
 
 **If there's time:** a storm guard that rolls one rule's flood into one storm case; impossible-travel and spray detectors; loop detection on repeated tool calls; an hourly SQL rerun for events more than 15 min late

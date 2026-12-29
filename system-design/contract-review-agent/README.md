@@ -125,9 +125,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **In the interview:** "The model answers in a fixed JSON shape and quotes text instead of giving offsets, because it counts characters badly. A validation step in the rule worker finds each quote in the cited clause exactly once and stores the real offsets and a hash; if it's missing or appears twice, the task retries once with the error, then the finding shows without an edit, marked needs a human. New wording is preferably a playbook fallback with its variables checked. Then the same rule re-runs with the edit applied in memory, and if it still fails, the edit is dropped. Nothing changes the document until a lawyer accepts, and every step is an audit row in the same database, written in the same transaction. I chose small quote-anchored edits over clause rewrites because each is tied to one rule and checked. Here I'd do the math: re-checks are 10 edits times 3.5k tokens, about $0.15, so about $0.97 a contract, still under $1."
 
-### Step 3 · DD3 Evaluate each component
+### Step 3 · DD3 Evals: measure each stage
 
-![Step 3 · DD3 Evaluate each component](diagrams/step-3.png)
+![Step 3 · DD3 Evals: measure each stage](diagrams/step-3.png)
 
 #### DD3 · Measure each stage on a golden set, and gate every change
 
@@ -135,10 +135,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **Changed:** a lawyer-labelled golden set lives in the object store and the relational DB; an eval runner runs the pipeline on it for every change and blocks regressions; confirmed production rejects become new labels for firms that opted in
 
-- **Golden set:** 300 contracts (public and synthetic, a firm's own only with consent, kept in its tenant), each labelled for the 50 rules: the gold clause ids, the verdict, and for violations a gold redline; 15k (contract, rule) labels, \~3k of them violations
-- **Per-stage metrics:** retrieval = recall of the gold clause in the candidates, target ≥ 99%; verdict = recall of "violated or missing" per rule, target ≥ 95%, with precision ≥ 80% so lawyers aren't flooded; citations = the cited clause is the gold one; redlines = mechanical checks, then a judge model with a rubric against the gold redline, itself checked against 200 lawyer-graded redlines (≥ 85% agreement)
-- **Gate:** the candidate runs on the golden set and is compared item by item with production's saved run (items added since are first run on production), so each rule compares paired results; block if overall violation recall drops more than 1 point or any rule's recall drops more than 10 points
-- **Production signals:** accept, modify and reject rates per rule, with a reason on each reject. A reject for a wrong verdict waits on its edit row for a second lawyer and, once confirmed, becomes a golden item if the firm opted in; it stays in that firm's tenant and gates only that firm's playbook, so the set grows where the system is weak
+- **Bar:** retrieval finds the gold clause ≥ 99% of the time; verdicts catch ≥ 95% of "violated or missing" with precision ≥ 80%, so lawyers aren't flooded; the average contract stays under $1 and a review under 2 min (p95). A change is blocked if overall violation recall drops more than 1 point, a rule's more than 10 (that rule is run twice more first), the judge accepts 2 points fewer redlines, or one edit touches text outside its checked span
+- **Cases:** a golden set of 300 contracts (public and synthetic, a firm's own only with consent, kept in its tenant), each labelled by lawyers for the 50 rules: the gold clause ids, the verdict, and for violations a gold redline; 15k (contract, rule) labels, \~3k of them violations. 50 contracts are held out from tuning; 20 of the 300 carry an instruction aimed at the model, where the right result is "needs a human"
+- **Grading:** code per stage, so a miss points at its cause: is the gold clause among the candidates, is the verdict the gold one, is the cited clause the gold one. Redlines get mechanical checks, then a judge model with a rubric against the gold redline, itself checked against 200 lawyer-graded redlines (≥ 85% agreement)
+- **Old vs new:** the new version is compared item by item with production's saved run (items added since are first run on production). After release we track accept, modify and reject rates per rule, with a reason on each reject. A reject for a wrong verdict waits on its edit row for a second lawyer and, once confirmed, becomes a golden item if the firm opted in; it stays in that firm's tenant and gates only that firm's playbook, so the set grows where the system is weak
 
 **Size:** a full regression run is 300 contracts × $0.97 ≈ $290 plus \~3k judge calls × 3k tokens = 9M tokens ≈ $27, so \~$320; 15k rule calls at 200 in flight × 12 s ≈ 15 min. Per rule there are \~60 violations, so a recall of 90% is known only to about ±8 points; the overall rate (3k violations) is known to about ±1 point. Labelling: \~900 lawyer-hours once
 

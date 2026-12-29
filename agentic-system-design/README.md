@@ -1,6 +1,6 @@
 # Agentic system design
 
-Step-by-step designs for AI agent systems: short requirements, API and data model, then a baseline high-level design and one deep dive per step. Each step redraws the full diagram; new or changed parts are outlined in orange. Shared building blocks (agent platform, code sandbox, model evaluation) are in [System design](../system-design/README.md).
+Step-by-step designs for AI agent systems: short requirements, API and data model, then a baseline high-level design, one deep dive per step, and Evals: how to show that a new prompt, model or tool isn't worse than today's version (the bar, the cases, the grading, old vs new; Agent Eval Harness is the platform that runs them). Each step redraws the full diagram; new or changed parts are outlined in orange. Shared building blocks (agent platform, code sandbox, model evaluation) are in [System design](../system-design/README.md).
 
 | Design | Core requirements | Steps | Files |
 |---|---|---|---|

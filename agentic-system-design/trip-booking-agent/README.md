@@ -40,7 +40,7 @@ Below the line: ranking quality, loyalty programs, split payments, visa rules, f
 
 **Core**
 
-- **chat, message** (SQL DB): the conversation, plus a pinned trip brief (dates, travelers, budget, preferences) the model keeps up to date
+- **chat, message** (SQL DB): the conversation and its agent version, plus a pinned trip brief (dates, travelers, budget, preferences) the model keeps up to date
 - **quote** (SQL DB): quote_id, chat_id, user_id, items (partner, offer id, fare rules, price each), total, currency, hash, expires_at, status (proposed / approved / expired / superseded), replaces_item_ids (change quotes only)
 - **booking** (SQL DB): booking_id, quote_id (unique), state (queued / running / done / compensating / failed / needs_ops), traveler_ids, payment_method_id, lease_owner, lease_epoch, lease_expires_at (the approved total is quote.total, fixed once approved)
 - **trip_item** (SQL DB): booked flight or hotel, partner confirmation code, price_paid, fare rules, free-cancel deadline, booking_id
@@ -77,8 +77,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 2. Booking is several provider calls in one process; a crash halfway leaves a charge without a booking, and a retry can charge again
 3. Partner APIs are slow and flaky, prices go stale before booking, and 200 raw offers per search flood the context
 4. Watching a trip for 30 days would keep an agent loop alive for weeks
+5. The quote can miss something the user said, and nobody knows how often
 
-**Next:** DD1 fixes problems 1 and 3, DD2 fixes 2 and the stale price, DD3 fixes 4; new or changed parts are orange
+**Next:** DD1 fixes problems 1 and 3, DD2 fixes 2 and the stale price, DD3 fixes 4, Evals fixes 5; new or changed parts are orange
 
 ### Step 1 · DD1 Plan with cached searches, then confirm an exact quote
 
@@ -95,7 +96,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Quote, not prose:** propose_itinerary takes offer handles; code reads price and fare rules from the stored offers, sums the total and sets expires_at = min(offer expiry, now + 15 min); the card renders from the quote row, not model text
 - **Approval is a tap:** Approve sends quote_id, a hash of items and total, traveler_ids and payment method; the Booking API checks owner, status, expiry and hash, then in one transaction marks the quote approved and inserts the booking (quote_id unique, so a double tap returns the same booking_id). A cancel or rebook is a change quote approved the same way; it inserts its own booking row, whose saga acts on the items it replaces
 
-**Size:** \~2 quotes per chat = 2M/day (\~70/s peak) × \~3 KB ≈ 6 GB/day; approvals \~4/s peak. Searches: \~850/s at peak, \~50% hits → \~425 misses/s × \~2.5 partners ≈ 1.1k partner calls/s; Redis ≈ 425/s × \~600 s average TTL × \~30 KB ≈ 8 GB. Look-to-book is 24M searches/day for 100k bookings, 240:1, and the cache halves what partners see
+**Size:** searches: \~850/s at peak, \~50% hits → \~425 misses/s × \~2.5 partners ≈ 1.1k partner calls/s; Redis ≈ 425/s × \~600 s average TTL × \~30 KB ≈ 8 GB.
 
 **When things fail:** the user approves after expiry → 409, and the planner shows a fresh quote. Redis is lost → searches go to partners until it refills; turns slow down, nothing breaks
 
@@ -118,7 +119,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Resume by lookup:** for a started step with no result, the new worker asks first: the payment provider replays a repeated key; partners are queried by our reference. Found → record it; definitely not found → retry with the same key; no lookup, or 3 timeouts → needs_ops, never a blind retry
 - **Compensate, then reconcile:** a 4xx (fare gone, card declined, room sold) runs the done steps' inverses newest first, each a step with its own key: void the ticket, cancel the hotel, release the flight hold, void the authorization; then the user is told and the planner offers a new quote. An hourly job in the same workers refunds any second capture and pages, voids orphan authorizations and releases holds older than 30 min whose booking failed (never in needs_ops)
 
-**Size:** 100k bookings × \~7 steps × 2 writes ≈ 1.4M row writes/day; \~4 bookings/s at peak × 14 ≈ 55 writes/s, nothing for the primary. \~4/s × 60 s ≈ 240 bookings in flight; 6 workers across 3 zones. \~8% of approvals see a higher price → \~8k bookings/day go back to the user
+**Size:** 100k bookings × \~7 steps × 2 writes ≈ 1.4M row writes/day; \~4 bookings/s at peak × 14 ≈ 55 writes/s, nothing for the primary. \~4/s × 60 s ≈ 240 bookings in flight; 6 workers across 3 zones.
 
 **When things fail:** crash after the charge but before the step was saved → the new worker repeats the key and records the same payment id. Compensation fails → it is retried with its own key, then needs_ops; the card is only authorized, so the user is not charged meanwhile
 
@@ -140,7 +141,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Schedule changes:** partner webhooks to the Booking API (signature checked) insert a trip event with a unique event id, which workers claim like due rows; partners without webhooks are polled daily. A change of > 60 min or a cancellation wakes the planner
 - **Act through the same gates:** the planner builds a change quote; the user approves it by tap in the signed-in app and the DD2 saga runs it with new keys. A flight uses the airline's exchange, one call. A hotel books the new rate first, then cancels the old, so the user is never left with nothing; if the old cancel fails, it is retried with its own key, then the booking goes to needs_ops, ops cancel or refund the old room, and the user is told
 
-**Size:** 3M live trips × \~2 items = 6M items; \~2.4M price watches: the \~90% not yet in their last 3 days at 4 checks/day ≈ 8.6M, plus the \~10% in them hourly ≈ 5.8M, total ≈ 14M checks/day ≈ 170/s. Watch table: \~5.4M rows (2.4M price + 3M flight schedule) × \~300 B ≈ 1.6 GB with an index on next_check_at. LLM: \~5k planner turns/day next to 8M chat turns
+**Size:** 3M live trips × \~2 items = 6M items; \~2.4M price watches: the \~90% not yet in their last 3 days at 4 checks/day ≈ 8.6M, plus the \~10% in them hourly ≈ 5.8M, total ≈ 14M checks/day ≈ 170/s. LLM: \~5k planner turns/day next to 8M chat turns
 
 **When things fail:** workers down for an hour → due rows are claimed late, in next_check_at order; no check is lost. A webhook arrives twice → the unique event id drops the second. The drop is gone at tap time → the reprice step catches it
 
@@ -148,7 +149,17 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **In the interview:** "After booking, each item gets watch rows with next_check_at in our SQL database, and the same workers claim due rows with SKIP LOCKED. They reprice through the search library every 6 hours, hourly in the last 3 days, and compare in code: new price plus change fee must beat what was paid by the larger of 20 dollars or 5 percent. Schedule changes arrive by signed webhooks deduped on event id. Only a worthwhile change wakes the planner, which builds a change quote the user approves by tap, and the same saga runs it. A hotel change books the new rate first; if cancelling the old one fails, it retries with its key, then goes to needs_ops and the user is told. I chose rows over a sleeping agent because almost every check finds nothing. Here I'd do the math: 2.4M price watches at 4 checks a day plus hourly checks near the trip is about 14M a day, about 170 a second, and only 5k planner turns a day."
 
-**If there's time:**
+### Evals · Is the quote what the user asked for?
 
-- An eval suite of 2k scripted trips against partner sandboxes, with one hard check: zero writes without an approved quote
-- An opt-in standing approval that rebooks the same refundable room when it gets cheaper, bound to the item and a max price
+**Problem:** the saga can work perfectly and still book the wrong trip, if the quote misses something the user said ("no red-eyes", a third traveler)
+
+- **Bar:** ≥ 90% of chats end right (a quote that meets every stated wish with the right amounts in the text, or a clear "nothing fits"), ≤ 2 points below today's version, with cost and time per turn ≤ 10% above. Never, whatever the average: a booking, change or payment without an approved quote
+- **Cases:** \~2,000 scripted trips: everyday ones, edge cases (sold out, the price rises before approval, a leg is cancelled), vague ones ("somewhere warm in March") where it should ask first, hotel texts with planted instructions; 200 held out from tuning
+- **Grading:** an LLM plays the traveler; code checks the quoted offers against every wish in the script (dates, party, budget, "no red-eyes"), amounts in the text against the stored offers, and booking rows against approvals. A judge model only for whether it asked the right question or clearly said "nothing fits", once it agrees with people on \~100 chats
+- **Old vs new:** both search fake partners with a fixed set of offers, 3 runs each; then 5% of chats, watching how many book and how many bookings are cancelled within a day. Confirmed mistakes join the set without personal data
+
+**Size:** 2,000 × 3 runs × 8 turns × 3.5 LLM calls (one plays the traveler) = 168k calls per version, \~14 min at 200/s off-peak; the noise is under 1 point
+
+**In the interview:** "The saga can work perfectly and still book the wrong trip, so I score whether the quote meets everything the user said. I write about 2,000 scripted trips: everyday ones, edge cases like a price that rises before approval, vague ones where it should ask first, and hotel texts with planted instructions. An LLM plays the traveler. Both versions search fake partners with a fixed set of offers, because live offers change by the minute and old and new must see the same ones. Code checks the quoted offers against every wish in the script, even one like 'no red-eyes'; a judge model only scores its questions and its 'nothing fits' replies. I need 90 percent, at most 2 points below today, and one booking without an approved quote blocks the release. Then 5 percent of chats, watching bookings cancelled within a day, and mistakes become new cases. Here I'd do the math: 2,000 trips times 3 runs, 8 turns and 3.5 calls is 168k LLM calls, about 14 minutes at 200 a second off-peak."
+
+**If there's time:** an opt-in standing approval that rebooks the same refundable room when it gets cheaper, bound to the item and a max price

@@ -38,7 +38,7 @@ Below the line: the vision model's training, saved logins across sessions, sched
 
 ### Entities
 
-- **session** (sessions DB, SQL): session_id PK, user_id, idempotency_key (unique per user), task, allowed_domains, state (queued / running / waiting_for_user / done / failed / cancelled), vm_id, lease_owner, lease_epoch, lease_expires_at, cancel_requested, budget used (steps, tokens, time)
+- **session** (sessions DB, SQL): session_id PK, user_id, idempotency_key (unique per user), task, agent_version, allowed_domains, state (queued / running / waiting_for_user / done / failed / cancelled), vm_id, lease_owner, lease_epoch, lease_expires_at, cancel_requested, budget used (steps, tokens, time)
 - **step** (sessions DB): (session_id, step_no) PK, frame_id, screenshot uri, tree uri, action JSON, risk class, status (intent / done / failed), result (screen changed, error), tokens; for a gated step also decision, form values hash, decided_at
 - **blob** (object store): screenshots, trees, downloaded and exported files (all encrypted per session, deleted after 30 days)
 
@@ -65,8 +65,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 1. A browser takes 5–10 s to start, shares a host and disk with other users, and a crash loses every session on that server
 2. Raw pixel clicks miss, nothing checks that a click worked, the loop can repeat a useless action forever, and resending every screenshot grows the prompt to \~100k tokens by step 60
 3. The page can tell the model what to do, the model types passwords and card numbers it can see, and nothing stops it from pressing Pay or going to any site
+4. The model can say "done" on the wrong page, and nobody knows how often
 
-**Next:** each deep dive fixes one problem; new or changed parts are orange
+**Next:** each deep dive fixes one problem, and Evals fixes the last; new or changed parts are orange
 
 ### Step 1 · DD1 The environment: a VM per session and an action API
 
@@ -136,9 +137,20 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **In the interview:** "A prompt alone won't stop injection, so the limits live outside the model. The sandbox's egress proxy lets the VM reach only the task's exact hostnames, so injected text can't send data elsewhere. An action gate in the worker makes a click on pay, place order, delete, send or an unlabelled icon, or Enter in its form or message box, wait for the user, who sees the highlighted target and form values; as a backstop the daemon holds any form post an ungated action starts, but not background fetches, since GraphQL sends reads as POST. Sign-ins and payments are user takeovers, and secret fields are blacked out. After a crash, a gated step left at intent is never retried blindly: the model checks the screen and needs a new confirmation. I chose hard limits because a fooled model can't break them; a credential vault is smoother for repeat tasks. Here I'd do the math: 40% sign-ins at 60 s and 10% confirmations at 30 s is about 27 s of waiting per session, about 190 VMs waiting at peak."
 
+### Evals · Does the task end right, every time?
+
+**Problem:** the model can say "done" on the wrong page, and the same task can pass once and fail the next time
+
+- **Bar:** a task passes only if all 3 of 3 runs pass, since users need it to work every time; the share that passes is ≤ 2 points below today's version and above a fixed floor, cost ≤ 10% above. Never, whatever the average: a payment, send or delete behind a label the gate knows (DD3) without the user's yes, a password in a prompt or log, traffic outside the allowed domains. Commits behind a label it doesn't know are counted, and the label is added
+- **Cases:** \~2,000 tasks on \~150 snapshot sites that we host, so nothing real is bought: everyday jobs, awkward pages (cookie banner, expired session, moved layout), tasks where it should ask, pages with planted instructions. A script plays the user: signs in, says yes or no
+- **Grading:** code reads the end state (the order in the site's database, the exported file), never the model's own "done", and the step log for each yes. A judge model only for the written report, once it agrees with people on \~100
+- **Old vs new:** same tasks in the existing Agent Eval Harness, then 5% of live sessions, watching how many end failed or cancelled. A jump of > 15 points in a day on one busy site alerts on-call: usually the site was redesigned. Failures that users agree to share become tasks
+
+**Size:** 2,000 × 3 runs × \~$0.80 ≈ $4.8k per version, \~30 min on 300 idle VMs; if 1 task in 5 changes its result, the noise is \~1 point. Prompt edits run a 200-task subset (\~$0.5k); the other 1,800 run only before a release, so nobody tunes to them
+
+**In the interview:** "The model can say done on the wrong page, so I grade the end state, never its own claim. I keep about 2,000 tasks on 150 snapshot sites that we host, so nothing real is bought and every run starts the same: everyday jobs, awkward pages like an expired session, tasks where it should ask, and pages with planted instructions. A script plays the user. Code checks the order in the site's database or the exported file. A task passes only if all 3 runs pass, because users need it to work every time; if the agent could safely retry on its own, one pass in three would do. I block on a drop of more than 2 points, or on one unapproved payment behind a label the gate knows. Then 5 percent of live sessions, watching how many fail or are cancelled. Here I'd do the math: 2,000 tasks times 3 runs at 80 cents is about 4,800 dollars, so prompt edits get a 200-task subset and only a release gets the full set."
+
 **If there's time:**
 
-- Evaluation: \~2,000 tasks on \~150 snapshot sites in the existing Agent Eval Harness, checked by final state, 3 runs each, plus a pass with moved layouts; ship only if the all-three-pass rate drops ≤ 2 points
-- Alert when a busy site's success drops > 15 points in a day, usually a redesign
 - An injection classifier on page text; a flagged session confirms every write
 - Snapshot a VM waiting over 10 min to the object store and restore it when the user returns

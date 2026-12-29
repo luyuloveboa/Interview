@@ -1,6 +1,6 @@
 # System design
 
-Step-by-step designs: short requirements, API and data model, then a baseline high-level design and one deep dive per step. Each step redraws the full diagram; new or changed parts are outlined in orange.
+Step-by-step designs: short requirements, API and data model, then a baseline high-level design and one deep dive per step. Each step redraws the full diagram; new or changed parts are outlined in orange. Designs whose product is a model's answer (agents, RAG, LLM memory, web search, classification) end with Evals: how to show that a new prompt or model isn't worse than today's version.
 
 Newer designs keep each step's diagram source in `diagrams/step-N.mmd`. To redraw the PNGs and rebuild the PDF after an edit, run `python3 tools/render_design.py system-design/<name>` (needs Graphviz and ReportLab).
 

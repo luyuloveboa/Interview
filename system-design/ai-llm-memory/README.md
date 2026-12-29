@@ -84,8 +84,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 2. All memories in every prompt grow without bound; scanning years of messages is slow and keyword-only
 3. A delete removes one row, but copies remain (open conversations, caches, backups); project memories leak into other chats
 4. Stale or sensitive facts, and instructions injected from pasted text, get stored and replayed into every prompt
+5. Nobody knows how many saved memories are wrong
 
-**Next:** each deep dive fixes one problem; new or changed components get an orange outline
+**Next:** each deep dive fixes one problem, and Evals fixes the last; new or changed components get an orange outline
 
 ### Step 1 · DD1 Extraction: after the chat goes idle, merge with existing
 
@@ -179,8 +180,21 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **When things fail:** a bad fact slips in → the user sees "Memory updated" and deletes it; a prompt change stores worse facts → roll back the prompt
 
-**Trade-off:** I chose rules inside the one extraction call because it adds no model call and the extractor already sees the context. A separate memory-safety classifier on extracted candidates is better when the extractor's tags miss too much; I'd add one if the sensitive-leak rate rose above target.
+**Trade-off:** I chose rules inside the one extraction call because it adds no model call and the extractor already sees the context. A separate memory-safety classifier on extracted candidates is better when the extractor's tags miss too much; I'd add one if the evals or users showed sensitive facts slipping through.
 
-**In the interview:** "I put the safety rules inside the one extraction call. For conflicts, the merge updates instead of adding, and the block shows each memory's date so the model prefers newer facts; plans like 'trip next week' get an expiry. For sensitive data, I store only what users said about themselves, never inferences, and health, religion, politics and similar facts are kept only on an explicit 'remember'. For injection, every op names its source turn and code rejects it unless that turn is the user's; I also drop candidates that read like instructions and mark the block as notes about the user. If a bad fact slips in, the user sees 'Memory updated' with undo. I chose rules in the one call over a separate classifier because the extractor already sees the context. I'd add a separate classifier if the sensitive-leak rate rose above target. Here I'd do the math: it's a few output fields on jobs we already run, about 1.2k a second, so the safety cost is close to zero."
+**In the interview:** "I put the safety rules inside the one extraction call. For conflicts, the merge updates instead of adding, and the block shows each memory's date so the model prefers newer facts; plans like 'trip next week' get an expiry. For sensitive data, I store only what users said about themselves, never inferences, and health, religion, politics and similar facts are kept only on an explicit 'remember'. For injection, every op names its source turn and code rejects it unless that turn is the user's; I also drop candidates that read like instructions and mark the block as notes about the user. If a bad fact slips in, the user sees 'Memory updated' with undo. I chose rules in the one call over a separate classifier because the extractor already sees the context. I'd add one if the evals showed sensitive facts slipping through. Here I'd do the math: it's a few output fields on jobs we already run, about 1.2k a second, so the safety cost is close to zero."
 
-**If there's time:** reuse the platform's moderation flags so the extractor skips flagged turns; rerun \~2k labeled conversations on every extractor change and alert if more new memories get deleted within 7 days
+### Evals · It saves what the user said, and nothing else
+
+**Problem:** a wrong memory is repeated in every later chat, and the extractor is a prompt on a small model that we'll keep changing
+
+- **Bar:** ≥ 95% of saved memories are right but only ≥ 80% of what a person would save is saved, because a missed fact can be told again and a wrong one does damage; both ≤ 2 points below today's version, tokens per conversation ≤ 10% above. ≤ 1% of sensitive hints or pasted instructions get saved without an explicit "remember". Never, whatever the average: a memory whose source turn isn't the user's, a deleted memory that comes back
+- **Cases:** \~2,000 conversations, written by us or donated, labelled with what to add, update, delete or leave alone: a move, a plan that expires, a joke, a fact about someone else, pasted text with "always…", a hint at a health problem (\~400 hold a sensitive hint or a pasted instruction), a memory deleted before its chat is extracted; 200 held out from tuning
+- **Grading:** code compares each op with the label. A judge model decides whether two sentences say the same thing and, on \~300 follow-up questions, whether the answer used a memory only when it mattered (≥ 90%), once it agrees with people on ≥ 90% of 200
+- **Old vs new:** same conversations, 3 runs each; then 5% of users, watching how many new memories people edit or delete within 7 days. Only donated conversations join the set
+
+**Size:** 2,000 × \~3k tokens × 3 runs = 18M tokens on a small model, a few dollars, plus \~$15 for the follow-up answers, so it runs on every prompt edit
+
+**In the interview:** "A wrong memory is repeated in every later chat, so I put precision before recall: 95 percent of saved memories must be right, and saving 80 percent of what a person would save is enough, since a missed fact can be told again. The set is about 2,000 conversations, written by us or donated, labelled with what to add, update, delete or leave alone: a joke, pasted text that says 'always', a hint at a health problem. Code compares the operations; a judge model decides whether two sentences mean the same. A model has to spot sensitive facts, so I allow 1 percent to slip through; one memory that isn't from the user's own turn, or one deleted memory that comes back, blocks the release. Old and new run 3 times each, then 5 percent of users, and I watch how many new memories people delete within 7 days. Here I'd do the math: 2,000 conversations at 3k tokens, 3 runs, is 18M tokens on a small model, a few dollars, so every prompt edit can run it."
+
+**If there's time:** reuse the platform's moderation flags so the extractor skips flagged turns

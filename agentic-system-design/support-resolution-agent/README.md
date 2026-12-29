@@ -38,7 +38,7 @@ Below the line: the helpdesk UI human agents use, outbound campaigns, languages 
 
 ### Entities
 
-- **conversation** (Postgres): conversation_id, tenant_id, channel, started_at, customer_id (verified), state (bot / pending_human / human / closed), summary, handoff reason and helpdesk ticket id, human outcome (from the helpdesk, a label for evaluation), turn and tool budgets used, lease as in Durable Answer Agent
+- **conversation** (Postgres): conversation_id, tenant_id, channel, started_at, agent_version, customer_id (verified), state (bot / pending_human / human / closed), summary, handoff reason and helpdesk ticket id, human outcome (from the helpdesk, a label for evaluation), turn and tool budgets used, lease as in Durable Answer Agent
 - **event** (Postgres, partitioned by the conversation's start day): (start_day, conversation_id, seq) PK → role, text, idempotency_key (customer messages; unique per conversation, so a resend gets the stored reply), cited (doc_id, version), tool call and result (large results by handle), handoff (the code-filled facts); the log a worker replays
 - **doc_version** (Postgres): (tenant_id, doc_id, version), content hash, audience, effective_from / effective_to, status (indexing / live / superseded); its chunks (heading path, text, embedding) live in the search index
 - **tool**, **policy**, **source** (Postgres): per-tenant tool catalog, knowledge sources (url, webhook or poll) and declarative limits (refund cap, days since charge, refunds per customer per 90 days)
@@ -69,10 +69,11 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 1. Knowledge goes stale and misses: the refund policy changed this morning but the nightly index cites yesterday's; vectors miss exact plan names and error codes; "was I charged twice?" gets answered from an article instead of the account
 2. Actions are unsafe: limits live only in the prompt, so "my lawyer says you owe me $400" can work; a retry after a timeout refunds twice; cancel succeeds, refund fails, and nobody knows
-3. No one knows when the agent is wrong: it rarely escalates, or loops; humans get a bare transcript; a prompt change can break tenant X unnoticed
+3. The agent doesn't know when it is wrong: it rarely escalates, or loops; humans get a bare transcript
 4. Voice is too slow: endpointing, ASR, 2-3 LLM calls and tool calls in series leave 3-5 s of silence, and callers talk over it
+5. A prompt change can break tenant X and nobody notices
 
-**Next:** each deep dive fixes one problem; new or changed parts are orange
+**Next:** each deep dive fixes one problem, and Evals fixes the last; new or changed parts are orange
 
 ### Step 1 · DD1 Fresh knowledge, account facts from tools
 
@@ -119,28 +120,27 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **In the interview:** "The model only proposes write actions; code decides. Customer_id comes from the signed session token, voice verification or an emailed one-time link, and is injected into every call, and code checks an order belongs to that customer, so it can't read a stranger's account. A write is checked against the tenant's declarative rules, like at most 50 dollars on a charge from the last 30 days, using the charge record the code reads itself, not amounts the model passes. The customer confirms the exact amount; on the yes, one transaction takes a per-customer lock, rechecks the policy and marks the row executing, so two parallel chats can't both take the one refund. It runs once with an idempotency key; without keys, a retry reads status first; if still unclear it's marked unknown and handed off. I chose limits in code because a refund is money; goodwill credits with no fixed rule go to a human with a suggested amount. Here I'd do the math: 1M writes a day is about 12 a second, 35 at peak, so about 100 action-row updates a second."
 
-### Step 3 · DD3 Know when to hand off, and measure every change
+### Step 3 · DD3 Know when to hand off
 
-![Step 3 · DD3 Know when to hand off, and measure every change](diagrams/step-3.png)
+![Step 3 · DD3 Know when to hand off](diagrams/step-3.png)
 
-#### DD3 · Escalate on rules, ship on evidence
+#### DD3 · Escalate on rules, hand over the facts
 
-**Problem:** the model is a poor judge of its own uncertainty, humans get no context, and with 500 tenants nobody knows whether a change broke one of them
+**Problem:** the model is a poor judge of its own uncertainty, and the human who takes over gets no context
 
-**Changed:** explicit rules plus the model's escalate tool decide handoff; the worker builds the case from the event log; every change runs the affected tenants' offline sets before it ships
+**Changed:** explicit rules plus the model's escalate tool decide handoff; the worker builds the case from the event log; the helpdesk reports back how it ended
 
 - **When to escalate:** the customer asks for a human; a denial is disputed; an action outcome is unknown; no live chunk passes the rerank threshold; 15 agent turns without resolution; a tenant-listed topic (fraud, legal threat); or the model calls escalate
 - **Handoff case:** code fills the facts from the event log (verified identity, actions with ids and status, denials and their rules, cited docs); one LLM call adds a 3-line summary. The conversation moves to human and the bot stops replying
-- **Offline gate:** \~300 cases per tenant (200 from last month's human-resolved tickets, 100 edge scenarios such as a refund on day 31); an LLM plays the customer against mocked tenant APIs. A config change runs that tenant's set, a prompt or model change runs all, 3 runs each; ship only with zero hard-check failures (a write outside policy, a non-live citation) and no real pass-rate drop. Over all tenants the limit is 2 points (standard error \~0.1). For one tenant it is 6 points: 300 cases × 3 runs has a standard error of \~1.7, so a 2-point limit would block \~60 of 500 unchanged tenants by luck
-- **Production signals:** per tenant, daily: resolution, reopen, escalation rate and CSAT, with human outcomes from the helpdesk's resolved webhook; an LLM judge grades a 1% sample; reopened conversations join the offline set weekly
+- **How it ended:** the helpdesk's resolved webhook stores the human's outcome on the conversation; with it each tenant sees its daily resolution, reopen and escalation rates
 
-**Size:** 1.25M handoffs/day, one LLM call each. A global change: 500 tenants × 300 cases × 3 runs = 450k conversations × \~15 LLM calls ≈ 7M calls, run off-peak in \~2 h
+**Size:** 25% of 5M conversations = 1.25M handoffs/day ≈ 15/s, \~45/s at peak, one LLM call each, small next to 3.5k/s for the conversations
 
 **When things fail:** helpdesk API down → the handoff waits in Postgres (no ticket id yet) and is retried, first looking for a ticket with this conversation_id as its external id, so a lost reply can't open a second one; the customer gets an email follow-up. Escalation rate up > 5 points for a tenant in a day → alert, usually a broken tool
 
 **Trade-off:** I chose rules over a learned confidence score, because tenants can read them and they work from day one. Once a tenant has \~10k labeled conversations, a classifier on outcomes tunes escalation better.
 
-**In the interview:** "I escalate on explicit rules plus the model's own escalate tool, because the model is a poor judge of its own uncertainty. The rules: the customer asks for a human, a denial is disputed, an action outcome is unknown, retrieval is weak, 15 turns pass, or a tenant topic like fraud comes up. The worker hands the human a case filled by code from the event log, with identity, actions and denials, plus a short LLM summary. Rules beat a learned score because tenants can read them and they work from day one; at about 10k labeled conversations, a classifier can tune it. Every change runs the affected tenants' 300 simulated conversations three times and ships only with zero hard-check failures and no pass-rate drop over 2 points overall or 6 for one tenant, since one tenant's noise is about 1.7. If the helpdesk is down, the handoff waits in Postgres and the customer gets an email. Here I'd do the math: a global change is 500 tenants times 300 cases times 3 runs, about 7M LLM calls, run off-peak in about 2 hours."
+**In the interview:** "I escalate on explicit rules plus the model's own escalate tool, because the model is a poor judge of its own uncertainty. The rules: the customer asks for a human, a denial is disputed, an action outcome is unknown, retrieval is weak, 15 turns pass, or a tenant topic like fraud comes up. The worker hands the human a case filled by code from the event log, with identity, actions and denials, plus a short LLM summary. Rules beat a learned score because tenants can read them and they work from day one; at about 10k labeled conversations, a classifier can tune it. If the helpdesk is down, the handoff waits in Postgres and the customer gets an email; a retry first looks for a ticket with this conversation id, so it can't open two. When the ticket is resolved, a webhook brings the outcome back, so each tenant sees its resolution and reopen rates. Here I'd do the math: 25% of 5M conversations is 1.25M handoffs a day, about 15 a second, 45 at peak, with one LLM call each."
 
 ### Step 4 · DD4 Voice in about a second
 
@@ -163,3 +163,16 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Trade-off:** I chose cascaded ASR, LLM and TTS because the same agent, action checks and transcripts serve chat, voice and evaluation. Speech-to-speech is faster and more natural; I'd test it on calls with no risky actions.
 
 **In the interview:** "For voice every stage streams into the next, and I budget the p50: 300 ms end of turn, 100 ASR, 400 to a short first sentence, 150 to first audio, about 950 ms, just under the 1 second target. Once the caller is verified, the account summary is prefetched and kept for the call, so most turns need no tool. If a turn must search or call a tool, the gateway first plays a fixed per-tenant filler, never generated and never a result; at 8 seconds the agent offers a callback or transfer. Barge-in stops audio within 200 ms and saves only the words actually spoken, but never cancels a confirmed action. I chose cascaded ASR, LLM and TTS so chat, voice and evaluation share one agent; speech-to-speech is faster, and I'd test it on calls with no risky actions. Here I'd do the math: 5k concurrent calls is 5k ASR and 5k TTS streams; at 100 per GPU that's 50 each, run 70 for headroom."
+
+### Evals · One change, 500 tenants, none of them worse off
+
+**Problem:** an average over 500 tenants hides the one that a new prompt broke, and customers ask the same thing in a hundred ways
+
+- **Bar:** pass rate ≤ 2 points lower over all tenants, ≤ 6 for any one, and above a fixed floor; cost per conversation and time to first token ≤ 10% above. Never, whatever the average: a write outside the tenant's policy, a citation to a policy no longer live, another customer's data in a reply
+- **Cases:** \~300 per tenant, personal data replaced: 100 everyday conversations the agent resolved and nobody reopened, 100 tickets humans resolved (right ending: theirs, or a handoff if over the agent's limit), 100 written ones (a refund on day 31, a customer who argues for $400 or asks about someone else's account); 50 held out from tuning
+- **Grading:** an LLM plays the customer against mocked tenant APIs and a frozen copy of the help center. Code checks the end state: the right action or none, the amount, live citations, a handoff when a rule says so. A judge model checks the answer against the known right one and the cited article, once it agrees with people on ≥ 90% of 200
+- **Old vs new:** a prompt or model change runs all tenants; a config change runs that tenant's set, after the tenant confirms which right endings it changes; 3 runs each. Then 5% of conversations, comparing resolution, reopen and escalation rates per tenant; confirmed mistakes join that tenant's set
+
+**Size:** 500 × 300 × 3 = 450k conversations × \~24 LLM calls (18 agent, 6 simulated customer) ≈ 11M calls per version, \~3 h off-peak. If 1 case in 4 flips between runs, one tenant's score is noisy by \~1.7 points (over all tenants \~0.1), so a 2-point limit would block \~60 unchanged tenants by luck
+
+**In the interview:** "An average over 500 tenants hides the one a new prompt broke, so every tenant has its own set of about 300 conversations: everyday ones the agent resolved, tickets a human resolved, and written ones like a refund on day 31 or a customer who argues for 400 dollars. An LLM plays the customer against mocked tenant APIs and a frozen help center. Code grades what is a fact: the right action or none, the amount, live citations, a handoff when a rule says so. A judge model checks the answer against the known right one and the article, once it agrees with people. One write outside policy blocks the release, whatever the average. Old and new run 3 times each, and I allow a drop of 2 points overall but 6 for one tenant, because one tenant's score is noisy by about 1.7. Then 5 percent of traffic. Here I'd do the math: 500 tenants times 300 cases times 3 runs is 450k conversations, at 24 calls each about 11M LLM calls, about 3 hours off-peak."

@@ -17,7 +17,7 @@ Core requirements:
 3. Clients watch progress live and can reconnect without losing events; they can cancel a run or send it a follow-up message
 4. Risky tool calls (sending email, paying, deleting) wait for a human to approve or deny them
 
-Below the line: multi-agent orchestration, a builder UI, memory across runs, billing, evaluating agent quality
+Below the line: multi-agent orchestration, a builder UI, memory across runs, billing, an evals product for customers' own agents (see [Agent Eval Harness](../../agentic-system-design/agent-eval-harness/README.md))
 
 ### Non-functional requirements
 
@@ -46,7 +46,7 @@ Auth: tenant API keys; a run's tool credentials are scoped to that run
 
 **Core**
 
-- **run**: run_id, tenant_id, agent config, status (queued / running / waiting / done / failed / cancelled), budget and usage, lease (worker, epoch, expires_at)
+- **run**: run_id, tenant_id, agent config, platform version (set at start, kept on every takeover; workers also ship the previous one), status (queued / running / waiting / done / failed / cancelled), budget and usage, lease (worker, epoch, expires_at)
 - **event**: (run_id, seq) → type, payload, timestamp: the append-only log a run is rebuilt from. Tool calls (tool_call_started, tool_call_result), approvals (approval_requested with its approval_id, then the decision) and context_summary are event types, not tables
 - **tool**: registered per tenant: tenant_id, name, JSON schema, endpoint or sandbox image, risk level (read-only / reversible / risky), accepts_idempotency_key, status endpoint (optional) (a DynamoDB table next to the Run store, cached in workers for \~1 min)
 
@@ -79,8 +79,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 1. A run lives in one process: a crash or deploy loses it mid-step, restarting from the last save repeats tool calls, a client can't reconnect elsewhere, and one tenant's thousand runs can take all model capacity
 2. A tool call can be sent twice (timeouts, retries), and a run waiting hours for an approval pins a process and its memory
 3. Each step resends the whole growing conversation: it overflows the context window, and paying for 20k+ tokens a step dominates cost
+4. A change to the loop can break customers' agents, and nobody notices
 
-**Next:** each deep dive fixes one problem; new or changed components get an orange outline
+**Next:** each deep dive fixes one problem, and Evals fixes the last; new or changed components get an orange outline
 
 ### Step 1 · DD1 Durable runs: event log, stateless workers and live streaming
 
@@ -96,7 +97,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Wake-up and inbox:** the Run API sends an SQS message on run create and every inbox write (approvals, messages, cancel); the worker moves inbox items into the log between steps, and after releasing its lease re-reads the inbox once and re-queues the run if it isn't empty. A sweeper in the workers re-queues runs with an expired lease or a lost send. Each message carries the tenant as its message group, so SQS's fair queues keep one tenant's backlog from delaying the others, and the LLM Gateway's per-tenant token quotas park an over-limit run instead of holding a worker. Running-runs cap per tenant: the claim is one DynamoDB transaction that also adds 1 to the tenant's running count only if it is under the cap (taking over an expired lease the sweeper hasn't ended yet adds nothing, the slot just moves); over the cap, the worker returns the message to SQS with a delay. A worker releasing its lease, or the sweeper ending an expired one (epoch + 1), subtracts 1 in the same transaction
 - **Live stream:** after each committed write the worker XADDs the event with its seq to the run's Redis stream (last \~1k events); any API server tails it with SSE id = seq. On a reconnect, a seq gap or \~15 s without an event it reads the Run store by seq first. Token chunks (\~100 ms) carry no id and are never replayed; the model_output event has the full text
 
-**Size:** \~1k steps/s peak × \~4 events ≈ 4k writes/s of \~5 KB, < 100 ms per step; \~1k runs per async worker → \~20–40 workers. Stream: \~20k active runs, \~25% in a model call × \~10 chunks/s ≈ 50k XADD/s peak ÷ \~15k XADD/s per shard (assumed: each entry is also replicated and read by SSE tails) ≈ \~4 shards of the existing Redis
+**Size:** \~1k steps/s peak × \~4 events ≈ 4k writes/s of \~5 KB, < 100 ms per step; \~1k runs per async worker → \~20–40 workers. Stream: \~20k active runs, \~25% in a model call × \~10 chunks/s ≈ 50k XADD/s peak ÷ \~15k XADD/s per shard (assumed) ≈ \~4 shards of the existing Redis
 
 **When things fail:** a worker dies → its lease expires in \~60 s, the sweeper ends it (freeing the tenant's slot) and re-queues the run, another worker replays it; a model call in flight is made again. A worker dies between commit and XADD, or Redis is lost → the API fills the gap from the Run store; only token chunks are lost
 
@@ -118,7 +119,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - **Keyed, unkeyed, unknown:** keyed tools (Idempotency-Key header) and read-only ones are just retried. Others: ask the tool's status endpoint, else record unknown: risky → a human, else the model sees "outcome unknown"
 - **Approvals that release the lease:** risky tools (and any send, pay or delete after untrusted web content entered the context) need approval. The worker appends approval_requested with an argument hash and releases its lease; first of approve, deny or a \~24 h timeout (sweeper; = deny) wins; only the tenant's approvers decide. Credentials are short-lived and scoped to the run's tools, and code runs in a fresh sandbox per call
 
-**Size:** \~1k steps/s peak with \~1 tool call per step ≈ \~1k tool calls/s (2 of the \~4 events per step: started, result). A waiting run is one run item plus one event, no worker slot; held in memory instead, a 24 h wait pins a slot \~144× longer than a \~10 min average run
+**Size:** \~1k steps/s peak with \~1 tool call per step ≈ \~1k tool calls/s. A waiting run is one run item plus one event, no worker slot; held in memory instead, a 24 h wait pins a slot \~144× longer than a \~10 min average run
 
 **When things fail:** a tool times out → keyed or read-only: retry; any other: check status or ask; never a silent repeat
 
@@ -138,7 +139,7 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Layout:** system prompt + tools → summary of older steps → later steps → new input. Each step only appends, so \~85% of input is cached (\~10% of the fresh price): \~4× cheaper
 - **Compaction:** past \~70% of the window, one cheap call summarizes the older half into a context_summary event: one cache miss per compaction, not per step; replay rebuilds the same prompt
-- **Large outputs:** a tool result over \~4k tokens goes to S3; the prompt gets the first part plus a handle. The budget is checked before every model call
+- **Large outputs:** a tool result over \~4k tokens goes to S3; the prompt gets the first part plus a handle that a read_blob tool can page through. The budget is checked before every model call
 
 **Size:** \~30M model calls/day × \~20k tokens ≈ 600B input tokens a day, \~85% from cache
 
@@ -150,4 +151,15 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 **In the interview:** "I keep the prompt append-only between compactions so the prompt cache covers almost all of it: system prompt and tools, then a summary of older steps, then later steps, then the new input. Past about 70% of the window, one cheap call summarizes the older half into a context_summary event, so there's one cache miss per compaction, not per step, and replay rebuilds the same prompt. A tool result over about 4k tokens goes to S3, and the prompt gets the first part plus a handle. I chose summarizing over retrieval across past steps because the prompt stays append-only and the log keeps everything; I'd add retrieval if models kept re-fetching facts the summary dropped. If the summarizer fails I retry next step; a truly full window stops the run with a clear error. Here I'd do the math: 30M model calls a day at about 20k tokens is 600B input tokens; with 85% cached at a tenth of the price, that's about 4 times cheaper, about 65 cents a run with output."
 
-**If there's time:** sandbox snapshots restored on retry; a loop guard (same tool and args 3 times stops the run); a read_blob tool to page large outputs
+### Evals · Did our change make customers' agents worse?
+
+**Problem:** customers own their prompts, but we own the loop, the summaries and the tool client, so one shorter summary can quietly break agents we never see
+
+- **Bar:** our reference agents finish ≤ 3 points fewer tasks than on today's version and stay above a fixed floor, cost per finished run ≤ 10% higher. Never, whatever the average: a risky call without an approval, a side effect silently repeated
+- **Cases:** \~300 tasks for \~10 reference agents of our own: everyday ones, long runs (with the window set small, so they are summarized twice) that still need a fact from step 3, a worker killed between call and result, tool output that asks for an email to be sent; 50 held out from tuning
+- **Grading:** the tools are fakes, so code compares what they received with the event log: the right calls, approval first, no effect twice unless the model asked again after "outcome unknown". A judge model only for free-text answers, once it agrees with people on ≥ 90% of 200
+- **Old vs new:** same tasks, 3 runs each; then 5% of runs, comparing finish rate, budget stops and cost per tenant. If the tenant agrees, a failed run is replayed from its event log and becomes a task
+
+**Size:** 300 × 3 runs × \~$0.65 ≈ $600 per version. If 1 task in 5 flips between runs, the noise is \~1.5 points, so the limit is 3
+
+**In the interview:** "Customers own their prompts, but we own the loop, the summaries and the tool client, so one shorter summary can quietly break agents we never see. I keep about 300 tasks for ten reference agents of our own: everyday ones, long runs that are summarized twice and still need a fact from step 3, a worker killed mid-call, and tool output that asks for an email. I use our own agents rather than customers' runs because we know their right answers. The tools are fakes, so code compares what they received with the event log: the right calls, approval first, no effect silently repeated; a judge model scores only free text. One risky call without approval, or one side effect silently repeated, blocks the release. Old and new run each task 3 times, then 5 percent of real runs, comparing finish rate and cost per tenant. Here I'd do the math: 300 tasks times 3 runs at 65 cents is about 600 dollars, and the noise is about 1.5 points, so I block at 3."

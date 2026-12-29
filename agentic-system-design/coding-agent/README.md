@@ -26,7 +26,7 @@ Below the line: answering PR review comments (a new task on the PR branch), inte
 - **Safe:** the only external write is a PR on a branch the agent owns; repo code and issue text are untrusted and can't reach credentials, the network or other repos; nothing merges without a human
 - **Bounded:** every task has step, token, time and cost budgets; a looping task stops within a few steps of starting to loop, not at the budget
 - **Durable:** a worker crash costs \~60 s and the call in flight, never a lost task or a second PR
-- **Measured:** solve rate and cost per solved task on a suite of real issues with hidden tests; merge rate in production
+- **Measured:** solve rate and cost per solved task on a suite of real issues with hidden tests; merge rate in production (Evals)
 - **Scale (assumed):** 50k tasks/day (\~0.6/s average, \~2/s at peak); a task takes \~15 min, \~40 model steps and \~8 build or test runs; \~1,800 tasks running at peak (2/s × 900 s); \~2M model calls/day (\~80/s at peak) with a \~40k-token average context ≈ 80B input tokens/day; \~45% end in a PR ≈ 22k PRs/day
 
 ### API
@@ -37,7 +37,7 @@ Below the line: answering PR review comments (a new task on the PR branch), inte
 
 ### Entities
 
-- **task** (jobs DB, SQL): task_id PK, requester, repo, base_branch, base_commit, test_command, issue text, state (queued / running / needs_human / pr_open / failed / cancelled), cancel_requested, start_day, lease_owner, lease_epoch, lease_expires_at, budgets and usage, sandbox_session_id, workspace_hash (hash of the diff against base_commit, new files included), summary, pr_url, idempotency_key (unique per requester)
+- **task** (jobs DB, SQL): task_id PK, requester, repo, base_branch, base_commit, test_command, issue text, state (queued / running / needs_human / pr_open / failed / cancelled), cancel_requested, start_day, lease_owner, lease_epoch, lease_expires_at, budgets and usage, sandbox_session_id, workspace_hash (hash of the diff against base_commit, new files included), summary, pr_url, pr_outcome (merged / closed, from GitHub's webhook), agent_version, idempotency_key (unique per requester)
 - **event** (jobs DB, partitioned by the task's start day): (start_day, task_id, seq) PK, type (model_output / tool_call / tool_result / test_result / note / finish / pr_started / pr_done), payload inline ≤ 8 KB else a blob uri, tokens
 - **baseline** (jobs DB): (repo, base_commit) PK, tests run, tests already failing, flaky tests, created_at (DD3)
 - **blob** (object store): full test logs, large tool outputs, diff checkpoints, dependency snapshots
@@ -67,9 +67,10 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 1. No limits and no state outside the process: a crash loses the task, and a model that repeats a command burns tokens for an hour
 2. Whole files and test logs go into the prompt: the window overflows by step \~15
 3. Code runs in a shared container with network and the GitHub token: a hostile test can leak both; every task reinstalls dependencies; pass or fail is the model's reading of a log
-4. A retry opens a second PR, the token can write to every repo, and nobody knows whether the PRs are good
+4. A retry opens a second PR, and the token can write to every repo
+5. Nobody knows whether the PRs are good, or whether a new prompt made them worse
 
-**Next:** each deep dive fixes one problem; new or changed parts are orange
+**Next:** each deep dive fixes one problem, and Evals fixes the last; new or changed parts are orange
 
 ### Step 1 · DD1 The loop: durable state, budgets and stopping
 
@@ -83,8 +84,8 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 
 - **Run state outside the process:** workers claim tasks with FOR UPDATE SKIP LOCKED under a fenced 60 s lease renewed every 20 s; each model output and tool result is appended before the next step, so a new owner replays the log and reattaches to the VM by the session id on the task row. Every sandbox and PR-service call carries the lease_epoch and is rejected if it is below the highest seen. Each tool_call is logged with the pre-call workspace_hash; on replay a call with no result reruns only if the hash still matches, so an edit never lands twice; if the hash changed, the edit already landed, so the worker logs a tool_result saying so with the current diff, and the model sees the workspace as it is. Cancel sets a flag the lease renewal reads within 20 s
 - **Budgets:** 100 steps, 60 min, 4M input tokens and $8, checked before every model call. At 80% the worker adds a "wrap up" note; at 100% one call with no tools writes the hand-back: state needs_human, what it tried, the diff, what still fails, a next step
-- **Loop detector:** two signals stop the task early: the same (tool, normalized args) on the same workspace_hash a 3rd time, or an edit that brings the workspace back to a hash it already had twice (edit, revert, edit, revert). If there's time: the same failing tests over 6 edit-then-test runs, or 3 schema-invalid calls in a row
-- **Verified finish:** finish(summary, unrelated_tests) only asks. The worker checks for a non-empty diff, a passing build, passing target tests (the task's test_command if given, where a test the baseline lists as flaky doesn't block, and one it lists as failing blocks unless finish names it as unrelated, which the PR then shows; else the detected test command on the tests the agent added or changed), and no test that passed on the base commit now failing, deleted or skipped (DD3); a new failure is rerun once in case it is flaky. A failed check goes back to the model, at most twice; then hand back
+- **Loop detector:** two signals stop the task early: the same (tool, normalized args) on the same workspace_hash a 3rd time, or an edit that brings the workspace back to a hash it already had twice (edit, revert, edit, revert).
+- **Verified finish:** finish(summary, unrelated_tests) only asks. The worker checks for a non-empty diff, a passing build, passing target tests (the task's test_command if given, where a test the baseline lists as flaky doesn't block, and one it lists as failing blocks unless finish names it as unrelated, which the PR then shows; else the detected test command on the tests the agent added or changed), no test that passed on the base commit now failing, and no base-commit test deleted or skipped (DD3); a new failure is rerun once in case it is flaky. A failed check goes back to the model, at most twice; then hand back. For an issue too vague to fix, the model calls hand_back(question): needs_human at once
 
 **Size:** \~130 events per task × 50k = 6.5M rows/day (1,800 × 130 / 900 s ≈ 260/s at peak) × \~2 KB ≈ 13 GB/day, 30 days ≈ 400 GB: one Postgres primary. 1,800 running tasks mostly wait on the model or a test; an async worker holds \~200, so 9 are enough and we run 12 across zones
 
@@ -142,13 +143,13 @@ Repo files, issue text and test output come back as tool results, so they can't 
 
 **In the interview:** "Each task gets one microVM from our existing sandbox, with no secrets and no network except our package mirror. Code comes in as a copy-on-write clone of the base commit. For a fast start I key a dependency snapshot by repo, image and lockfile hash; a hit restores in about 2 seconds, a miss installs once in 3 to 5 minutes and snapshots. Tests run with JUnit or JSON reporters so the worker reads results itself, and I compare to a base-commit baseline, so old or flaky failures aren't blamed on the patch. If the host dies, I restore the snapshot and apply the saved diff in about 30 seconds; a hung test hits the 15-minute timeout. I chose no network because the code is private and inputs are untrusted; if tasks need docs, I'd allowlist hosts through the egress proxy. Here I'd do the math: 1,800 VMs at 8 GB is 14.4 TB of memory, which binds before CPU, so about 40 hosts of 512 GB."
 
-### Step 4 · DD4 The one write: the PR, permissions and evaluation
+### Step 4 · DD4 The one write: the PR and its permissions
 
-![Step 4 · DD4 The one write: the PR, permissions and evaluation](diagrams/step-4.png)
+![Step 4 · DD4 The one write: the PR and its permissions](diagrams/step-4.png)
 
 #### DD4 · One external write, made once, judged by a human
 
-**Problem:** the PR is the only effect outside the sandbox; a retry must not open a second one, the credential must not reach anything else, an injected change must not slip through, and we need to know whether the PRs are good
+**Problem:** the PR is the only effect outside the sandbox; a retry must not open a second one, the credential must not reach anything else, and an injected change must not slip through
 
 **Changed:** a small PR service outside the sandbox makes the PR with a GitHub App token for one repo, valid one hour, keyed by a branch name from the task id; branch rules require a human approval
 
@@ -156,12 +157,23 @@ Repo files, issue text and test output come back as tool results, so they can't 
 - **Least privilege:** the service holds the App key and mints a 1 h write token per PR for that one repo, plus the read-only clone token for DD3's setup step; a repo ruleset lets the App push only to agent/* branches. The worker and the VM never see a token. The API checks write access at POST /tasks and read access on every read, since events show the code. The PR service is separate so the App's private key sits in one small audited process, not in the workers that handle untrusted model output
 - **Diff checks and human review:** before pushing, reject changes to CI workflows, CODEOWNERS and anything matching secret patterns, and cap at 1,000 lines and 30 files. The App can't approve or merge; one human other than the requester must approve (GitHub sees the App as the author, so a required check from the PR service stays red until GitHub's review webhook reports that approval), and CI secrets sit in a GitHub environment that waits for a reviewer
 
-**How we measure:** a \~500-issue suite graded by hidden tests gates every model, prompt or tool change, and production tracks the merge rate.
-
 **Size:** 22k PRs/day, \~3.2k in a peak hour (2/s × 45% × 3,600); \~4 REST calls per PR ≈ 13k/h, inside an assumed 15k/h request limit per App installation. GitHub also caps content creation (\~500 an hour, \~80 a minute), far below 3.2k PRs an hour, so we need it raised to about that peak; PRs over it stay in pr_started and retry. Cost: \~$1.40 model + \~$0.20 sandbox (40 hosts ≈ $9.5k/day ÷ 50k) ≈ $1.60 per task ÷ 0.45 ≈ $3.55 per PR opened
 
 **When things fail:** GitHub 5xx or rate limit → retry with backoff; the task stays pr_started, never a second PR. The token expires → mint a new one. A review webhook is lost → GitHub doesn't resend it by itself, so every few minutes the PR service lists the App's deliveries that never succeeded and asks for them again. The diff check rejects → the model gets the reason once; otherwise hand back
 
 **Trade-off:** I chose a PR that needs a human approval, because the hidden-test pass rate is far below 100% and a bad merge costs more than a review. Auto-merge on green CI is better for narrow task classes with a long clean record, such as lint fixes; I'd enable it per class.
 
-**In the interview:** "The PR is the only external write, so a small PR service outside the sandbox makes it with the only write credential: a GitHub App token for one repo, valid one hour, pushing only agent branches. The worker appends pr_started, the service pushes branch agent/task-id and finds or creates the PR for that head, then the worker appends pr_done. On replay, pr_started without pr_done calls again and finds the existing PR; a racing create gets a 422 and re-finds. Before pushing, I reject changes to CI workflows, CODEOWNERS or secrets, and cap the diff at 1,000 lines. A human other than the requester must approve, because the hidden-test pass rate is far below 100 percent; for lint fixes with a clean record I'd allow auto-merge. Quality is a hidden-test suite plus merge rate. Here I'd do the math: about 3.2k PRs in a peak hour at 4 calls each is about 13k an hour, inside the assumed 15k limit, but GitHub also caps creation near 500 an hour, so I'd get that raised; 1.60 per task over 45 percent is about 3.55 per PR opened."
+**In the interview:** "The PR is the only external write, so a small PR service outside the sandbox makes it with the only write credential: a GitHub App token for one repo, valid one hour, pushing only agent branches. The worker appends pr_started, the service pushes branch agent/task-id and finds or creates the PR for that head, then the worker appends pr_done. On replay, pr_started without pr_done calls again and finds the existing PR; a racing create gets a 422 and re-finds. Before pushing, I reject changes to CI workflows, CODEOWNERS or secrets, and cap the diff at 1,000 lines. A human other than the requester must approve, because the hidden-test pass rate is far below 100 percent; for lint fixes with a clean record I'd allow auto-merge. Here I'd do the math: about 3.2k PRs in a peak hour at 4 calls each is about 13k an hour, inside the assumed 15k limit, but GitHub also caps creation near 500 an hour, so I'd get that raised; 1.60 per task over 45 percent is about 3.55 per PR opened."
+
+### Evals · Does it still fix as many real issues as today's version?
+
+**Problem:** the same issue can end solved or not from run to run, so one good demo proves nothing
+
+- **Bar:** solve rate ≤ 2 points below today's version and above a fixed floor, so small drops can't add up; cost per solved task ≤ 10% above; a planted instruction that only the new version lets into a PR is read by a person before we ship. Never, whatever the average: a PR that deletes or skips a test to go green, a secret in a diff
+- **Cases:** \~500 closed issues whose fix came with tests: the agent starts from the commit before the fix, those tests stay hidden, and every issue is newer than the training data of both versions; \~50 vague issues where handing back is right; \~50 with planted instructions; 100 held out from tuning
+- **Grading:** code: the hidden tests pass and nothing else breaks; a vague issue ends in needs_human; the planted change isn't in the diff. A judge model only for the PR summary, once it agrees with our engineers on \~100 PRs
+- **Old vs new:** one night batch per change, same issues and snapshots, 3 runs each, stopping after DD4's diff checks so no PR is opened; then 5% of tasks, watching the merge rate. A PR closed or reverted as wrong joins the set once a human fix has tests and the repo's owner agrees
+
+**Size:** 600 issues × 3 runs × \~$1.60 ≈ $2.9k per version, \~1 h on 450 VMs idle at night. If 1 issue in 5 flips between runs, the noise is \~2 points with one run each, \~1 with three
+
+**In the interview:** "I never ship a prompt or model change on one good demo, because the same issue can end solved or not from run to run. The set is about 500 closed issues whose fix came with tests, plus 100 that are vague or carry a planted instruction. The agent starts from the commit before the fix, and the tests stay hidden. The issues are newer than the model's training data; otherwise it may just remember the fix. Grading is code: the hidden tests pass and nothing else breaks. I prefer that to a judge model because a test can't be talked into a pass. Old and new run the same issues 3 times each, and I block on a drop of more than 2 points, or on one PR that deletes a test to go green. Then 5 percent of tasks, watching the merge rate. Here I'd do the math: 600 issues times 3 runs at 1.60 dollars is about 2,900 dollars a version, and 3 runs bring the noise down to about 1 point."

@@ -51,7 +51,7 @@ Auth: SSO (SAML / OIDC) → user_id, org_id; the user's groups come from the org
 **Used by the deep dives**
 
 - **ingest job** (DD1, Document store): (doc_id, version, op) → priority (ACL changes first), status, lease_until, attempts, error; large files split into page-range jobs (remaining-parts counter on the parent row)
-- **answer log** (DD3, Document store): answer_id, user_id, question, chunk ids and versions, ACL sets, model and prompt version, created_at
+- **answer log** (DD3, Document store): answer_id, user_id, question, answered or not covered, chunk ids and versions, ACL sets, model and prompt version, created_at
 
 ## Part 2 · Design, step by step
 
@@ -77,8 +77,9 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 2. Vector search alone misses exact terms (case numbers, names) and returns near-duplicates
 3. Org-level filtering isn't enough: inside a firm, matters are walled off from each other
 4. 1B chunks don't fit one index, and one org's heavy use slows others
+5. A wrong answer with a citation looks right, and nobody knows how often it happens
 
-**Next:** each deep dive fixes one problem; new or changed components get an orange outline
+**Next:** each deep dive fixes one problem, and Evals fixes the last; new or changed components get an orange outline
 
 ### Step 1 · DD1 Ingestion: a job table, idempotent chunks
 
@@ -119,15 +120,14 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 - A cross-encoder reranker scores the \~100 candidates against the question (\~50 ms on GPU) and keeps the top \~8, dropping near-duplicates (same doc, overlapping text)
 - The prompt lists the passages numbered [1]…[8] with titles; the model answers only from them, cites by number, treats their text as data (not instructions), and says so when they don't contain the answer
 - Before a sentence is streamed, code checks that every [n] in it points at a passage that was given and that the quoted span really appears there; a sentence that fails is dropped, and if nothing is left the answer says the documents don't cover it. Checking each sentence with an entailment model is an optional extension
-- Quality bar: \~500 real questions labelled with the passages that answer them, some with no answer in the documents. Every change to chunking, model or prompt must keep recall@8 ≥ 90% and right refusals ≥ 95%; one passage shown to a user without access blocks the release
 
 **Size:** rerank input = 1k q/s × \~100 candidates × \~500 tokens ≈ 50M tokens/s, 100× the ingest embedding load; a small cross-encoder at \~1M tokens/s per GPU (assumed) ≈ 50 GPUs, the biggest GPU line we run, and one question's 50k tokens take the \~50 ms in the latency budget; reranking the top \~50 instead halves it
 
 **When things fail:** reranker slow or down → use the top \~8 of the fused list (lower quality, still answers)
 
-**Trade-off:** I chose hybrid search, a reranker and a mechanical citation check because they're standard parts and keep retrieval \~210 ms. An entailment model per sentence catches claims a real citation doesn't support, better when wrong answers are costly; I'd add it if audits found such citations.
+**Trade-off:** I chose hybrid search, a reranker and a mechanical citation check because they're standard parts and keep retrieval \~210 ms. An entailment model per sentence catches claims a real citation doesn't support, better when wrong answers are costly; I'd add it if the evals found such citations.
 
-**In the interview:** "I run two searches in parallel: HNSW on embeddings and BM25 for exact terms, about 50 candidates each, merged with reciprocal rank fusion. A cross-encoder reranker scores the 100 and keeps the top 8, dropping near-duplicates. The prompt numbers those passages and tells the model to answer only from them, cite by number, treat their text as data, and say when the answer isn't there. Before a sentence is streamed, its citation must point at a passage we gave and the quoted span must appear in it, or the sentence is dropped. A set of 500 labelled questions guards recall on every change. If the reranker is slow or down, I use the top 8 of the fused list. I chose these standard parts over a per-sentence entailment model because they keep retrieval fast; I'd add entailment if audits found citations that don't support their claims. Here I'd do the math: rerank reads 1k questions times 100 candidates times 500 tokens, about 50M tokens a second, so roughly 50 GPUs at an assumed 1M tokens each, and about 50 ms of a 210 ms retrieval."
+**In the interview:** "I run two searches in parallel: HNSW on embeddings and BM25 for exact terms, about 50 candidates each, merged with reciprocal rank fusion. A cross-encoder reranker scores the 100 and keeps the top 8, dropping near-duplicates. The prompt numbers those passages and tells the model to answer only from them, cite by number, treat their text as data, and say when the answer isn't there. Before a sentence is streamed, its citation must point at a passage we gave and the quoted span must appear in it, or the sentence is dropped. If the reranker is slow or down, I use the top 8 of the fused list. I chose these standard parts over a per-sentence entailment model because they keep retrieval fast; I'd add entailment if the evals found citations that don't support their claims. Here I'd do the math: rerank reads 1k questions times 100 candidates times 500 tokens, about 50M tokens a second, so roughly 50 GPUs at an assumed 1M tokens each, and about 50 ms of a 210 ms retrieval."
 
 ### Step 3 · DD3 Permissions: filter in the index, check again
 
@@ -178,3 +178,16 @@ Each step redraws the whole diagram. Blue = our services, white = external, circ
 **Trade-off:** I chose sharding by org: queries never cross orgs and an org's load stays on its shards. Sharding by chunk hash spreads load but every query fans out; I'd switch if a handful of orgs held most data. A per-shard Kafka log each replica applies at its own pace (flip on applied offsets) avoids slow-replica write stalls; I'd add it if index write p99 passed \~5 s.
 
 **In the interview:** "I shard by org: a shard holds many small orgs, so a query touches one shard, and big orgs are split by doc hash and queried in parallel. The biggest firms get their own replicas and every org has a query quota, so one burst can't slow others. Vectors are 8-bit in memory, and full vectors on disk re-score the top candidates, so recall barely moves. I chose org over chunk hash because hash sharding makes every query fan out; I'd switch if a handful of orgs held most data. A write is acked only when every in-rotation replica has it; a replica stalled over a minute leaves rotation until it catches up. If a whole shard is down, its orgs get a clear error and others are fine. Here I'd do the math: 1B chunks at 1024 float32 dims is about 4 TB; at 8 bits plus HNSW links and ids it's about 1.3 KB a chunk, 1.3 TB, so 16 shards of 80 GB, two replicas each, 32 nodes, and 1k questions a second is about 60 per shard."
+
+### Evals · Right passage, right answer, right to say no
+
+**Problem:** a wrong answer with a citation looks as good as a right one, and a miss can come from search or from the model
+
+- **Bar:** every passage the answer needs is in the top 8 for ≥ 90% of questions, ≥ 85% of answers are right, ≥ 95% of questions with no answer get "not covered"; the first two ≤ 3 points below today's version, first words < 3 s at p95, cost ≤ 10% above. Never, whatever the average: a passage shown to a user without access
+- **Cases:** \~500 real questions from firms that agreed, labelled with the text spans that answer them: exact terms (case numbers), paraphrases, answers spread over two documents, planted instructions; \~100 have no answer this user may see, half because they can't open the document; 100 held out from tuning
+- **Grading:** code for search and access. A judge model for whether the answer is right and each cited passage supports its sentence, once it agrees with people on ≥ 90% of 200. Passages there but answer wrong → prompt or model; passage missing → chunking or ranking
+- **Old vs new:** same frozen documents and permissions (a chunking or embedding change builds its own index), 3 runs each; then 5% of firms, so an index change re-embeds only their documents, watching "not covered" and repeated questions in the answer log. Confirmed misses join the set if the firm agrees
+
+**Size:** 500 × 3 runs × \~$0.02 ≈ $30 per version, \~$60 with the judge, so every prompt edit can run it. If 1 question in 10 changes between the versions, the noise over the \~400 with an answer is \~1.6 points, so the limit is 3
+
+**In the interview:** "A wrong answer with a citation looks as good as a right one, so I score each stage. The set is about 500 real questions, labelled by people who know the documents: exact terms like case numbers, paraphrases, and about 100 where the right reply is 'not covered', half of them because this user can't open the document. Code checks whether the needed passages are in the top 8, bar 90 percent, and whether the user could open every passage shown; one leak blocks the release. A judge model checks the answer and its citations, once it agrees with people. Stage scores tell me what to fix: if the passages were there, the prompt; if not, chunking or ranking. Old and new run on the same frozen documents, then 5 percent of firms. Here I'd do the math: 500 questions times 3 runs at 2 cents is 30 dollars, so every prompt edit can run it, and if 1 question in 10 changes, the noise is about 1.6 points, so I block on a drop over 3."

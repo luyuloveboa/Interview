@@ -357,7 +357,7 @@ def _styles():
 
 
 def _inline(s):
-    s = s.replace("\\~", "~").replace("\\*", "*").replace("\\_", "_")
+    s = s.replace("\\~", "~").replace("\\*", "*").replace("\\_", "_").replace("\\$", "$")
     s = html.escape(s, quote=False)
     s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", s)
     s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
@@ -454,6 +454,9 @@ def build_pdf(folder, text):
             in_steps = True
             story += [NextPageTemplate("single"), PageBreak(),
                       Paragraph(_inline(st[4:]), S["step"])]
+        elif st.startswith("### Evals"):  # the evals section has no diagram: its own two-column page
+            flush()
+            story += [NextPageTemplate("twocol"), PageBreak(), Paragraph(_inline(st[4:]), S["h4"])]
         elif st.startswith("### "):
             flush()
             story.append(Paragraph(_inline(st[4:]), S["h3"]))
